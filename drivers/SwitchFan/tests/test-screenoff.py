@@ -62,6 +62,7 @@ typedef struct {
  UCHAR *Pwm,*Car,*BacklightPwm; ULONG FanOffset,Duty,DisplayState,LastTemp,BootCpuKhz,Brightness;
  void *Sensor,*SensorLock,*Timer,*BacklightLock,*FanLock,*Device;
  BOOLEAN IsLite,Stopping,TimerStopping,BacklightReady,CpuConfigured,CpuApplied,TempValid,CpuOverclockEnabled;
+ BOOLEAN SuspendCompleted; NTSTATUS SuspendStatus;
  unsigned TimerLock;
  ULONG FanProfile,FanTargetPwm,FanProfileFlags;
  uint64_t FanSampleTime;

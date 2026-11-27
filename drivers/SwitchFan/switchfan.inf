@@ -8,7 +8,7 @@ Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %Mfg%
 CatalogFile = switchfan.cat
-DriverVer   = 11/26/2026,1.0.0.35
+DriverVer   = 11/27/2026,1.0.0.36
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -63,4 +63,4 @@ DiskName    = "SwitchWOA Fan"
 DeviceDesc  = "Nintendo Switch Fan and Backlight Control"
 ServiceDesc = "Nintendo Switch Fan Control"
 
-LiteDeviceDesc = "Switch Lite Clock Provider .35 TDR-trial 1bdb70e94ae9"
+LiteDeviceDesc = "Switch Lite Clock Provider .36 TDR-trial 1bdb70e94ae9"
