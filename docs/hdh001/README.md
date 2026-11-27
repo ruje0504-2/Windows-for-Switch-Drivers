@@ -25,7 +25,9 @@ The existing `tools/Build-Driver.ps1` also accepts the Lite source via its Sourc
 
 ## SD system partition
 
-The bounded-write profile is in `drivers/Tegra210Sdhc/winarm`. Use the existing target generator with a saved image to produce the private header, and build the optional WINARM profile as described in the SD README. The current INF is version 0.5.0.3. The owner confirmed desktop boot with FAT32 visible and Bluetooth 1.0.0.19; actual DDR200 mode and throughput still need runtime evidence.
+The bounded-write profile is in `drivers/Tegra210Sdhc/winarm`. Use the existing target generator with a saved image to produce the private header, and build the optional WINARM profile as described in the SD README. The current SD runtime baseline is **0.5.1.11**. [Boot and crash-dump results](../../drivers/Tegra210Sdhc/README.md#switch-lite-runtime-baseline)
+
+In the earlier 0.5.0.3 test, the owner confirmed desktop boot with FAT32 visible and Bluetooth 1.0.0.19. That test did not measure DDR200 mode or throughput.
 
 The returned in-memory MBR places the configured WINARM partition in slot 1 and sets its active flag. This lets the system-partition check used by Windows Setup accept the already-booted MBR volume. The physical card's identifiers and full write bounds remain part of the selected profile's checks.
 
