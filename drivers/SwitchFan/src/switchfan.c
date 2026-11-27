@@ -94,6 +94,7 @@ typedef struct _SWFAN_DEVICE {
     struct sw_fan_filter FanFilter;
     ULONG Failures;
     ULONG LastTemp;
+    ULONG TempSeq;
     BOOLEAN TempValid;
     LONG Runs;
 } SWFAN_DEVICE, *PSWFAN_DEVICE;
@@ -249,24 +250,26 @@ static NTSTATUS SwFanSampleTemp(PSWFAN_DEVICE Dev, PULONG OutTemp)
     if (NT_SUCCESS(Status)) {
         Status = SwFanReadReg(Dev->Sensor, TMP451_LOCAL, &Local);
     }
-    SwFanSensorUnlock(Dev);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
-    Temp = (Remote > Local) ? Remote : Local;
-    SwFanCpuLock(Dev);
-    if (!Dev->Stopping) {
-        Dev->LastTemp = Temp;
-        Dev->TempValid = TRUE;
+    if (NT_SUCCESS(Status)) {
+        Temp = (Remote > Local) ? Remote : Local;
+        /* Keep SensorLock across CpuLock publication (SensorLock -> CpuLock)
+         * so an older TMP451 read can never publish after a newer read. */
+        SwFanCpuLock(Dev);
+        if (!Dev->Stopping) {
+            Dev->LastTemp = Temp;
+            Dev->TempValid = TRUE;
+            ++Dev->TempSeq;
 #ifdef SWITCH_LITE_GPU
-        Dev->SocTempC = Remote;
-        Dev->BoardTempC = Local;
-        Dev->TempSampleTime = KeQueryInterruptTime();
+            Dev->SocTempC = Remote;
+            Dev->BoardTempC = Local;
+            Dev->TempSampleTime = KeQueryInterruptTime();
 #endif
-    } else {
-        Status = STATUS_DEVICE_NOT_READY;
+        } else {
+            Status = STATUS_DEVICE_NOT_READY;
+        }
+        SwFanCpuUnlock(Dev);
     }
-    SwFanCpuUnlock(Dev);
+    SwFanSensorUnlock(Dev);
     if (NT_SUCCESS(Status) && OutTemp != NULL) {
         *OutTemp = Temp;
     }
@@ -347,18 +350,21 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
     if (NT_SUCCESS(Status)) {
         Status = SwFanReadReg(Dev->Sensor, TMP451_LOCAL, &Local);
     }
-    SwFanSensorUnlock(Dev);
     if (NT_SUCCESS(Status)) {
         ULONG Temp = (Remote > Local) ? Remote : Local;
         SwFanCpuLock(Dev);
-        Dev->LastTemp = Temp;
-        Dev->TempValid = TRUE;
+        if (!Dev->Stopping) {
+            Dev->LastTemp = Temp;
+            Dev->TempValid = TRUE;
+            ++Dev->TempSeq;
 #ifdef SWITCH_LITE_GPU
-        Dev->SocTempC = Remote;
-        Dev->BoardTempC = Local;
-        Dev->TempSampleTime = KeQueryInterruptTime();
+            Dev->SocTempC = Remote;
+            Dev->BoardTempC = Local;
+            Dev->TempSampleTime = KeQueryInterruptTime();
 #endif
+        }
         SwFanCpuUnlock(Dev);
+        SwFanSensorUnlock(Dev);
         Dev->Failures = 0;
         WdfWaitLockAcquire(Dev->FanLock, NULL);
         ULONG Duty = SwFanDutyForTemp(Temp, Dev->Duty);
@@ -380,7 +386,9 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
     } else {
         SwFanCpuLock(Dev);
         Dev->TempValid = FALSE;
+        ++Dev->TempSeq;
         SwFanCpuUnlock(Dev);
+        SwFanSensorUnlock(Dev);
         SwFanTrace(L"LastSensorError", (ULONG)Status);
         /* A stopped fan needs cooling on the first lost temperature sample. */
         WdfWaitLockAcquire(Dev->FanLock, NULL);
