@@ -1,5 +1,42 @@
 # T210B01 CPU/GPU DVFS and desktop tools
 
+## CPU hint response — 2026-11-29 accepted baseline
+
+The native ARM64 tray samples busiest-core utilization every 100 ms, previously
+250 ms. Kernel ownership of frequencies, voltage, thermal limits, stale hints
+and fault handling is unchanged. The selected native ARM64 daily baseline is SHA-256
+`60391a68ae70850ee31b99593c65130b95dfe605ada3e64e39c5c61a4074099c`.
+
+On Switch Lite boot 117404 in the unchanged Handheld profile, eight alternating
+A/B blocks completed 96 synthetic workloads and eight 30-second idle intervals.
+All four paired 100 ms and 250 ms workload comparisons improved. The predeclared
+short-work composite B/A was 1.9091, with three of four pair composites positive;
+1-second work was 1.1679 and its final 250 ms rate was 1.0040. The median paired
+idle tray cost increased by 0.0781 percentage point of one core. The 50 ms
+results were variable, including two negative pair comparisons. These are
+completed synthetic CPU work results; application latency, FPS and battery
+power gains are not established.
+
+Actual-worker regressions passed on original ARM64, candidate ARM64 and x64:
+pre-stop, busiest-core hint, malformed query, query failure, invalid deltas,
+failed IOCTL disable, concurrent disable and in-flight stop. `build-tray.sh`
+now builds `SwitchPowerTray-worker-arm64.exe` and, with `BUILD_X64=1`,
+`SwitchPowerTray-worker-x64.exe`. These tests use fake samples and transport,
+with real Windows threads/events, and never send hardware IOCTLs.
+
+The final full build reproduces the hardware-tested app and both worker tests
+byte for byte. The experiment restored the original tray and settings, preserved
+GPU components/permissions, removed its tasks/staging directory and released
+the device. On boot 117759 the same image was installed at the original tray path and
+started through the unchanged registered startup task. Settings, token integrity,
+policy bounds and GPU components/permissions were preserved; the task and staging
+directory were removed. The previous image remains beside it as
+`SwitchPowerTray.previous-45b42d784786.exe`, SHA-256
+`45b42d7847867098e9a1eccb4246ebb5dd00b21c838e717b24a8e1de8d96d637`.
+The A/B event-log window had no WHEA, display-TDR or unexpected-restart record.
+[Structured evidence](powertray-cpu-response-20261129.json).
+
+
 ## Noble alignment — 2026-11-15
 
 Fan33/Core7/Battery14 is installed with the retained `.158` KMD, bit14,
@@ -216,7 +253,8 @@ required two clear PENDING samples. A failed transition latches the failure;
 periodic polling cannot silently retry it. Explicit baseline selection is needed
 to clear a successfully recovered failure. Failed recovery blocks resource release.
 
-The tray sends the busiest core's utilization every 250 ms using the documented
+The tray sends the busiest core's utilization every 100 ms (250 ms before the
+2026-11-29 response change) using the documented
 NtQuerySystemInformation processor-performance layout. This is a Windows load
 hint controller, not Linux's cpufreq governor or Windows PPM integration. Kernel
 code owns frequency, voltage and thermal bounds. Missing hints retain the chosen

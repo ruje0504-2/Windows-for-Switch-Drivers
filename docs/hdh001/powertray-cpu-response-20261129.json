@@ -1,0 +1,167 @@
+{
+  "date": "2026-11-29",
+  "status": "selected daily native ARM64 baseline",
+  "scope": "PowerTray native ARM64 250 ms -> 100 ms busiest-core hint wait only; no kernel or GPU component change",
+  "base_commit": "b214806bbd2e1535d6122e94cfbba718101abbc5",
+  "candidate_sha256": "60391a68ae70850ee31b99593c65130b95dfe605ada3e64e39c5c61a4074099c",
+  "original_sha256": "45b42d7847867098e9a1eccb4246ebb5dd00b21c838e717b24a8e1de8d96d637",
+  "hardware": {
+    "model": "Switch Lite",
+    "boot": 117404,
+    "profile": "Handheld",
+    "cpu_khz": [
+      102000,
+      1581000
+    ],
+    "gpu_khz": [
+      76800,
+      537600
+    ],
+    "temperature_c": [
+      39,
+      40
+    ]
+  },
+  "protocol": "Same boot; ABBA+BAAB; 12 timed xorshift workloads/block, no driver query or output within whole work block; 30 seconds idle/block. Pair adjacent blocks; median rates per duration; geometric mean of 50/100/250 ms ratios.",
+  "summary": {
+    "valid_pairs": 4,
+    "short_geomean": 1.9091258044434898,
+    "positive_pairs": 3,
+    "long_work_geomean": 1.1678972736000495,
+    "late_work_geomean": 1.004014280698843,
+    "median_tray_one_core_delta": 0.0007812516180675499,
+    "median_system_busy_delta": -0.014347959050650783,
+    "meets_predeclared_thresholds": true
+  },
+  "pairs": [
+    {
+      "pair": 0,
+      "A_block": 0,
+      "B_block": 1,
+      "B_over_A": {
+        "1000": 1.1594969047066332,
+        "late_250ms": 0.9813749019407664,
+        "100": 2.6114403092681635,
+        "250": 1.5301305388200641,
+        "50": 0.23854638449465784
+      },
+      "short_geomean": 0.9841481377512774,
+      "tray_one_core_delta": 0.0015629046908130157,
+      "system_busy_delta": -0.010974576500954347,
+      "background_disturbed": false
+    },
+    {
+      "pair": 1,
+      "A_block": 3,
+      "B_block": 2,
+      "B_over_A": {
+        "1000": 1.1103292756992562,
+        "late_250ms": 1.0347010015887868,
+        "100": 11.326044980593348,
+        "250": 1.949662057005192,
+        "50": 2.3842657699197902
+      },
+      "short_geomean": 3.747981413861947,
+      "tray_one_core_delta": -2.4954684872419836e-07,
+      "system_busy_delta": -0.022689124045635944,
+      "background_disturbed": false
+    },
+    {
+      "pair": 2,
+      "A_block": 5,
+      "B_block": 4,
+      "B_over_A": {
+        "1000": 1.2124359956941717,
+        "late_250ms": 0.99833379338257,
+        "100": 1.6535342763439422,
+        "250": 2.761830481866945,
+        "50": 0.9294340543066768
+      },
+      "short_geomean": 1.6191096719920457,
+      "tray_one_core_delta": 8.464874174049248e-07,
+      "system_busy_delta": -0.009754194303550512,
+      "background_disturbed": false
+    },
+    {
+      "pair": 3,
+      "A_block": 6,
+      "B_block": 7,
+      "B_over_A": {
+        "1000": 1.1918960276610973,
+        "late_250ms": 1.0023836443017315,
+        "100": 2.5316491115325763,
+        "250": 1.2291570155813547,
+        "50": 3.5367241241804743
+      },
+      "short_geomean": 2.2243545896621817,
+      "tray_one_core_delta": 0.0015616567487176949,
+      "system_busy_delta": -0.017721341600347218,
+      "background_disturbed": false
+    }
+  ],
+  "software_tests": {
+    "worker-original-arm64": {
+      "exit_code": 0,
+      "result": "PASS: pre-stop, busiest-core hint, malformed query, query failure, invalid times, failed IOCTL disable, concurrent disable and in-flight stop; no hardware IOCTLs.",
+      "sha256": "c5c9ba259c5961ae46100ad7f68200c9e497aa63fe389bf74c31e1a5b53c742c"
+    },
+    "worker-candidate-arm64": {
+      "exit_code": 0,
+      "result": "PASS: pre-stop, busiest-core hint, malformed query, query failure, invalid times, failed IOCTL disable, concurrent disable and in-flight stop; no hardware IOCTLs.",
+      "sha256": "c5c9ba259c5961ae46100ad7f68200c9e497aa63fe389bf74c31e1a5b53c742c"
+    },
+    "worker-candidate-x64": {
+      "exit_code": 0,
+      "result": "PASS: pre-stop, busiest-core hint, malformed query, query failure, invalid times, failed IOCTL disable, concurrent disable and in-flight stop; no hardware IOCTLs.",
+      "sha256": "c5c9ba259c5961ae46100ad7f68200c9e497aa63fe389bf74c31e1a5b53c742c"
+    }
+  },
+  "restoration": {
+    "original_restored": true,
+    "gpu_components_unchanged": true,
+    "tasks_removed": 2,
+    "stage_removed": true
+  },
+  "limits": [
+    "Synthetic completed CPU work, not application latency, FPS, or battery power.",
+    "50 ms results are phase-sensitive: two pair ratios below 1 and two above 1; no per-burst guarantee.",
+    "One active-desktop Handheld boot; long standby and battery endurance not tested."
+  ],
+  "raw_work_logs_sha256": {
+    "block-00-A-work.jsonl": "d2dfd694b599781352b3fdfb3fd971b68cf62518000ccda4aa94f067d0dfbb27",
+    "block-01-B-work.jsonl": "907066eaf8b9d7657027bfd9cbbc0714f3f1bd6d1051ea8748a98629b526c940",
+    "block-02-B-work.jsonl": "3cf14aaa9e7e0c2b5f789a99cd4ffaccecde6960015dadd3a18fa7089bb484e8",
+    "block-03-A-work.jsonl": "31c06a5f20373448fefef25c91e3989d0263b1f738e607f439e1dbfc507f1cb9",
+    "block-04-B-work.jsonl": "cee0f35fbf52a2ee9e41c016c1fe364c6a89879daa4afeed682211c3fab938c3",
+    "block-05-A-work.jsonl": "b7fc21fae6c295b397d12a0fbd1d227c7f11f9de4184de9cb2490daf98e3135b",
+    "block-06-A-work.jsonl": "be76a32f43cf197d57f5752410bd8549110ef4f5852bdfd8d557bf4a54c67c57",
+    "block-07-B-work.jsonl": "83c41288a8db9d1f850237fe2a1b9d90323bafc095e4c59ea5f54c0c57d24ed9"
+  },
+  "local_evidence_root": "woa-cross-project-reference-20261128/checks/cpu-hint-100ms/retry-1",
+  "promotion": {
+    "utc": "2026-11-29T11:08:25.262866+00:00",
+    "boot": 117759,
+    "runtime_sha256": "60391a68ae70850ee31b99593c65130b95dfe605ada3e64e39c5c61a4074099c",
+    "runtime_path": "%LOCALAPPDATA%\\SwitchWOA\\SwitchPowerTray\\SwitchPowerTray.exe",
+    "startup_entry": "existing registered startup task; registration unchanged",
+    "settings": {
+      "CursorHidden": 1,
+      "AutoHideCursor": 1,
+      "LastPowerMode": 1,
+      "LastFanMode": 1
+    },
+    "rollback_file": "SwitchPowerTray.previous-45b42d784786.exe",
+    "rollback_sha256": "45b42d7847867098e9a1eccb4246ebb5dd00b21c838e717b24a8e1de8d96d637",
+    "gpu_components_and_permissions_unchanged": true,
+    "hardware_events_in_ab_window": 0,
+    "promotion_system_errors": [],
+    "owned_task_and_stage_removed": true
+  },
+  "source_sha256": {
+    "app/SwitchPowerTray/SwitchPowerTray.c": "51ec3d97e8b6b12717d80eaab3f4aa9457f50860151e5fc413eb1a6efe8f3abd",
+    "app/SwitchPowerTray/cpu_load.h": "11ed3cba9d7b558ae616ddd62f7677427f28b5651586f7079f6e9537a1422c30",
+    "app/SwitchPowerTray/tests/cpu_load_worker.c": "b27c5e714c2fd6d2ef73050453a6d99d6a4e83641f6339ccf223c6b3ac4f4858",
+    "app/SwitchPowerTray/build-tray.sh": "f27e2f69bc3b480171aeb2f9695d500cd91a53046f02f0a026d334deed8d0629"
+  },
+  "pe_machine": "ARM64 (0xAA64)"
+}

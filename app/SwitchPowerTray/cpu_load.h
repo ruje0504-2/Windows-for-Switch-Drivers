@@ -36,7 +36,7 @@ static DWORD WINAPI CpuLoadWorker(void *unused)
     SW_QUERY_SYSTEM query = ntdll ? (SW_QUERY_SYSTEM)(void *)GetProcAddress(ntdll, "NtQuerySystemInformation") : NULL;
     (void)unused;
     if (!query) return ERROR_PROC_NOT_FOUND;
-    while (WaitForSingleObject(g_loadStop, 250) == WAIT_TIMEOUT) {
+    while (WaitForSingleObject(g_loadStop, 100) == WAIT_TIMEOUT) {
         ULONG bytes = 0, count;
         unsigned int busy;
         DWORD err = 0;
