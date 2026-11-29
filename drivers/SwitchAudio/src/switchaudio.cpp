@@ -124,6 +124,7 @@
 
 #define ADMA_CH_CMD              0x00
 #define ADMA_CH_STATUS           0x0C
+#define ADMA_CH_STATUS_XFER_EN    (1u << 0)
 #define ADMA_CH_STATUS_PAUSED    (1u << 1)
 #define ADMA_CH_CTRL             0x24
 #define ADMA_CH_CTRL_PAUSE       (1u << 0)
@@ -148,6 +149,7 @@
 #define SA_PERIODS               8u
 #define SA_PERIOD_ALIGN          64u            /* one ADMA burst */
 #define SA_MIN_PERIOD            1024u          /* 256 frames, 5.3 ms */
+#define SA_MAX_BUFFER            0x10000u       /* existing WaveRT device limit */
 
 /* ------------------------------------------------------------ the hardware */
 
@@ -166,11 +168,27 @@
 #define SA_HP_VOL                0x1818u         /* -24 dB, as UEFI R403 */
 #define SA_MUTE                  0x8080u
 
+class CSaStream;
+
 typedef struct _SA_HW {
     volatile UCHAR *Ahub;
     volatile UCHAR *Adma;
     KSPIN_LOCK Lock;
+    KMUTEX Control;
     BOOLEAN Ready;
+    BOOLEAN Changing;
+    BOOLEAN Quiesced;
+    BOOLEAN Faulted;
+    PVOID BufferOwner;               /* the single render pin's allocation */
+    PVOID DmaOwner;
+    HANDLE LifetimeThread;
+    KEVENT LifetimeStop;
+    BOOLEAN StopLifetime;
+    ULONG Streams;
+    CSaStream *DeferredRelease;
+    PMDL HeldMdl;
+    PPORTWAVERTSTREAM HeldPort;
+    PVOID HeldTone;
     HANDLE Spb;                     /* the codec on I2C1 */
     volatile UCHAR *Gpio;
     PKTHREAD JackThread;
@@ -225,11 +243,149 @@ static ULONG SaCheckApe(VOID)
     return Ok;
 }
 
-static VOID SaAdmaStop(VOID)
-{
-    if (g_Hw.Adma != NULL) {
-        WrAdma(ADMA_CH_CMD, 0);
+/* Control callbacks run at PASSIVE_LEVEL. Position sampling uses only Lock;
+ * Changing prevents it from reading MMIO while a bounded handshake is in
+ * progress. Do not hold a spin lock throughout the hardware wait. */
+class SaControlGuard final {
+public:
+    SaControlGuard() {
+        KIRQL Irql;
+        (VOID)KeWaitForSingleObject(&g_Hw.Control, Executive, KernelMode, FALSE, NULL);
+        KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+        g_Hw.Changing = TRUE;
+        KeReleaseSpinLock(&g_Hw.Lock, Irql);
     }
+    ~SaControlGuard() {
+        AllowPosition();
+        KeReleaseMutex(&g_Hw.Control, FALSE);
+    }
+    VOID AllowPosition() {
+        KIRQL Irql;
+        KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+        g_Hw.Changing = FALSE;
+        KeReleaseSpinLock(&g_Hw.Lock, Irql);
+    }
+};
+
+/* This dormant thread owns an I/O-manager reference to the miniport driver.
+ * Pin the image, not the FDO: normal PortCls device removal must still run.
+ * It exits after a confirmed clean stop. If a buffer cannot be retired, the
+ * driver, allocator reference and that one buffer remain alive until reboot;
+ * removal never silently turns an uncertain DMA address into reusable RAM. */
+static VOID SaLifetimeThread(PVOID Context);
+
+static NTSTATUS SaStartLifetime(PDEVICE_OBJECT DeviceObject)
+{
+    OBJECT_ATTRIBUTES Attributes;
+    KIRQL Irql;
+    KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+    g_Hw.StopLifetime = FALSE;
+    BOOLEAN Running = g_Hw.LifetimeThread != NULL;
+    KeReleaseSpinLock(&g_Hw.Lock, Irql);
+    if (Running) return STATUS_SUCCESS;
+    KeClearEvent(&g_Hw.LifetimeStop);
+    InitializeObjectAttributes(&Attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE Thread = NULL;
+    NTSTATUS Status = IoCreateSystemThread(DeviceObject->DriverObject, &Thread, SYNCHRONIZE,
+                                          &Attributes, NULL, NULL, SaLifetimeThread, NULL);
+    KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+    g_Hw.LifetimeThread = NT_SUCCESS(Status) ? Thread : NULL;
+    KeReleaseSpinLock(&g_Hw.Lock, Irql);
+    return Status;
+}
+
+static VOID SaEndLifetime(VOID)
+{
+    KIRQL Irql;
+    KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+    g_Hw.StopLifetime = TRUE;
+    KeReleaseSpinLock(&g_Hw.Lock, Irql);
+    KeSetEvent(&g_Hw.LifetimeStop, IO_NO_INCREMENT, FALSE);
+}
+
+/* Called by serialized control paths, never with Lock held. The Tegra210
+ * ADMA completion bit is STATUS.XFER_EN, not the value just written to CMD. */
+static NTSTATUS SaAdmaStop(VOID)
+{
+    if (g_Hw.Quiesced) return STATUS_SUCCESS;
+    NTSTATUS Status = STATUS_DEVICE_NOT_READY;
+    if (g_Hw.Adma != NULL && SaCheckApe() == 0xF) {
+        WrAdma(ADMA_CH_CMD, 0);
+        for (ULONG Wait = 0; Wait < 500; ++Wait) {
+            if ((RdAdma(ADMA_CH_STATUS) & ADMA_CH_STATUS_XFER_EN) == 0) {
+                KIRQL Irql;
+                KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+                g_Hw.Quiesced = TRUE;
+                g_Hw.DmaOwner = NULL;
+                g_Hw.Faulted = FALSE;
+                KeReleaseSpinLock(&g_Hw.Lock, Irql);
+                return STATUS_SUCCESS;
+            }
+            KeStallExecutionProcessor(20);
+        }
+        Status = STATUS_IO_TIMEOUT;
+    }
+    KIRQL Irql;
+    KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+    g_Hw.Faulted = TRUE;
+    KeReleaseSpinLock(&g_Hw.Lock, Irql);
+    return Status;
+}
+
+static NTSTATUS SaAdmaPause(VOID)
+{
+    NTSTATUS Status = STATUS_DEVICE_NOT_READY;
+    if (g_Hw.Adma != NULL && SaCheckApe() == 0xF) {
+        WrAdma(ADMA_CH_CTRL, ADMA_CTRL_TX1 | ADMA_CH_CTRL_PAUSE);
+        for (ULONG Wait = 0; Wait < 100; ++Wait) {
+            ULONG Value = RdAdma(ADMA_CH_STATUS);
+            if (Value != MAXULONG && (Value & ADMA_CH_STATUS_PAUSED) != 0)
+                return STATUS_SUCCESS;
+            KeStallExecutionProcessor(10);
+        }
+        WrAdma(ADMA_CH_CTRL, ADMA_CTRL_TX1);
+        Status = STATUS_IO_TIMEOUT;
+    }
+    KIRQL Irql;
+    KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+    g_Hw.Faulted = TRUE;
+    KeReleaseSpinLock(&g_Hw.Lock, Irql);
+    return Status;
+}
+
+/* Lock is held; no allocation and no wait is permitted on this path. */
+static VOID SaHoldBuffer(PMDL Mdl, PPORTWAVERTSTREAM Port)
+{
+    NT_ASSERT(g_Hw.LifetimeThread != NULL);
+    NT_ASSERT(g_Hw.HeldMdl == NULL || g_Hw.HeldMdl == Mdl);
+    if (g_Hw.HeldMdl == NULL) {
+        Port->AddRef();
+        g_Hw.HeldPort = Port;
+        g_Hw.HeldMdl = Mdl;
+    }
+    g_Hw.Faulted = TRUE;
+    g_Hw.BufferOwner = NULL;
+}
+
+/* After a later confirmed stop, a control callback can reclaim a previously
+ * retained buffer using the same PortCls allocator that created it. */
+static VOID SaReleaseHeld(VOID)
+{
+    if (!g_Hw.Quiesced) return;
+    KIRQL Irql;
+    KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+    PMDL Mdl = g_Hw.HeldMdl;
+    PPORTWAVERTSTREAM Port = g_Hw.HeldPort;
+    PVOID Tone = g_Hw.HeldTone;
+    g_Hw.HeldMdl = NULL;
+    g_Hw.HeldPort = NULL;
+    g_Hw.HeldTone = NULL;
+    KeReleaseSpinLock(&g_Hw.Lock, Irql);
+    if (Mdl != NULL) {
+        Port->FreePagesFromMdl(Mdl);
+        Port->Release();
+    }
+    if (Tone != NULL) MmFreeContiguousMemory(Tone);
 }
 
 static VOID SaTraceAs(PCWSTR Prefix, PCWSTR Name, ULONG Value)
@@ -314,7 +470,7 @@ static ULONG SaRun100CaptureTime(VOID)
 /* 1.0.0.2: Parameters\TestTone = 1 plays one second of 1 kHz (-18 dBFS) at the
    next start, from the driver's own buffer: checks the hardware path without
    the Windows audio engine. The value is cleared afterwards. */
-static VOID SaTestTone(VOID)
+static NTSTATUS SaTestTone(VOID)
 {
     PHYSICAL_ADDRESS Low, High, Skip;
     ULONG *Words;
@@ -335,7 +491,7 @@ static VOID SaTestTone(VOID)
                                                     MM_ANY_NODE_OK);
     if (Words == NULL) {
         SaTrace(L"ToneResult", 1);
-        return;
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
     for (Index = 0; Index < 48; ++Index) {
         Words[Index] = ((ULONG)(USHORT)Sine[Index] << 16) | (USHORT)Sine[Index];
@@ -353,14 +509,16 @@ static VOID SaTestTone(VOID)
     WrAdma(ADMA_CH_LOWER_TRG, 0);
     WrAdma(ADMA_CH_FIFO_CTRL, ADMA_FIFO_TX3);
     WrAdma(ADMA_CH_CONFIG, ADMA_CONFIG(1));
+    g_Hw.Quiesced = FALSE;
     WrAdma(ADMA_CH_CMD, 1);
     SaSleepMs(500);
     SaSnapshot(L"Tone");
     SaSleepMs(500);
-    SaAdmaStop();
-    SaSleepMs(5);
-    MmFreeContiguousMemory(Words);
-    SaTrace(L"ToneResult", 2);
+    NTSTATUS Status = SaAdmaStop();
+    if (NT_SUCCESS(Status)) MmFreeContiguousMemory(Words);
+    else g_Hw.HeldTone = Words;
+    SaTrace(L"ToneResult", NT_SUCCESS(Status) ? 2 : 3);
+    return Status;
 }
 
 /* ------------------------------------------------------------ C++ support */
@@ -503,18 +661,32 @@ public:
     {
         LONG Ref = InterlockedDecrement(&m_Ref);
         if (Ref == 0) {
-            KIRQL Irql;
-            KeAcquireSpinLock(&g_Hw.Lock, &Irql);
-            if (m_Started) {
-                SaAdmaStop();
-                m_Started = FALSE;
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                FinalRelease();
+            } else {
+                KIRQL Irql;
+                KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+                NT_ASSERT(g_Hw.DeferredRelease == NULL);
+                g_Hw.DeferredRelease = this;
+                KeReleaseSpinLock(&g_Hw.Lock, Irql);
+                KeSetEvent(&g_Hw.LifetimeStop, IO_NO_INCREMENT, FALSE);
             }
-            KeReleaseSpinLock(&g_Hw.Lock, Irql);
-            m_PortStream->Release();
-            delete this;
-            SaCall(0xA);
         }
         return (ULONG)Ref;
+    }
+
+    VOID FinalRelease()
+    {
+        if (m_Mdl != NULL) FreeAudioBuffer(m_Mdl, m_BufferSize);
+        m_PortStream->Release();
+        KIRQL Irql;
+        KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+        NT_ASSERT(g_Hw.Streams == 1);
+        --g_Hw.Streams;
+        KeReleaseSpinLock(&g_Hw.Lock, Irql);
+        KeSetEvent(&g_Hw.LifetimeStop, IO_NO_INCREMENT, FALSE);
+        delete this;
+        SaCall(0xA);
     }
 
     IMP_IMiniportWaveRTStream;
@@ -560,6 +732,30 @@ public:
     }
 };
 
+static VOID SaLifetimeThread(PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    for (;;) {
+        (VOID)KeWaitForSingleObject(&g_Hw.LifetimeStop, Executive, KernelMode, FALSE, NULL);
+        KIRQL Irql;
+        KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+        CSaStream *Release = g_Hw.DeferredRelease;
+        g_Hw.DeferredRelease = NULL;
+        KeReleaseSpinLock(&g_Hw.Lock, Irql);
+        if (Release != NULL) Release->FinalRelease();
+        KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+        BOOLEAN Done = g_Hw.StopLifetime && g_Hw.Quiesced && g_Hw.Streams == 0 &&
+            g_Hw.HeldMdl == NULL && g_Hw.HeldTone == NULL;
+        HANDLE Thread = Done ? g_Hw.LifetimeThread : NULL;
+        if (Done) g_Hw.LifetimeThread = NULL;
+        KeReleaseSpinLock(&g_Hw.Lock, Irql);
+        if (Done) {
+            ZwClose(Thread);
+            return;
+        }
+    }
+}
+
 STDMETHODIMP_(NTSTATUS) CSaStream::SetFormat(PKSDATAFORMAT DataFormat)
 {
     SaCall(2);
@@ -570,20 +766,28 @@ STDMETHODIMP_(NTSTATUS) CSaStream::SetState(KSSTATE State)
 {
     KIRQL Irql;
     LARGE_INTEGER Freq;
-    LONGLONG Now = KeQueryPerformanceCounter(&Freq).QuadPart;
-    ULONG Wait;
+    LONGLONG Now;
+    NTSTATUS Status = STATUS_SUCCESS;
     BOOLEAN Starting = FALSE, Stopping = FALSE;
     ULONGLONG StoppedPeriods = 0;
 
     SaCall(9);
 
-    KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+    SaControlGuard Control;
+    Now = KeQueryPerformanceCounter(&Freq).QuadPart;
+    if (!g_Hw.Ready && State != KSSTATE_STOP && State != KSSTATE_ACQUIRE)
+        return STATUS_DEVICE_NOT_READY;
     switch (State) {
     case KSSTATE_RUN:
-        if (m_Mdl == NULL || m_Period == 0) {
+        if (g_Hw.Faulted || m_Mdl == NULL || m_Period == 0 || g_Hw.LifetimeThread == NULL) {
+            Status = STATUS_DEVICE_NOT_READY;
             break;
         }
-        if (!m_Started) {
+        if (g_Hw.DmaOwner != NULL && g_Hw.DmaOwner != this) {
+            Status = STATUS_DEVICE_BUSY;
+            break;
+        }
+        if (!m_Started || g_Hw.DmaOwner != this) {
             /* The path UEFI left running; make sure it still is. */
             WrAhub(ADMAIF_GLOBAL_ENABLE, 1);
             WrAhub(ADMAIF_TX1_ENABLE, 1);
@@ -598,11 +802,15 @@ STDMETHODIMP_(NTSTATUS) CSaStream::SetState(KSSTATE State)
             WrAdma(ADMA_CH_FIFO_CTRL, ADMA_FIFO_TX3);
             WrAdma(ADMA_CH_CONFIG, ADMA_CONFIG(SA_PERIODS));
             m_Periods = 0;
+            KeAcquireSpinLock(&g_Hw.Lock, &Irql);
             m_LastOffset = 0;
+            KeReleaseSpinLock(&g_Hw.Lock, Irql);
             m_Frequency = Freq.QuadPart;
             m_LastChange = Now;
             m_LastPoll = Now;
             m_Gaps = 0;
+            g_Hw.Quiesced = FALSE;
+            g_Hw.DmaOwner = this;
             WrAdma(ADMA_CH_CMD, 1);
             /* XFER_STATUS restarts from 0 on the enable: read it after. */
             m_LastXfer = RdAdma(ADMA_CH_XFER_STATUS) & 0xFFFF;
@@ -615,32 +823,40 @@ STDMETHODIMP_(NTSTATUS) CSaStream::SetState(KSSTATE State)
         }
         break;
     case KSSTATE_PAUSE:
-        if (m_Started && m_State == KSSTATE_RUN) {
-            UpdatePeriods(Now);
-            WrAdma(ADMA_CH_CTRL, ADMA_CTRL_TX1 | ADMA_CH_CTRL_PAUSE);
-            for (Wait = 0; Wait < 100 && (RdAdma(ADMA_CH_STATUS) & ADMA_CH_STATUS_PAUSED) == 0; ++Wait) {
-                KeStallExecutionProcessor(10);
-            }
+        if (m_Started && g_Hw.DmaOwner == this && m_State == KSSTATE_RUN) {
+            Status = SaAdmaPause();
+            if (NT_SUCCESS(Status)) UpdatePeriods(KeQueryPerformanceCounter(NULL).QuadPart);
         }
         break;
     case KSSTATE_STOP:
     case KSSTATE_ACQUIRE:
-        if (m_Started) {
-            UpdatePeriods(Now);
+        if (m_Started && g_Hw.DmaOwner == this) {
+            Status = SaAdmaStop();
+            if (!NT_SUCCESS(Status)) break;
+            UpdatePeriods(KeQueryPerformanceCounter(NULL).QuadPart);
             StoppedPeriods = m_Periods;
             Stopping = TRUE;
-            SaAdmaStop();
             m_Started = FALSE;
         }
+        m_Started = FALSE;
         m_Periods = 0;
+        KeAcquireSpinLock(&g_Hw.Lock, &Irql);
         m_LastOffset = 0;
+        KeReleaseSpinLock(&g_Hw.Lock, Irql);
         break;
     default:
+        Status = STATUS_INVALID_PARAMETER;
         break;
     }
-    m_State = State;
-    g_StateLog = (g_StateLog << 4) | ((ULONG)State & 0xF);
-    KeReleaseSpinLock(&g_Hw.Lock, Irql);
+    if (NT_SUCCESS(Status)) {
+        m_State = State;
+        g_StateLog = (g_StateLog << 4) | ((ULONG)State & 0xF);
+    }
+    Control.AllowPosition();
+    if (!NT_SUCCESS(Status)) {
+        SaTrace(L"StateStatus", (ULONG)Status);
+        return Status;
+    }
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
         SaTrace(L"StateLog", g_StateLog);
     }
@@ -660,7 +876,10 @@ STDMETHODIMP_(NTSTATUS) CSaStream::SetState(KSSTATE State)
         } else if (State == KSSTATE_STOP || State == KSSTATE_ACQUIRE) {
             if (Stopping) {
                 SaTrace(L"StopPeriods", (ULONG)StoppedPeriods);
-                SaTrace(L"StopPositionCalls", m_PosCalls);
+                KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+                ULONG Calls = m_PosCalls;
+                KeReleaseSpinLock(&g_Hw.Lock, Irql);
+                SaTrace(L"StopPositionCalls", Calls);
                 SaTrace(L"StopGaps", m_Gaps);
                 SaSnapshot(L"Stop");
                 SnapshotPcm(L"Stop");
@@ -678,7 +897,9 @@ STDMETHODIMP_(NTSTATUS) CSaStream::GetPosition(PKSAUDIO_POSITION Position)
     SaCall(8);
     KeAcquireSpinLock(&g_Hw.Lock, &Irql);
     ++m_PosCalls;
-    if (m_Started && m_Period != 0) {
+    Offset = m_LastOffset;
+    if (g_Hw.Ready && !g_Hw.Changing && !g_Hw.Faulted &&
+        g_Hw.DmaOwner == this && m_Started && m_Period != 0) {
         LONGLONG Now = KeQueryPerformanceCounter(NULL).QuadPart;
         ULONGLONG Inside = 0;
         UpdatePeriods(Now);
@@ -696,9 +917,9 @@ STDMETHODIMP_(NTSTATUS) CSaStream::GetPosition(PKSAUDIO_POSITION Position)
         }
         m_LastOffset = Offset;
     }
-    KeReleaseSpinLock(&g_Hw.Lock, Irql);
     Position->PlayOffset = Offset;
     Position->WriteOffset = (Offset + m_Period) % (m_BufferSize != 0 ? m_BufferSize : 1);
+    KeReleaseSpinLock(&g_Hw.Lock, Irql);
     return STATUS_SUCCESS;
 }
 
@@ -711,7 +932,11 @@ STDMETHODIMP_(NTSTATUS) CSaStream::AllocateAudioBuffer(ULONG RequestedSize, PMDL
     PVOID Va;
 
     SaCall(3);
-    if (m_Mdl != NULL) {
+    SaControlGuard Control;
+    if (!g_Hw.Ready || g_Hw.Faulted || g_Hw.HeldMdl != NULL || g_Hw.HeldTone != NULL)
+        return STATUS_DEVICE_NOT_READY;
+    if (RequestedSize > SA_MAX_BUFFER) return STATUS_INVALID_PARAMETER;
+    if (m_Mdl != NULL || g_Hw.BufferOwner != NULL) {
         return STATUS_DEVICE_BUSY;
     }
     if (Period < SA_MIN_PERIOD) Period = SA_MIN_PERIOD;
@@ -729,10 +954,14 @@ STDMETHODIMP_(NTSTATUS) CSaStream::AllocateAudioBuffer(ULONG RequestedSize, PMDL
         RtlZeroMemory(Va, (SIZE_T)Period * SA_PERIODS);
         m_PortStream->UnmapAllocatedPages(Va, Mdl);
     }
+    KIRQL Irql;
+    KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+    g_Hw.BufferOwner = this;
     m_Mdl = Mdl;
     m_Period = Period;
     m_BufferSize = Period * SA_PERIODS;
     m_Phys = (ULONG)Phys.QuadPart;
+    KeReleaseSpinLock(&g_Hw.Lock, Irql);
     *AudioBufferMdl = Mdl;
     *ActualSize = m_BufferSize;
     *OffsetFromFirstPage = 0;
@@ -748,19 +977,23 @@ STDMETHODIMP_(VOID) CSaStream::FreeAudioBuffer(PMDL AudioBufferMdl, ULONG Buffer
 {
     UNREFERENCED_PARAMETER(BufferSize);
     SaCall(4);
-    if (AudioBufferMdl != NULL) {
+    SaControlGuard Control;
+    if (AudioBufferMdl != NULL && AudioBufferMdl == m_Mdl) {
+        NTSTATUS Status = STATUS_SUCCESS;
+        if (g_Hw.DmaOwner == this) Status = SaAdmaStop();
         KIRQL Irql;
         KeAcquireSpinLock(&g_Hw.Lock, &Irql);
-        if (m_Started) {
-            SaAdmaStop();
-            m_Started = FALSE;
-        }
+        if (!NT_SUCCESS(Status)) SaHoldBuffer(AudioBufferMdl, m_PortStream);
+        m_Started = FALSE;
+        m_Mdl = NULL;
+        m_Period = 0;
+        m_BufferSize = 0;
+        m_LastOffset = 0;
+        g_Hw.BufferOwner = NULL;
         KeReleaseSpinLock(&g_Hw.Lock, Irql);
-        m_PortStream->FreePagesFromMdl(AudioBufferMdl);
+        if (NT_SUCCESS(Status)) m_PortStream->FreePagesFromMdl(AudioBufferMdl);
+        else SaTrace(L"DmaRetainedStatus", (ULONG)Status);
     }
-    m_Mdl = NULL;
-    m_Period = 0;
-    m_BufferSize = 0;
 }
 
 STDMETHODIMP_(VOID) CSaStream::GetHWLatency(KSRTAUDIO_HWLATENCY *hwLatency)
@@ -851,8 +1084,22 @@ STDMETHODIMP_(NTSTATUS) CSaWave::NewStream(PMINIPORTWAVERTSTREAM *Stream, PPORTW
     if (Capture || Pin != 0 || !SaFormatOk(DataFormat)) {
         return STATUS_INVALID_PARAMETER;
     }
+    SaControlGuard Control;
+    if (!g_Hw.Ready || g_Hw.Faulted || g_Hw.HeldMdl != NULL || g_Hw.HeldTone != NULL)
+        return STATUS_DEVICE_NOT_READY;
+    KIRQL Irql;
+    KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+    if (g_Hw.Streams != 0) {
+        KeReleaseSpinLock(&g_Hw.Lock, Irql);
+        return STATUS_DEVICE_BUSY;
+    }
+    ++g_Hw.Streams;
+    KeReleaseSpinLock(&g_Hw.Lock, Irql);
     New = SA_NEW CSaStream(PortStream);
     if (New == NULL) {
+        KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+        --g_Hw.Streams;
+        KeReleaseSpinLock(&g_Hw.Lock, Irql);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     *Stream = New;
@@ -869,7 +1116,7 @@ STDMETHODIMP_(NTSTATUS) CSaWave::GetDeviceDescription(PDEVICE_DESCRIPTION Device
     DeviceDescription->ScatterGather = FALSE;
     DeviceDescription->Dma32BitAddresses = TRUE;
     DeviceDescription->InterfaceType = PNPBus;
-    DeviceDescription->MaximumLength = 0x10000;
+    DeviceDescription->MaximumLength = SA_MAX_BUFFER;
     return STATUS_SUCCESS;
 }
 
@@ -1140,10 +1387,17 @@ static NTSTATUS SaStartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELI
     CSaWave *Wave;
     CSaTopo *Topo;
     NTSTATUS Status;
+    SaControlGuard Control;
+    if (g_Hw.Faulted || g_Hw.HeldMdl != NULL || g_Hw.HeldTone != NULL)
+        return STATUS_DEVICE_NOT_READY;
+    KIRQL Irql;
+    KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+    g_Hw.Ready = FALSE;
+    KeReleaseSpinLock(&g_Hw.Lock, Irql);
 
     (VOID)RtlCreateRegistryKey(RTL_REGISTRY_SERVICES, g_ParamsPath);
     SaTrace(L"Stage", 1);
-    SaTrace(L"DriverVersion", 9);
+    SaTrace(L"DriverVersion", 11);
     Mem0 = ResourceList->FindTranslatedEntry(CmResourceTypeMemory, 0);
     Mem1 = ResourceList->FindTranslatedEntry(CmResourceTypeMemory, 1);
     if (Mem0 == NULL || Mem1 == NULL || Mem0->u.Memory.Length < AHUB_LENGTH || Mem1->u.Memory.Length < ADMA_LENGTH) {
@@ -1166,7 +1420,11 @@ static NTSTATUS SaStartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELI
     if (g_Hw.Ahub == NULL || g_Hw.Adma == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    SaAdmaStop();
+    Status = SaAdmaStop();
+    if (!NT_SUCCESS(Status)) {
+        SaTrace(L"StartStopStatus", (ULONG)Status);
+        return Status;
+    }
     SaTrace(L"I2sEnable", RdAhub(I2S1_ENABLE));
     SaTrace(L"I2sCtrl", RdAhub(I2S1_CTRL));
     SaTrace(L"Xbar", RdAhub(XBAR_I2S1_RX_MUX));
@@ -1176,6 +1434,8 @@ static NTSTATUS SaStartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELI
         return STATUS_DEVICE_NOT_READY;
     }
     SaTrace(L"Stage", 2);
+    Status = SaStartLifetime(DeviceObject);
+    if (!NT_SUCCESS(Status)) return Status;
     // These always-on registers expose the electrical/clock state inherited
     // from firmware; AHUB activity alone cannot prove signals reach the codec.
     SaTrace(L"PadPower", ReadPhys(PMC_PHYS + 0x44));
@@ -1192,7 +1452,11 @@ static NTSTATUS SaStartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELI
     SaTrace(L"I2sTiming", RdAhub(0x10A4));
     SaSnapshot(L"Start");
     if (SaReadParam(L"TestTone") != 0) {
-        SaTestTone();
+        Status = SaTestTone();
+        if (!NT_SUCCESS(Status) && g_Hw.HeldTone != NULL) {
+            SaEndLifetime();
+            return Status;
+        }
     }
 
     Wave = SA_NEW CSaWave();
@@ -1200,6 +1464,7 @@ static NTSTATUS SaStartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELI
     if (Wave == NULL || Topo == NULL) {
         if (Wave != NULL) Wave->Release();
         if (Topo != NULL) Topo->Release();
+        SaEndLifetime();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     Status = SaInstallSubdevice(DeviceObject, Irp, L"Wave", CLSID_PortWaveRT, static_cast<IMiniportWaveRT *>(Wave),
@@ -1219,10 +1484,12 @@ static NTSTATUS SaStartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELI
     if (WavePort != NULL) WavePort->Release();
     if (TopoPort != NULL) TopoPort->Release();
     if (NT_SUCCESS(Status)) {
+        KeAcquireSpinLock(&g_Hw.Lock, &Irql);
         g_Hw.Ready = TRUE;
+        KeReleaseSpinLock(&g_Hw.Lock, Irql);
         SaTrace(L"Stage", 3);
         SaJackStart(ResourceList);
-    }
+    } else SaEndLifetime();
     return Status;
 }
 
@@ -1233,14 +1500,21 @@ static NTSTATUS SaDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     UCHAR Minor = IoGetCurrentIrpStackLocation(Irp)->MinorFunction;
     NTSTATUS Status;
     if (Minor == IRP_MN_STOP_DEVICE || Minor == IRP_MN_REMOVE_DEVICE || Minor == IRP_MN_SURPRISE_REMOVAL) {
-        KIRQL Irql;
         SaJackStop();
+        SaControlGuard Control;
+        KIRQL Irql;
         KeAcquireSpinLock(&g_Hw.Lock, &Irql);
-        SaAdmaStop();
+        g_Hw.Ready = FALSE;
         KeReleaseSpinLock(&g_Hw.Lock, Irql);
+        NTSTATUS StopStatus = SaAdmaStop();
+        if (NT_SUCCESS(StopStatus)) SaReleaseHeld();
+        SaTrace(L"PnpStopStatus", (ULONG)StopStatus);
     }
     Status = g_PcPnp(DeviceObject, Irp);
+    if (Minor == IRP_MN_STOP_DEVICE || Minor == IRP_MN_REMOVE_DEVICE || Minor == IRP_MN_SURPRISE_REMOVAL)
+        SaEndLifetime();
     if (Minor == IRP_MN_REMOVE_DEVICE) {
+        SaControlGuard Control;
         if (g_Hw.Ahub != NULL) MmUnmapIoSpace((PVOID)g_Hw.Ahub, AHUB_LENGTH);
         if (g_Hw.Adma != NULL) MmUnmapIoSpace((PVOID)g_Hw.Adma, ADMA_LENGTH);
         g_Hw.Ahub = NULL;
@@ -1252,6 +1526,11 @@ static NTSTATUS SaDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
 static NTSTATUS SaAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject)
 {
+    KIRQL Irql;
+    KeAcquireSpinLock(&g_Hw.Lock, &Irql);
+    BOOLEAN Faulted = g_Hw.Faulted || g_Hw.HeldMdl != NULL || g_Hw.HeldTone != NULL;
+    KeReleaseSpinLock(&g_Hw.Lock, Irql);
+    if (Faulted) return STATUS_DEVICE_NOT_READY;
     return PcAddAdapterDevice(DriverObject, PhysicalDeviceObject, (PCPFNSTARTDEVICE)SaStartDevice, 2, 0);
 }
 
@@ -1261,6 +1540,8 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
 {
     NTSTATUS Status;
     KeInitializeSpinLock(&g_Hw.Lock);
+    KeInitializeMutex(&g_Hw.Control, 0);
+    KeInitializeEvent(&g_Hw.LifetimeStop, SynchronizationEvent, FALSE);
     KeInitializeEvent(&g_Hw.JackStop, NotificationEvent, FALSE);
     SaInitDescriptors();
     Status = PcInitializeAdapterDriver(DriverObject, RegistryPath, (PDRIVER_ADD_DEVICE)SaAddDevice);

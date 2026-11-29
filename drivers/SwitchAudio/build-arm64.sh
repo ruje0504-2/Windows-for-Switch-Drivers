@@ -6,6 +6,7 @@ out=${1:?output directory}
 : "${WDK_INCLUDE:?WDK Include/version}"
 : "${WDK_LIB:?WDK Lib/version/km/ARM64}"
 extra=${WDK_EXTRA_LIB:-$WDK_LIB}
+sdk=${SDK_INCLUDE:-$WDK_INCLUDE}
 cc=${CLANG_CL:-clang-cl}
 ld=${LLD_LINK:-lld-link}
 mkdir -p "$out"
@@ -15,7 +16,7 @@ mkdir -p "$out"
     -Wno-invalid-token-paste /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE \
     /DNTDDI_VERSION=0x0A000008 /D_WIN32_WINNT=0x0A00 /DPOOL_NX_OPTIN=1 \
     "/imsvc$WDK_INCLUDE/km/crt" "/imsvc$WDK_INCLUDE/km" \
-    "/imsvc$WDK_INCLUDE/shared" "/imsvc$WDK_INCLUDE/km/spb/1.0" \
+    "/imsvc$WDK_INCLUDE/shared" "/imsvc$sdk/shared" "/imsvc$WDK_INCLUDE/km/spb/1.0" \
     "/Fo$out/switchaudio.obj" -- "$src/src/switchaudio.cpp"
 "$ld" /nologo /driver /subsystem:native,10.0 /machine:arm64 /entry:DriverEntry /nodefaultlib \
     /release /opt:ref /opt:icf /tsaware:no /timestamp:0 \
