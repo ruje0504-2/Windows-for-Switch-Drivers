@@ -1,0 +1,98 @@
+{
+  "date": "2026-11-29",
+  "hardware": "Switch Lite BCM4356, ACPI/SWOA0D01, Windows ARM64",
+  "version": "0.5.8.0",
+  "selected_baseline": true,
+  "source_commit": "fbc9fb24fb24fffd46dfab07b7472ee8e4fc07bc",
+  "package": {
+    "sys_sha256": "332273de65d52202bd7af3b7f99f2dea96a056db706858763a7f1af948c5c7b2",
+    "inf_sha256": "60185b4916864a1cda772adb5b12477df90db64f82d274cd79bcc9ed08f6cf2f",
+    "cat_sha256": "9f0f97ce2f6e038cb1409b811e730aff79464aea06356c056b73263fb97d0b0c"
+  },
+  "host": {
+    "dma_owner_asan_ubsan_cases": 13,
+    "dma_owner_tsan_cases": 13,
+    "existing_controls": 15,
+    "full_native_arm64_sys": "pass",
+    "unsigned_sys_sha256": "b56c527b92a52810687af331fecebb9e100d112b0a218f31c3a8bebc47bb3bb3"
+  },
+  "physical": {
+    "boot": 119813,
+    "code": 0,
+    "inf": "oem5.inf",
+    "loaded_path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\switchwifi.inf_arm64_298a5f59a6ed4a17\\switchwifi.sys",
+    "loaded_revision": 329728,
+    "integrity": {
+      "prepare-baseline": {
+        "rounds": 1,
+        "bytes_each_direction": 1048576,
+        "sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+        "passed": true
+      },
+      "trial-candidate": {
+        "rounds": 1,
+        "bytes_each_direction": 1048576,
+        "sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+        "passed": true
+      },
+      "trial-after-restart": {
+        "rounds": 1,
+        "bytes_each_direction": 1048576,
+        "sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+        "passed": true
+      },
+      "trial-restored": {
+        "rounds": 1,
+        "bytes_each_direction": 1048576,
+        "sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+        "passed": true
+      },
+      "promote-candidate": {
+        "rounds": 1,
+        "bytes_each_direction": 1048576,
+        "sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+        "passed": true
+      }
+    },
+    "candidate_device_rebind": "pass",
+    "original0.5.7.1_restoration": "pass",
+    "same_package_promotion": "pass",
+    "new_critical_or_whea_events": 0,
+    "windows_reboot_performed": false
+  },
+  "protected": {
+    "gpu_source": "53d164ff8285e75a592b60a881bbe69d6c7d76dc",
+    "gpu_kmd": "895d990179ba0cc1e0a67a5a7d72182112967a9d0e8b577afde57a73e69bda63",
+    "gpu_files": 126,
+    "private_entries": 5,
+    "audio_sys": "b551af151149d3e8c40ae9445ddb5ceb5ce505bfd5cc46e41daa906220cb7c7a",
+    "powertray": "60391a68ae70850ee31b99593c65130b95dfe605ada3e64e39c5c61a4074099c",
+    "battery_sys": "69d68c3927e462e41dab26b77f58894719dfcf156cf85433d0c984795381eb3d",
+    "charge_limit": 85,
+    "permanent": true,
+    "one_time": false,
+    "protected_unchanged": true
+  },
+  "cleanup": {
+    "archived_files": 137,
+    "tasks_removed": 3,
+    "owned_processes": 0,
+    "stage_removed": true,
+    "local_payload_server_stopped": true,
+    "device_window_released": true
+  },
+  "scope": "Normal function and resource lifecycle accepted; single fixed1MiB each direction per phase, not a sustained speed benchmark. Actual-source host models cover all three isolation failures and WDF parent deletion.",
+  "not_validated": [
+    "Physical all-reset-failed injection",
+    "Cold boot, suspend, sustained throughput or performance gain"
+  ],
+  "evidence": {
+    "checks/protocol-repair-20261129/wifi/physical/lease-return.json": "04e5db83f4a208f92a52c3492e9ca0850c8b6e02effd4c01cb0404747da41b77",
+    "checks/protocol-repair-20261129/wifi/physical/trial-qualified.json": "e000727f37da2e420fb0cb9ef7d719104a52fee14c3ebbb8c6bf0e6a49e46523",
+    "checks/protocol-repair-20261129/wifi/physical/promote-qualified.json": "70e25fd610723f535cef9f50fa0d2393611f83f89fac992a8474da9a1eb1ccb7",
+    "checks/protocol-repair-20261129/wifi/physical/cleanup.json": "971cfe1540e4686036b4337bfc4dd8c95fe4b8acddb7a49dc1e430bc03b20a89",
+    "checks/protocol-repair-20261129/wifi/host-final-asan/receipt.json": "94fe7ed7c931bd31c581eac8d2b3f5aed3f63cac7e8878b63e5b5f3077ce62af",
+    "checks/protocol-repair-20261129/wifi/host-final-tsan/receipt.json": "58106849e43b2a8cf86facd176de10709f78afe416a6c395f54be6965b26d484",
+    "checks/protocol-repair-20261129/wifi/build-final/receipt.json": "2733dec7b3b9982180b154224a7a9f94f554df9486184dd0f2e7cc229db3b487"
+  }
+}

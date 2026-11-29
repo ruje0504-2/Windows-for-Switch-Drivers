@@ -2,7 +2,7 @@
 
 Windows ARM64 driver for the BCM4356A3 PCIe radio on Switch Lite (HDH-001).
 
-**0.5.8.0 candidate — DMA ownership after failed removal, November 29.**
+**0.5.8.0 selected — DMA ownership after failed removal, November 29.**
 The existing chip-stop, endpoint-reset and ACPI-isolation sequence remains the
 release authority. If all three fail, HAL common buffers now belong to a
 separate nonpaged owner instead of WDF children that parent disposal could free.
@@ -21,7 +21,11 @@ followed by modeled WDF parent deletion, allocation errors and concurrent cold
 allocation/free. These are host models, not physical failure injection.
 `DmaOwnershipRevision=0x00050800` in the service key is written by the loaded
 DriverEntry for acceptance diagnostics; it is never read as configuration.
-Physical acceptance and baseline promotion are still pending.
+The signed ARM64 package passed loaded-path/hash/revision checks, bidirectional
+1MiB integrity transfers, device rebind, original0.5.7.1 restoration and same-package
+promotion on boot119813. The current adapter is Code0/oem5.inf. This adds normal
+function/lifecycle acceptance; it is not physical all-reset-failed injection or
+a throughput improvement claim. [Acceptance](tests/dma-owner-acceptance-20261129.json)
 
 **0.5.7.0 — owner-confirmed usable on the Lite, November 12.**
 After the signed update was staged on the SD card and all five installation
