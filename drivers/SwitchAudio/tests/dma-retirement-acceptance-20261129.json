@@ -1,0 +1,113 @@
+{
+  "date": "2026-11-29",
+  "hardware": "Switch Lite ACPI/SWOA0C01; Windows ARM64",
+  "version": "1.0.0.11",
+  "source_commit": "e31fd7584b9e28bc9d73f84e56fff39b3cafbee4",
+  "selected_baseline": true,
+  "package": {
+    "sys_sha256": "b551af151149d3e8c40ae9445ddb5ceb5ce505bfd5cc46e41daa906220cb7c7a",
+    "inf_sha256": "2aa0efbc435002f4dd52822944b10a8403064d539d83d65e8bf34857b4e57c2f",
+    "cat_sha256": "66155f52b453ec903dd631702b57ea99e961a8a1a09f3213625abb71a859342d"
+  },
+  "host": {
+    "actual_source_sha256": "4c5a6efbb20a9ec42fe569d767dc754b65583045c7b37a18212435ebfe8be198",
+    "asan_ubsan_cases": 14,
+    "tsan_cases": 14,
+    "run100_control": "pass",
+    "full_native_arm64_build": "pass",
+    "unsigned_sys_sha256": "cb8642c27added14f9f23619fc70e56e22aa35dc0b37148a2a02c8a928226c02"
+  },
+  "physical": {
+    "boot": 119813,
+    "code": 0,
+    "inf": "oem4.inf",
+    "loaded_path": "C:\\Windows\\System32\\drivers\\switchaudio.sys",
+    "trace_version": 11,
+    "candidate_silent_cycles": 21,
+    "candidate_pcm_cycles": 3,
+    "original_silent_cycles": 14,
+    "original_pcm_cycles": 2,
+    "candidate_devnode_restart": "pass",
+    "original_package_restore_and_same_package_promotion": "pass",
+    "latest_stop_adma_status": 2,
+    "latest_pnp_stop_status": 0,
+    "unexpected_reboot": false,
+    "new_critical_or_whea_events": 0,
+    "windows_reboot_performed": false
+  },
+  "restoration_executor": {
+    "original_trial_finished_success": false,
+    "original_reason": "rollback-select returned259 after candidate deletion had selected the original package",
+    "original_receipt_preserved": true,
+    "followup": "Original1.0.0.10 full SYS/INF identity, loaded module path, trace9, Code0, seven silent cycles and one PCM cycle verified separately before promotion; protected state unchanged",
+    "changed_kernel_binary_for_followup": false
+  },
+  "latency_observations": {
+    "prepare-baseline-cycles.stdout": {
+      "cycles": 7,
+      "start_median_ms": 7.083,
+      "stop_median_ms": 6.831,
+      "clock_progress_all": true
+    },
+    "trial-candidate-cycles.stdout": {
+      "cycles": 7,
+      "start_median_ms": 5.662,
+      "stop_median_ms": 4.979,
+      "clock_progress_all": true
+    },
+    "trial-after-restart-cycles.stdout": {
+      "cycles": 7,
+      "start_median_ms": 5.867,
+      "stop_median_ms": 8.415,
+      "clock_progress_all": true
+    },
+    "restore-followup-restored-cycles.stdout": {
+      "cycles": 7,
+      "start_median_ms": 6.673,
+      "stop_median_ms": 9.055,
+      "clock_progress_all": true
+    },
+    "scope": "One boot A-B-B-A lifecycle/latency observations; not randomised performance attribution, FPS, or stuck-DMA injection."
+  },
+  "protected": {
+    "gpu_source": "53d164ff8285e75a592b60a881bbe69d6c7d76dc",
+    "gpu_kmd": "895d990179ba0cc1e0a67a5a7d72182112967a9d0e8b577afde57a73e69bda63",
+    "gpu_files": 126,
+    "private_entries": 5,
+    "gpu_permission_unchanged": true,
+    "powertray": "60391a68ae70850ee31b99593c65130b95dfe605ada3e64e39c5c61a4074099c",
+    "battery": "69d68c3927e462e41dab26b77f58894719dfcf156cf85433d0c984795381eb3d",
+    "charge_limit": 85,
+    "daily_policy_unchanged": true
+  },
+  "cleanup": {
+    "archived_files": 210,
+    "owned_tasks_removed": 3,
+    "owned_processes": 0,
+    "stage_removed": true,
+    "original_backup_files_verified": 3,
+    "device_window_released": true
+  },
+  "not_validated": [
+    "Physical PAUSE/STOP timeout injection or DMA after failed removal",
+    "Cold boot, suspend/hibernate or long-duration audio",
+    "Acoustic quality and headphone/jack behavior",
+    "Attributable performance or FPS gain; no causal closure of the prior unexplained restart"
+  ],
+  "evidence": {
+    "checks/protocol-repair-20261129/audio/physical/lease-return.json": "fd72a76d6b832202bd330dbcbb32a3eb1a87d757e762481cd9c9e3480e715859",
+    "checks/protocol-repair-20261129/audio/physical/trial-qualified.json": "ca04782e3e72effc8759168ff65eeafd3e5e52f5bb25fc25635557521b04d199",
+    "checks/protocol-repair-20261129/audio/physical/restore-followup-qualified.json": "483c2c8d1054ba415ba9791e77e993610b8907a095536d493c42386b6b14dfdd",
+    "checks/protocol-repair-20261129/audio/physical/promote-qualified.json": "d89c740076b6b55bf1f43f04b02eeb863d3bab2ac2d76c70bb6d70f22b327f5d",
+    "checks/protocol-repair-20261129/audio/physical/final-qualified.json": "fb93e1c0463010ec9f1d3c3a2939a345e1a10221864a8fc3f26953132a58f645",
+    "checks/protocol-repair-20261129/audio/physical/cleanup.json": "971cfe1540e4686036b4337bfc4dd8c95fe4b8acddb7a49dc1e430bc03b20a89",
+    "checks/protocol-repair-20261129/audio/host-final-asan/receipt.json": "d24290b33df80fd41f0ba0199e0473cdbb5c5ec31faff8115b7f9398f33ba125",
+    "checks/protocol-repair-20261129/audio/host-final-tsan/receipt.json": "cf9202919ec7f92768ef6bc2f6953b429202ccab28f71a08a4b4d61fd3bb636c",
+    "checks/protocol-repair-20261129/audio/build-final/receipt.json": "dd860bb27d2aa4bbe66ef960893422be90f15d8d2b89b86ce90224284449f3e3"
+  },
+  "observer": {
+    "source": "tools/loaded-driver-image.c",
+    "source_sha256": "2fc06a5dfac968eff66737e2ea0d6328b53df5342f873cd80d588654808e4c13",
+    "purpose": "PSAPI kernel loaded-path observation, combined with new DriverEntry/Start trace and exact selected package hashes"
+  }
+}

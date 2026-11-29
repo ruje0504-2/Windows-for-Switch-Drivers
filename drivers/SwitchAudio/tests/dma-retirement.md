@@ -1,8 +1,8 @@
-# Audio 1.0.0.11 candidate
+# Audio 1.0.0.11 — selected November 29
 
 The previous PAUSE path returned success without a PAUSED acknowledgement;
 STOP wrote CMD=0 and could immediately free a buffer still visible to ADMA.
-The same issue existed in the private diagnostic-tone buffer. The candidate
+The same issue existed in the private diagnostic-tone buffer. This version
 checks Tegra210 STATUS.PAUSED and STATUS.XFER_EN with bounded waits, preserves
 the previous software state on failure, and serializes passive controls without
 holding the position spinlock throughout a hardware wait.
@@ -17,15 +17,21 @@ The original PortCls allocation and MmWriteCombined path remain unchanged.
 Local acceptance: actual-source tests cover 14 delayed/failing handshake,
 allocation, final-release, PnP, tone and concurrency cases under ASan/UBSan and
 TSan. The existing Run100 control and complete ARM64 SYS build also pass.
-The host substitutes registers, PortCls and I/O-manager references. They are
-not physical fault injection or Windows acceptance. Signing, deployment and
-baseline promotion are pending. No sound-quality or performance improvement
-is claimed; the earlier 100 ms diagnostic removal is a separate accepted change.
+The host substitutes registers, PortCls and I/O-manager references. These checks do
+not constitute physical fault injection. The signed package then passed actual
+loaded-path/hash/trace checks, 21 ordinary playback cycles and three PCM cycles
+across installation, device rebind and same-package promotion. Original1.0.0.10
+restoration was independently verified before selecting11. The first restore
+executor rejected an idempotent package-add return259; its failed receipt is
+preserved alongside the successful original-driver follow-up, not rewritten.
+The current normal-stop trace has XFER_EN clear. No performance, acoustic or
+cold-boot improvement is claimed; the earlier100ms diagnostic removal remains
+a separate change. [Acceptance](dma-retirement-acceptance-20261129.json)
 
-Run `python3 tests/test-dma-retirement.py --out <evidence>` from this directory;
+Run `python3 tests/test-dma-retirement.py --out <evidence>` from `drivers/SwitchAudio`;
 add `--sanitizer thread` for the concurrent-access check. Complete target build
 uses `build-arm64.sh` with WDK_INCLUDE, SDK_INCLUDE and WDK_LIB. The loaded
-candidate writes DriverVersion=11 in its existing diagnostic parameters.
+driver writes DriverVersion=11 in its existing diagnostic parameters.
 
 Register and lifetime references:
 
