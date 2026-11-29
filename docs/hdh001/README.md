@@ -78,6 +78,8 @@ and fallback remain unverified. See the [SD candidate status](../../drivers/Tegr
 
 ## Shared battery, RTC, and volume-button support
 
+The selected battery baseline is **1.0.0.15**, accepted on November 29. Its two hardware-reading battery-class callbacks reject stopped self-managed I/O under the existing device lock. Query/rebind, rollback and runtime identity checks passed without changing charging policy. See the [acceptance record](../../drivers/SwitchBattery/tests/suspend-query-acceptance-20261129.json) and [reproducible controls](../../drivers/SwitchBattery/tests/README.md). The older charging, shutdown and standby results below retain their original version scope.
+
 The companion firmware's `SWITCH_LITE_SYSTEM=1` option exposes the upstream BAT0, RTC0, and BTNS definitions on Lite. It requires the Lite fan/I2C1 and power/I2C5 profiles. Use `drivers/SwitchBattery` and `drivers/SwitchRtc` directly; no Lite-specific source copies are needed.
 
 - `switchbattery` 1.0.0.11 reads MAX17050 (I2C1, 0x36) and configures BQ24193 (I2C1, 0x6B). These two connections suffice for battery reporting and charge termination. The optional third BM92T connection is exposed when the companion firmware successfully prepares the USB-C host; it enables the separate PD/role-switching path. Its absence does not disable the charging policy below.
