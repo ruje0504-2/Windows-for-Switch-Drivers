@@ -63,6 +63,8 @@ if not args.build_only:
         str(root / "tests/test_join_timeout.c"), "-o", str(join_test)], check=True)
     subprocess.run([str(join_test)], check=True)
     subprocess.run([sys.executable, root / "tests/test-report.py", "--cc", args.cc], check=True)
+    subprocess.run([sys.executable, root / "tests/test-dma-owner.py", "--cc", args.cc,
+                    "--out", args.out / "dma-owner-host"], check=True)
 kmdf = args.kmdf_include or args.wdk_include.parent / "wdf/kmdf/1.33"
 kernel_cc = Path(args.cc).with_name("clang-cl" + Path(args.cc).suffix)
 kernel_flags = [str(kernel_cc), "--target=aarch64-pc-windows-msvc", "/c",
@@ -81,7 +83,7 @@ kernel_flags = [str(kernel_cc), "--target=aarch64-pc-windows-msvc", "/c",
     f"/imsvc{args.wdk_include / 'km/wlan/2.0'}",
     f"/imsvc{args.wdk_include / 'km/netcx/kmdf/adapter/2.2'}"]
 objects = []
-for source in sources + [root / "windows/transport.c", root / "windows/resources.c",
+for source in sources + [root / "windows/dma_owner.c", root / "windows/transport.c", root / "windows/resources.c",
                         root / "windows/chip.c", root / "windows/shared.c",
                         root / "windows/control.c", root / "windows/lifecycle.c",
                         root / "windows/firmware.c", root / "windows/capabilities.c",
