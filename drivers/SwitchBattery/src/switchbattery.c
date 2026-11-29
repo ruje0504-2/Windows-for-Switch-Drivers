@@ -750,7 +750,8 @@ NTSTATUS SwBatQueryInformation(PVOID Context, ULONG BatteryTag, BATTERY_QUERY_IN
         ULONG Kelvin10;
         NTSTATUS Status;
         WdfWaitLockAcquire(Dev->Lock, NULL);
-        Status = SwBatRead16(Dev->Gauge, GAUGE_TEMP, &Raw);
+        Status = Dev->Stopping ? STATUS_DEVICE_NOT_READY :
+            SwBatRead16(Dev->Gauge, GAUGE_TEMP, &Raw);
         WdfWaitLockRelease(Dev->Lock);
         if (!NT_SUCCESS(Status)) {
             return Status;
@@ -796,7 +797,10 @@ NTSTATUS SwBatQueryStatus(PVOID Context, ULONG BatteryTag, PBATTERY_STATUS Batte
         return STATUS_NO_SUCH_DEVICE;
     }
     WdfWaitLockAcquire(Dev->Lock, NULL);
-    Status = SwBatReadStatus(Dev, BatteryStatus);
+    /* battc enters before KMDF queue power management. A stopped query must
+     * neither issue SPB requests nor undo the suspend charging hold. */
+    Status = Dev->Stopping ? STATUS_DEVICE_NOT_READY :
+        SwBatReadStatus(Dev, BatteryStatus);
     if (NT_SUCCESS(Status)) {
         Dev->Last = *BatteryStatus;
     }
@@ -1214,7 +1218,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlCopyMemory(&SwBatParamsPath[RegistryPath->Length / sizeof(WCHAR)], L"\\Parameters", sizeof(L"\\Parameters"));
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, SwBatParamsPath);
     }
-    SwBatTrace(L"DriverVersion", 14);
+    SwBatTrace(L"DriverVersion", 15);
 
     WDF_DRIVER_CONFIG_INIT(&Config, SwBatEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);

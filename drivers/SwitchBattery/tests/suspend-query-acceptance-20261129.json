@@ -1,0 +1,30 @@
+{
+  "status": "local candidate; physical acceptance pending",
+  "candidate_version": "1.0.0.15",
+  "previous_version": "1.0.0.14",
+  "previous_signed_sys_sha256": "3db052e29ce3ea98f48704dd31222ab58cfbc9faccbb6cec278f732ef6772f60",
+  "problem": "BatteryClassIoctl enters through the WDM IRP preprocess callback, before KMDF queue power management. QueryStatus could perform SPB I/O and undo the charging hold after self-managed I/O suspend; BatteryTemperature could still issue SPB reads.",
+  "change": "Check Stopping under the existing device lock in both hardware-reading class callbacks, returning STATUS_DEVICE_NOT_READY while preserving static metadata access.",
+  "host_control": "python3 drivers/SwitchBattery/tests/test-suspend-queries.py",
+  "host_result": "pass with ASan and UBSan; the same control rejects the previous source at the expected stopped-query assertion",
+  "covered": [
+    "status and temperature queries after suspend",
+    "a query queued before suspend that acquires the lock after suspend",
+    "charging hold preserved without hardware reads or writes",
+    "static metadata while stopped",
+    "normal D0 queries",
+    "invalid battery tags and short metadata buffers",
+    "I2C errors propagate without publishing stale outputs"
+  ],
+  "existing_controls": [
+    "charge policy",
+    "IRP ownership",
+    "USB-PD current selection",
+    "charge-limit hysteresis",
+    "gauge telemetry conversion"
+  ],
+  "hardware": null,
+  "scope": "Correctness at the battery-class power-state boundary. No charging thresholds, current limits, voltage settings, PD policy or performance claim is changed. Host models do not establish a physical charging fault or the cause of an earlier reboot.",
+  "candidate_unsigned_arm64_sha256": "4623d6c97018e52c5d52e552408ebda6bdb3823a38c7ec7208e22818bef73a26",
+  "target_build": "Full ARM64 KMDF 1.15 SYS, WDK/SDK 26100, clang-cl /W4 /WX, lld-link"
+}
