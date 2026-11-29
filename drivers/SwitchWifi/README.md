@@ -2,6 +2,27 @@
 
 Windows ARM64 driver for the BCM4356A3 PCIe radio on Switch Lite (HDH-001).
 
+**0.5.8.0 candidate — DMA ownership after failed removal, November 29.**
+The existing chip-stop, endpoint-reset and ACPI-isolation sequence remains the
+release authority. If all three fail, HAL common buffers now belong to a
+separate nonpaged owner instead of WDF children that parent disposal could free.
+The owner retains the DMA adapter, PDO reference and a dormant driver-image
+thread pin. A second owner is refused while the first remains unresolved.
+Confirmed retirement frees buffers through the original HAL adapter and joins
+the pin thread. There is no polling thread, new reset or packet-path copy.
+
+The adapter uses the former KMDF common-buffer contract: version 3, PCI bus,
+32-bit scatter/gather logical addresses, 64-byte alignment and HAL-controlled
+cache policy. No physical-address substitution or AFI bypass is added. The
+existing packet, flow, completion, interrupt and barrier rules remain intact.
+`tests/test-dma-owner.py` exercises the actual owner, shared wrappers and
+stop/release bodies, including all three isolation successes, all failures
+followed by modeled WDF parent deletion, allocation errors and concurrent cold
+allocation/free. These are host models, not physical failure injection.
+`DmaOwnershipRevision=0x00050800` in the service key is written by the loaded
+DriverEntry for acceptance diagnostics; it is never read as configuration.
+Physical acceptance and baseline promotion are still pending.
+
 **0.5.7.0 — owner-confirmed usable on the Lite, November 12.**
 After the signed update was staged on the SD card and all five installation
 files passed readback, the owner confirmed that Wi-Fi 0.5.7 works. This is
@@ -134,7 +155,8 @@ transaction IDs, response IDs and command numbers distinguish completions from
 stale messages. Timeouts stop reuse until endpoint recovery.
 
 `core/msgbuf_ring.c` now connects that packet core to producer/consumer rings.
-`windows/transport.c` provides the KMDF DMA common buffers, TCM or host-memory
+`windows/dma_owner.c` owns HAL common buffers independently of WDF deletion.
+`windows/transport.c` provides TCM or host-memory
 indices, mailbox ISR, bounded DPC dispatch and interrupt quiescence. Each DPC
 handles at most 32 entries per completion ring, rotating which ring goes first;
 more work queues another DPC. Runtime traffic uses hardware interrupts, not a
