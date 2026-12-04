@@ -1,8 +1,26 @@
 # Switch Lite fan, CPU and memory control
 
-**SwitchFan 1.0.0.37** loaded with Code 0 on Stage 1 v2 boot `156489`. The reported EMC target and actual rate matched at 2500 MHz around the capture and 1600 MHz at handoff. Handheld mode was active, with no reported EMC or ACTMON errors. [Hardware identity](../../docs/hdh001/README.md#stage-1-v2-platform-drivers)
+## SwitchFan 1.0.0.38 on Switch Lite
 
-The event-driven EMC scheduler leaves its one-shot timer disarmed in steady state. The driver exposes GPU Pattern C notifications and drains outstanding work on shutdown. Thermal sampling remains active. Stage 2A ended before the paired GPU WAIT and idle-poll measurements. The owner observed that Pacecar's RAM frequency display can go stale at a steady operating point. A fix is planned for 1.0.0.38 and awaits hardware acceptance.
+On December 4, 2026, boot `158238` loaded `oem29.inf` with Code 0. The
+owner retained 1.0.0.38. The loaded SYS, DriverStore copy and System32 copy
+matched SHA-256 `12395373b694b984d6fdd48a8e6768132e583ed7fb6cdc2f86005a402a772763`.
+The read-only EMC query returned flags `0x36F` and a valid 1600 MHz reading.
+The driver diagnostics also recorded 2500 MHz. Pacecar's snapshot read
+1600 MHz with `ramSampleAgeMs = 0`. [Desktop measurements](../../docs/hdh001/dvfs-tray.md#pacecar-on-boot-158238)
+
+`IOCTL_SWFAN_GET_EMC_STATUS` reports `SampleAgeMs = 0` for a valid
+event-driven EMC rate so older HUDs can display RAM during steady clocks.
+Explicit `EmcPollMs` polling reports the time since the last clock readback.
+An invalid cache clears the runtime rate and its validity flags. The driver
+keeps the hardware timestamp and the existing on-demand refresh cadence.
+The steady-state one-shot timer stays disarmed. The change adds no polling.
+
+## Earlier hardware results
+
+**SwitchFan 1.0.0.37** loaded with Code 0 on Stage 1 v2 boot `156489`. The reported EMC target and actual rate matched at 2500 MHz around the capture and 1600 MHz at handoff. Handheld mode was active, with no reported EMC or ACTMON errors. The owner later observed that Pacecar's RAM readout could go stale at steady clocks. Stage 2A ended before the paired GPU WAIT and idle-poll measurements. [Stage 1 hardware identity](../../docs/hdh001/README.md#stage-1-v2-platform-drivers)
+
+The driver provides GPU Pattern C notifications and drains outstanding work on shutdown. Thermal sampling remains active.
 
 The November 15 owner test used Fan33/Core7/Battery14.
 Fan33 adds Noble ACTMON watermark interrupts and the actual Lite CPU→EMC

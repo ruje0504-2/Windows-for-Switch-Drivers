@@ -857,6 +857,9 @@ static VOID SwFanGetEmcStatus(PSWFAN_DEVICE Dev, SWFAN_EMC_STATUS *Out)
         Out->Flags &= ~(SWFAN_EMC_RATE_VALID|SWFAN_EMC_ACTMON_VALID|SWFAN_EMC_DYNAMIC_ENABLED|SWFAN_EMC_WATERMARK_IRQ|SWFAN_EMC_QOS_READY);
         Out->ActualKhz = 0;
         Out->AverageActiveKhz=Out->RawActiveKhz=Out->TargetKhz=0;
+    } else if (!Dev->EmcPollMs) {
+        /* A valid change-driven clock stays current for age-gated HUDs. */
+        Out->SampleAgeMs = 0;
     }
     SwFanCpuUnlock(Dev);
 }
