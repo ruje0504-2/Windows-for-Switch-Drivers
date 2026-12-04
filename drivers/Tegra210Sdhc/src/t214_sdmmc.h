@@ -16,11 +16,11 @@ static ULONG T214Read(PUCHAR Base, ULONG Offset)
 { return READ_REGISTER_ULONG((PULONG)(Base + Offset)); }
 static VOID T214Write(PUCHAR Base, ULONG Offset, ULONG Value)
 { WRITE_REGISTER_ULONG((PULONG)(Base + Offset), Value); }
-static BOOLEAN T214WaitClear(PUCHAR Base, ULONG Offset, ULONG Mask, ULONG Us)
+static BOOLEAN T214WaitClear(PSDHC_EXTENSION s, PUCHAR Base, ULONG Offset, ULONG Mask, ULONG Us)
 {
     for (ULONG i = 0; i < Us; i += 5) {
         if (!(T214Read(Base, Offset) & Mask)) return TRUE;
-        KeStallExecutionProcessor(5);
+        T214Stall(s, 5);
     }
     return FALSE;
 }
@@ -64,16 +64,17 @@ static NTSTATUS T214PmicMessage(PSDHC_EXTENSION s, BOOLEAN Read, ULONG *Word, UL
     if (!Read) T214Write(b, 12, *Word);
     T214Write(b, 0, 0x2800u | (Read ? 0x40u : 0u) | ((Bytes - 1) << 1));
     T214Write(b, 0x8c, 0x25);
-    if (!T214WaitClear(b, 0x8c, 1, 10000)) return STATUS_IO_TIMEOUT;
+    if (!T214WaitClear(s, b, 0x8c, 1, 10000)) return STATUS_IO_TIMEOUT;
     T214Write(b, 0, T214Read(b, 0) | 0x200);
-    KeStallExecutionProcessor(10);
-    if (!T214WaitClear(b, 0x1c, 0x100, 20000)) return STATUS_IO_TIMEOUT;
+    T214Stall(s, 10);
+    if (!T214WaitClear(s, b, 0x1c, 0x100, 20000)) return STATUS_IO_TIMEOUT;
     if (T214Read(b, 0x1c) & 0xf) return STATUS_IO_DEVICE_ERROR;
     if (Read) *Word = T214Read(b, 12);
     return STATUS_SUCCESS;
 }
-static NTSTATUS T214ResetI2c5ForDump(PUCHAR Car, PUCHAR I2c, BOOLEAN NeedBusClear)
+static NTSTATUS T214ResetI2c5ForDump(PSDHC_EXTENSION s, BOOLEAN NeedBusClear)
 {
+    PUCHAR Car = s->T214Car, I2c = s->T214I2c;
     const ULONG i2c5 = 1u << 15;
     ULONG divisor = 0x00050001u;
     if (Car != NULL) {
@@ -82,13 +83,13 @@ static NTSTATUS T214ResetI2c5ForDump(PUCHAR Car, PUCHAR I2c, BOOLEAN NeedBusClea
             if (current != 0) divisor = current;
         }
         T214Write(Car, 0x328, i2c5);
-        KeStallExecutionProcessor(5);
+        T214Stall(s, 5);
         if (!(T214Read(Car, 0x14) & i2c5)) return STATUS_DEVICE_POWER_FAILURE;
         T214Write(Car, 0x308, i2c5);
-        KeStallExecutionProcessor(5);
+        T214Stall(s, 5);
         if (!(T214Read(Car, 0x08) & i2c5)) return STATUS_DEVICE_POWER_FAILURE;
         T214Write(Car, 0x30c, i2c5);
-        KeStallExecutionProcessor(5);
+        T214Stall(s, 5);
         if (T214Read(Car, 0x08) & i2c5) return STATUS_DEVICE_POWER_FAILURE;
     } else {
         ULONG current = T214Read(I2c, 0x6c);
@@ -99,9 +100,9 @@ static NTSTATUS T214ResetI2c5ForDump(PUCHAR Car, PUCHAR I2c, BOOLEAN NeedBusClea
     T214Write(I2c, 0x6c, divisor);
     T214Write(I2c, 0x00, 0x2800u);
     T214Write(I2c, 0x8c, 0x25u);
-    if (!T214WaitClear(I2c, 0x8c, 1u, 10000)) return STATUS_IO_TIMEOUT;
+    if (!T214WaitClear(s, I2c, 0x8c, 1u, 10000)) return STATUS_IO_TIMEOUT;
     T214Write(I2c, 0x5c, T214Read(I2c, 0x5c) | 3u);
-    if (!T214WaitClear(I2c, 0x5c, 3u, 10000)) return STATUS_IO_TIMEOUT;
+    if (!T214WaitClear(s, I2c, 0x5c, 3u, 10000)) return STATUS_IO_TIMEOUT;
     if (NeedBusClear || (T214Read(I2c, 0x1c) & 0x100u)) {
         /* Tegra210 shadows I2C_BUS_CLEAR_CNFG (0x84) until I2C_CONFIG_LOAD (0x8c)
          * commits I2C_BC_ENABLE. Run BusClear only when the bus is actually stuck
@@ -110,20 +111,20 @@ static NTSTATUS T214ResetI2c5ForDump(PUCHAR Car, PUCHAR I2c, BOOLEAN NeedBusClea
         T214Write(I2c, 0x68, 0xffffffffu);
         T214Write(I2c, 0x84, (9u << 16) | (1u << 2) | 1u);
         T214Write(I2c, 0x8c, 0x25u);
-        if (!T214WaitClear(I2c, 0x8c, 1u, 10000)) return STATUS_IO_TIMEOUT;
+        if (!T214WaitClear(s, I2c, 0x8c, 1u, 10000)) return STATUS_IO_TIMEOUT;
         BOOLEAN cleared = FALSE;
         for (ULONG i = 0; i < 10000; i += 5) {
             if (T214Read(I2c, 0x68) & 0x800u) { cleared = TRUE; break; }
-            KeStallExecutionProcessor(5);
+            T214Stall(s, 5);
         }
         T214Write(I2c, 0x68, 0xffffffffu);
         if (!cleared) return STATUS_IO_TIMEOUT;
         if (!(T214Read(I2c, 0x88) & 1u)) return STATUS_IO_DEVICE_ERROR;
         T214Write(I2c, 0x00, 0x2800u);
         T214Write(I2c, 0x8c, 0x25u);
-        if (!T214WaitClear(I2c, 0x8c, 1u, 10000)) return STATUS_IO_TIMEOUT;
+        if (!T214WaitClear(s, I2c, 0x8c, 1u, 10000)) return STATUS_IO_TIMEOUT;
     }
-    if (!T214WaitClear(I2c, 0x1c, 0x100u, 20000)) return STATUS_IO_TIMEOUT;
+    if (!T214WaitClear(s, I2c, 0x1c, 0x100u, 20000)) return STATUS_IO_TIMEOUT;
     return STATUS_SUCCESS;
 }
 static NTSTATUS T214Ldo2(PSDHC_EXTENSION s, ULONG Millivolts, BOOLEAN On)
@@ -141,24 +142,24 @@ static NTSTATUS T214Ldo2(PSDHC_EXTENSION s, ULONG Millivolts, BOOLEAN On)
         const ULONG i2c5 = 1u << 15;
         BOOLEAN carUnavailable = s->T214Car != NULL &&
             (!(T214Read(s->T214Car, 0x14) & i2c5) || (T214Read(s->T214Car, 0x08) & i2c5));
-        BOOLEAN stuckBusy = !carUnavailable && !T214WaitClear(s->T214I2c, 0x1c, 0x100u, 20000);
+        BOOLEAN stuckBusy = !carUnavailable && !T214WaitClear(s, s->T214I2c, 0x1c, 0x100u, 20000);
         if (carUnavailable || stuckBusy) {
-            st = T214ResetI2c5ForDump(s->T214Car, s->T214I2c, stuckBusy);
-            if (!NT_SUCCESS(st)) return st;
+            st = T214ResetI2c5ForDump(s, stuckBusy);
+            if (!NT_SUCCESS(st)) return T214DumpResult(s, T214LossLdo2, st);
         } else {
             T214Write(s->T214I2c, 0x64, 0);
             T214Write(s->T214I2c, 0x68, 0xffffffffu);
             T214Write(s->T214I2c, 0x5c, T214Read(s->T214I2c, 0x5c) | 3u);
-            if (!T214WaitClear(s->T214I2c, 0x5c, 3u, 10000)) return STATUS_IO_TIMEOUT;
+            if (!T214WaitClear(s, s->T214I2c, 0x5c, 3u, 10000)) return T214DumpResult(s, T214LossLdo2, STATUS_IO_TIMEOUT);
             if (T214Read(s->T214I2c, 0x00) & 0x400u) {
                 T214Write(s->T214I2c, 0x00, 0x2800u);
                 T214Write(s->T214I2c, 0x8c, 0x25u);
-                if (!T214WaitClear(s->T214I2c, 0x8c, 1u, 10000)) return STATUS_IO_TIMEOUT;
+                if (!T214WaitClear(s, s->T214I2c, 0x8c, 1u, 10000)) return T214DumpResult(s, T214LossLdo2, STATUS_IO_TIMEOUT);
             }
         }
         for (ULONG attempt = 0; attempt < 2; ++attempt) {
             ULONG value = 0x27, check = 0x27;
-            if (!T214WaitClear(s->T214I2c, 0x1c, 0x100u, 20000)) {
+            if (!T214WaitClear(s, s->T214I2c, 0x1c, 0x100u, 20000)) {
                 st = STATUS_IO_TIMEOUT;
             } else {
                 st = T214PmicMessage(s, FALSE, &value, 1);
@@ -174,24 +175,24 @@ static NTSTATUS T214Ldo2(PSDHC_EXTENSION s, ULONG Millivolts, BOOLEAN On)
                 }
             }
             if (NT_SUCCESS(st) || attempt == 1) break;
-            KeStallExecutionProcessor(50);
-            NTSTATUS rst = T214ResetI2c5ForDump(s->T214Car, s->T214I2c, TRUE);
+            T214Stall(s, 50);
+            NTSTATUS rst = T214ResetI2c5ForDump(s, TRUE);
             if (!NT_SUCCESS(rst)) { st = rst; break; }
         }
         if (NT_SUCCESS(st)) {
             T214Write(s->T214I2c, 0x00, 0x2800u);
             T214Write(s->T214I2c, 0x8c, 0x25u);
-            if (!T214WaitClear(s->T214I2c, 0x8c, 1u, 10000)) st = STATUS_IO_TIMEOUT;
+            if (!T214WaitClear(s, s->T214I2c, 0x8c, 1u, 10000)) st = STATUS_IO_TIMEOUT;
         }
         T214Write(s->T214I2c, 0x64, 0);
-        return st;
+        return T214DumpResult(s, T214LossLdo2, st);
     }
     NTSTATUS st = TegraI2c5Acquire(s->T214Gate);
     ULONG cfg, mask, value = 0x27, check = 0x27;
     if (!NT_SUCCESS(st)) return st;
     cfg = T214Read(s->T214I2c, 0); mask = T214Read(s->T214I2c, 0x64);
     T214Write(s->T214I2c, 0x64, 0);
-    if (!T214WaitClear(s->T214I2c, 0x1c, 0x100, 20000)) { st = STATUS_IO_TIMEOUT; goto done; }
+    if (!T214WaitClear(s, s->T214I2c, 0x1c, 0x100, 20000)) { st = STATUS_IO_TIMEOUT; goto done; }
     st = T214PmicMessage(s, FALSE, &value, 1);
     if (NT_SUCCESS(st)) st = T214PmicMessage(s, TRUE, &value, 1);
     if (NT_SUCCESS(st)) {
@@ -205,7 +206,7 @@ static NTSTATUS T214Ldo2(PSDHC_EXTENSION s, ULONG Millivolts, BOOLEAN On)
 done:
     T214Write(s->T214I2c, 0, cfg & ~0x200u);
     T214Write(s->T214I2c, 0x8c, 0x25);
-    if (!T214WaitClear(s->T214I2c, 0x8c, 1, 10000)) st = STATUS_IO_TIMEOUT;
+    if (!T214WaitClear(s, s->T214I2c, 0x8c, 1, 10000)) st = STATUS_IO_TIMEOUT;
     T214Write(s->T214I2c, 0x64, mask);
     TegraI2c5Release(s->T214Gate);
     return st;
@@ -277,10 +278,10 @@ static NTSTATUS T214PadCalibrate(PSDHC_EXTENSION s)
     value = (value & 0xffff8080u) | (s->T214Voltage18 ? 0x606u : 0u);
     T214Write(b, 0x1e4, value);
     T214Write(b, 0x1e0, (T214Read(b, 0x1e0) & ~0xfu) | (1u << 31));
-    KeStallExecutionProcessor(1);
+    T214Stall(s, 1);
     T214Write(b, 0x1e4, value | (1u << 29) | (1u << 31));
-    KeStallExecutionProcessor(2);
-    BOOLEAN ok = T214WaitClear(b, 0x1ec, 1u << 31, 10000);
+    T214Stall(s, 2);
+    BOOLEAN ok = T214WaitClear(s, b, 0x1ec, 1u << 31, 10000);
     if (!ok) {
         /* B01's specified 50-ohm fallback, PU=8 / PD=8. */
         T214Write(b, 0x1e4, value & ~(1u << 29));
@@ -322,7 +323,7 @@ static NTSTATUS T214Power(PSDHC_EXTENSION s, BOOLEAN On)
         s->SpeedMode = SdhcSpeedModeNormal;
         clock = 0;
         NTSTATUS parent = T214ParentClock(s);
-        if (!NT_SUCCESS(parent)) return parent;
+        if (!NT_SUCCESS(parent)) return T214DumpResult(s, T214LossClock, parent);
     }
 #endif
     SdhcWriteRegisterUchar(s, SDHC_POWER_CONTROL, 0);
@@ -339,12 +340,12 @@ static NTSTATUS T214Power(PSDHC_EXTENSION s, BOOLEAN On)
     }
     st = T214Ldo2(s, 3300, FALSE);
     if (!NT_SUCCESS(st)) goto power_failed;
-    SdPortWait(4000);
+    T214PortWait(s, 4000);
     if (!T214CardPower(s, FALSE) && s->CrashdumpMode) {
         st = STATUS_DEVICE_POWER_FAILURE;
         goto power_failed;
     }
-    SdPortWait(10000);
+    T214PortWait(s, 10000);
     T214Write(s->T214Pmc, 0x444, T214Read(s->T214Pmc, 0x444) | T214_IO_BIT);
     T214Write(s->T214Pmc, 0x4e4, T214Read(s->T214Pmc, 0x4e4) | T214_IO_BIT);
     s->T214CardOn = FALSE;
@@ -365,7 +366,7 @@ static NTSTATUS T214Power(PSDHC_EXTENSION s, BOOLEAN On)
             }
             /* E4 has been low for 10 ms. Hold this state for the rest. */
             for (ULONG offUs = 10000; offUs < T214_CARD_OFF_US; offUs += 50)
-                KeStallExecutionProcessor(50);
+                T214Stall(s, 50);
         }
         if (!T214SetDumpPads(s, savedPads, FALSE)) {
             st = STATUS_DEVICE_POWER_FAILURE;
@@ -383,10 +384,10 @@ static NTSTATUS T214Power(PSDHC_EXTENSION s, BOOLEAN On)
         st = STATUS_DEVICE_POWER_FAILURE;
         goto power_failed;
     }
-    SdPortWait(10000);
+    T214PortWait(s, 10000);
     st = T214Ldo2(s, 3300, TRUE);
     if (!NT_SUCCESS(st)) goto power_failed;
-    SdPortWait(1000);
+    T214PortWait(s, 1000);
     s->T214CardOn = TRUE;
     T214VendorReset(s);
     SdhcWriteRegisterUchar(s, SDHC_POWER_CONTROL, SDHC_PC_3_3V | SDHC_PC_BUS_POWER);
@@ -414,7 +415,7 @@ power_failed:
         s->T214CardOn = FALSE;
         s->T214Tuned = FALSE;
     }
-    return st;
+    return T214DumpResult(s, T214LossPower, st);
 }
 /* A reset-all clears SDHCI POWER_CONTROL without switching GPIO E4/LDO2.
  * Physical card power and the host's output-power bit are different states.
@@ -432,12 +433,12 @@ static NTSTATUS T214SetBusVoltage(PSDHC_EXTENSION s, SDPORT_BUS_VOLTAGE Voltage)
           !(T214Read(s->T214Pmc, 0x444) & T214_IO_BIT)))) {
         s->T214DumpFreshPower = FALSE;
         SdhcWriteRegisterUchar(s, SDHC_POWER_CONTROL, SDHC_PC_3_3V | SDHC_PC_BUS_POWER);
-        SdPortWait(1000);
+        T214PortWait(s, 1000);
         return ((SdhcReadRegisterUchar(s, SDHC_POWER_CONTROL) &
                  (SDHC_PC_VOLTAGE_MASK | SDHC_PC_BUS_POWER)) ==
                 (SDHC_PC_3_3V | SDHC_PC_BUS_POWER) &&
                 !(SdhcReadRegisterUshort(s, SDHC_HOST_CONTROL2) & SDHC_HC2_1_8V_SIGNALING)) ?
-                STATUS_SUCCESS : STATUS_DEVICE_POWER_FAILURE;
+                STATUS_SUCCESS : T214DumpResult(s, T214LossPower, STATUS_DEVICE_POWER_FAILURE);
     }
     s->T214DumpFreshPower = FALSE;
     return T214Power(s, Voltage == SdBusVoltage33);
@@ -452,7 +453,7 @@ static NTSTATUS T214Signaling(PSDHC_EXTENSION s, BOOLEAN Enable)
     SdhcWriteRegisterUshort(s, SDHC_CLOCK_CONTROL, clock & ~SDHC_CC_CLOCK_ENABLE);
     st = T214Ldo2(s, 1800, TRUE);
     if (!NT_SUCCESS(st)) goto fail;
-    KeStallExecutionProcessor(150);
+    T214Stall(s, 150);
     T214Write(s->T214Pmc, 0x4e4, T214Read(s->T214Pmc, 0x4e4) & ~T214_IO_BIT);
     for (ULONG off = 0x3000; off <= 0x3014; off += 4)
         T214Write(s->T214Misc, off, T214Read(s->T214Misc, off) | (1u << 12));
@@ -461,9 +462,9 @@ static NTSTATUS T214Signaling(PSDHC_EXTENSION s, BOOLEAN Enable)
     USHORT hc = SdhcReadRegisterUshort(s, SDHC_HOST_CONTROL2) | SDHC_HC2_1_8V_SIGNALING;
     SdhcWriteRegisterUshort(s, SDHC_HOST_CONTROL2, hc);
     SdhcWriteRegisterUchar(s, SDHC_POWER_CONTROL, SDHC_PC_1_8V | SDHC_PC_BUS_POWER);
-    SdPortWait(5000);
+    T214PortWait(s, 5000);
     SdhcWriteRegisterUshort(s, SDHC_CLOCK_CONTROL, clock | SDHC_CC_CLOCK_ENABLE);
-    SdPortWait(1000);
+    T214PortWait(s, 1000);
     if ((SdhcReadRegisterUshort(s, SDHC_HOST_CONTROL2) & SDHC_HC2_1_8V_SIGNALING) &&
         (SdhcReadRegisterUlong(s, SDHC_PRESENT_STATE) & SDHC_PS_DAT_3_0) == SDHC_PS_DAT_3_0) {
         s->T214VoltageStatus = STATUS_SUCCESS; return STATUS_SUCCESS;
@@ -484,14 +485,14 @@ static NTSTATUS T214ParentClock(PSDHC_EXTENSION s)
     if (!(base & (1u << 30))) {
         T214Write(c, 0x5a8, T214Read(c, 0x5a8) | (1u << 30));
         T214Write(c, 0x5a4, base & ~((1u << 30) | (1u << 18)));
-        KeStallExecutionProcessor(10);
+        T214Stall(s, 10);
         T214Write(c, 0x5a4, (104u << 8) | 4u);
         T214Write(c, 0x5a4, (1u << 30) | (104u << 8) | 4u);
     }
     for (ULONG i = 0; i < 1000; i += 5) {
         base = T214Read(c, 0x5a4);
         if (base & (1u << 27)) break;
-        KeStallExecutionProcessor(5);
+        T214Stall(s, 5);
     }
     if ((base & ((1u << 30) | (1u << 27))) != ((1u << 30) | (1u << 27)) ||
         (base & 0x1fffffu) != ((104u << 8) | 4u)) return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -518,7 +519,7 @@ static NTSTATUS T214Tune(PSDHC_EXTENSION s)
     SdhcWriteRegisterUshort(s, SDHC_HOST_CONTROL2, hc);
     for (ULONG i = 0; i < 128; ++i) {
         s->T214TuningIterations = i + 1;
-        if (!T214WaitClear(b, SDHC_PRESENT_STATE, 3, 10000)) break;
+        if (!T214WaitClear(s, b, SDHC_PRESENT_STATE, 3, 10000)) break;
         T214Write(b, 0x30, 0xffffffff);
         SdhcWriteRegisterUshort(s, SDHC_BLOCK_SIZE, 64);
         SdhcWriteRegisterUshort(s, SDHC_BLOCK_COUNT, 1);
@@ -526,13 +527,13 @@ static NTSTATUS T214Tune(PSDHC_EXTENSION s)
         SdhcWriteRegisterUshort(s, SDHC_CLOCK_CONTROL, clock & ~SDHC_CC_CLOCK_ENABLE);
         SdhcWriteRegisterUlong(s, SDHC_ARGUMENT, 0);
         SdhcWriteRegisterUshort(s, SDHC_COMMAND, (19u << 8) | 0x3a);
-        KeStallExecutionProcessor(1);
+        T214Stall(s, 1);
         /* Tegra NON_STD_TUN_CARD_CLOCK workaround, also used by Switchroot. */
         SdhcWriteRegisterUchar(s, SDHC_RESET, SDHC_RESET_CMD | SDHC_RESET_DAT);
         ULONG tries;
         for (tries = 0; tries < 1000; tries += 5) {
             if (!(SdhcReadRegisterUchar(s, SDHC_RESET) & 6)) break;
-            KeStallExecutionProcessor(5);
+            T214Stall(s, 5);
         }
         if (tries == 1000) break;
         SdhcWriteRegisterUshort(s, SDHC_CLOCK_CONTROL, clock | SDHC_CC_CLOCK_ENABLE);
@@ -541,10 +542,10 @@ static NTSTATUS T214Tune(PSDHC_EXTENSION s)
             USHORT events = SdhcReadRegisterUshort(s, SDHC_INTERRUPT_STATUS);
             if (events & SDHC_IS_BUFFER_READ_READY) { ready = TRUE; break; }
             if (events & SDHC_IS_ERROR_INTERRUPT) break;
-            KeStallExecutionProcessor(5);
+            T214Stall(s, 5);
         }
         SdhcWriteRegisterUshort(s, SDHC_INTERRUPT_STATUS, SDHC_IS_BUFFER_READ_READY);
-        KeStallExecutionProcessor(1);
+        T214Stall(s, 1);
         hc = SdhcReadRegisterUshort(s, SDHC_HOST_CONTROL2);
         if (!(hc & SDHC_HC2_EXECUTE_TUNING)) {
             if (ready && (hc & SDHC_HC2_SELECT_SAMPLING_CLOCK)) st = STATUS_SUCCESS;
@@ -555,7 +556,7 @@ static NTSTATUS T214Tune(PSDHC_EXTENSION s)
         hc = SdhcReadRegisterUshort(s, SDHC_HOST_CONTROL2) & ~(SDHC_HC2_EXECUTE_TUNING | SDHC_HC2_SELECT_SAMPLING_CLOCK);
         SdhcWriteRegisterUshort(s, SDHC_HOST_CONTROL2, hc);
         SdhcWriteRegisterUchar(s, SDHC_RESET, SDHC_RESET_CMD | SDHC_RESET_DAT);
-        for (ULONG i = 0; i < 1000 && (SdhcReadRegisterUchar(s, SDHC_RESET) & 6); i += 5) KeStallExecutionProcessor(5);
+        for (ULONG i = 0; i < 1000 && (SdhcReadRegisterUchar(s, SDHC_RESET) & 6); i += 5) T214Stall(s, 5);
     }
     s->T214Tuned = NT_SUCCESS(st);
     s->T214TuneStatus = st;
@@ -683,10 +684,10 @@ static NTSTATUS T214ResumeHostClock(PSDHC_EXTENSION s)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     if (!ready) {
         T214Write(car, 0x320, sdmmc1); /* CLK_ENB_L_SET */
-        KeStallExecutionProcessor(2);
+        T214Stall(s, 2);
         if (!(T214Read(car, 0x10) & sdmmc1)) return STATUS_DEVICE_POWER_FAILURE;
         T214Write(car, 0x304, sdmmc1); /* RST_DEV_L_CLR */
-        KeStallExecutionProcessor(2);
+        T214Stall(s, 2);
         if (T214Read(car, 0x04) & sdmmc1) return STATUS_DEVICE_POWER_FAILURE;
     }
     s->Capabilities.BaseClockFrequencyKhz = s->T214SavedBaseClock;
@@ -711,7 +712,7 @@ static VOID T214RestoreContext(PSDHC_EXTENSION s)
         ULONG i;
         for (i=0; i<10000; i+=10) {
             if (SdhcReadRegisterUshort(s, SDHC_CLOCK_CONTROL) & SDHC_CC_CLOCK_STABLE) break;
-            KeStallExecutionProcessor(10);
+            T214Stall(s, 10);
         }
         if (i==10000) {status=STATUS_IO_TIMEOUT;goto failed;}
     }

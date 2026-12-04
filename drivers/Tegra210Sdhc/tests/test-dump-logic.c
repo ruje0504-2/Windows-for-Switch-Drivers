@@ -6,11 +6,34 @@
 
 typedef uint32_t ULONG;
 typedef uint8_t UCHAR, *PUCHAR;
+typedef uint16_t USHORT;
+typedef uint64_t ULONGLONG;
+typedef int NTSTATUS;
+#define NT_SUCCESS(st) ((st) >= 0)
+enum { STATUS_DEVICE_BUSY = -1, STATUS_IO_DEVICE_ERROR = -2 };
+enum { SDHC_IS_CMD_COMPLETE = 1, SDHC_ES_CMD_TIMEOUT = 1, SDHC_ES_DATA_TIMEOUT = 16,
+       SDHC_ES_BUS_POWER_ERROR = 128, SDHC_ES_BAD_DATA_SPACE_ACCESS = 0x2000 };
+#if NV_T214_CRASHDUMP
+static ULONGLONG clock100ns;
+#endif
+static unsigned stallUs, portUs;
+static void KeStallExecutionProcessor(ULONG us) { stallUs += us; }
+static void SdPortWait(ULONG us) { portUs += us; }
+#if NV_T214_CRASHDUMP
+static ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG *counter)
+{
+    *counter = clock100ns;
+    return clock100ns;
+}
+#endif
 typedef void VOID;
 typedef struct {
     int CrashdumpMode;
-    UCHAR T214DumpLastCmd;
+    UCHAR T214DumpLastCmd, T214DumpLost;
     unsigned short T214DumpWrites;
+    UCHAR T214DumpWriteFailures;
+    ULONG T214DumpWaitLimitUs;
+    ULONGLONG T214DumpWaitedUs, T214DumpLastProgressUs, T214DumpDeadline;
 } SDHC_EXTENSION, *PSDHC_EXTENSION;
 typedef struct { unsigned Index, Class; } SDPORT_COMMAND, *PSDPORT_COMMAND;
 enum { SdCommandClassApp = 2, DISPATCH_LEVEL = 2 };
@@ -28,11 +51,41 @@ static void T214Write(PUCHAR base, ULONG offset, ULONG value)
     lastWord = value;
 }
 #endif
+#if NV_T214_CRASHDUMP
 #include "t214_dump_stage.h"
+#endif
+#include "t214_dump_wait.h"
 
 int main(void)
 {
-    SDHC_EXTENSION s = {1, T214_STAGE_NO_CMD, 0};
+#if NV_T214_CRASHDUMP
+    SDHC_EXTENSION s = {.CrashdumpMode = 1, .T214DumpLastCmd = T214_STAGE_NO_CMD};
+    T214ArmDumpWait(&s, SDHC_IS_CMD_COMPLETE);
+    while (!T214ChargeDumpPoll(&s)) {}
+    assert(clock100ns == 0 && stallUs == 2000000 && s.T214DumpLost == T214LossCommandTimeout);
+    assert(T214DumpResult(&s, T214LossIdentity, STATUS_DEVICE_BUSY) == STATUS_IO_DEVICE_ERROR);
+    assert(s.T214DumpLost == T214LossCommandTimeout); /* first terminal reason wins */
+    s.T214DumpLost = 0;
+    for (int block = 0; block < 3; ++block) {
+        T214ArmDumpWait(&s, 0);
+        T214PortWait(&s, 9000000);
+        assert(!T214CheckDumpWait(&s));
+    }
+    assert(!portUs && s.T214DumpWaitedUs == 29000000);
+    T214ArmDumpWait(&s, 0);
+    clock100ns = s.T214DumpDeadline; /* interrupt time expires first */
+    assert(T214CheckDumpWait(&s) == SDHC_ES_DATA_TIMEOUT);
+    s.T214DumpLost = 0;
+    T214DumpHardwareError(&s, SDHC_ES_CMD_TIMEOUT);
+    assert(s.T214DumpLost == T214LossCommandTimeout);
+    s.T214DumpLost = 0;
+    for (unsigned i = 0; i < T214_DUMP_WRITE_ATTEMPTS; ++i) T214DumpWriteFailed(&s);
+    assert(s.T214DumpLost == T214LossWriteAttempts);
+    s.T214DumpLost = 0;
+    g_T214DumpStageLog.Next = 0;
+#ifdef NV_T214_DUMP_STAGE_SCRATCH
+    writes = 0;
+#endif
     SDPORT_COMMAND cmd = {41, SdCommandClassApp};
     for (unsigned stage = 0; stage <= 255; ++stage) {
         unsigned word = T214StageWord(stage, 0xab, 0x1fed);
@@ -62,8 +115,20 @@ int main(void)
     assert(lastWord == T214StageWord(T214StageLost, 25, T214LossDataTimeout));
 #endif
     s.CrashdumpMode = 0;
+    ULONGLONG counted = s.T214DumpWaitedUs;
+    T214Stall(&s, 13);
+    T214PortWait(&s, 7);
+    assert(s.T214DumpWaitedUs == counted && portUs == 7);
     unsigned before = g_T214DumpStageLog.Next;
     T214StageMark(&s, T214StagePower, 1);
     assert(g_T214DumpStageLog.Next == before);
-    puts("PASS stage word fields, slot/command/writes/loss, saturation, ring wrap, runtime isolation");
+    puts("PASS frozen stall budget, real-progress rearm, independent deadline, loss latch and stage ring");
+#else
+    /* The non-dump macro must not evaluate or require a slot argument. */
+    T214PortWait(unused_slot, 7);
+    T214Stall(unused_slot, 11);
+    assert(portUs == 7 && stallUs == 11);
+    assert(T214DumpResult(unused_slot, unused_reason, STATUS_DEVICE_BUSY) == STATUS_DEVICE_BUSY);
+    puts("PASS non-dump build keeps original wait primitives and status");
+#endif
 }

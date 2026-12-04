@@ -7,39 +7,63 @@
 #define NV_T214_DUMP_DRIVER_VER 0x0005010bu
 #define NV_T214_DUMP_READY_BIT  (1ULL << 32)
 
-/* Interrupt time is monotonic in 100 ns units and available at HIGH_LEVEL. */
-#define T214_DUMP_COMMAND_WAIT_100NS (2ULL * 10000000)
-#define T214_DUMP_DATA_WAIT_100NS    (10ULL * 10000000)
-#define T214_DUMP_WRITE_ATTEMPTS 3
-
-static VOID T214ArmDumpWait(PSDHC_EXTENSION s, ULONG required)
+/* Read-only look at the next SDPORT handoff. A stale buffer-ready edge
+ * cannot move a PIO block on its own. No status is acknowledged here. */
+static ULONG T214DumpProgressEvents(PSDHC_EXTENSION s, PSDPORT_REQUEST r, ULONG required, ULONG events)
 {
-    ULONGLONG counter;
-    ULONGLONG interval = (required & SDHC_IS_CMD_COMPLETE) ?
-        T214_DUMP_COMMAND_WAIT_100NS : T214_DUMP_DATA_WAIT_100NS;
-    s->T214DumpDeadline = KeQueryInterruptTimePrecise(&counter) + interval;
+    const ULONG buffers = SDHC_IS_BUFFER_READ_READY | SDHC_IS_BUFFER_WRITE_READY;
+    ULONG arrived = events & required;
+    if ((required & buffers) && (!(required & SDHC_IS_CMD_COMPLETE) || (arrived & SDHC_IS_CMD_COMPLETE))) {
+        ULONG present = SdhcReadRegisterUlong(s, SDHC_PRESENT_STATE);
+        if (r->Type == SdRequestTypeStartTransfer && r->Command.BlockCount) arrived &= ~buffers;
+        if (present & SDHC_PS_BUFFER_READ_ENABLE) arrived |= required & SDHC_IS_BUFFER_READ_READY;
+        if (present & SDHC_PS_BUFFER_WRITE_ENABLE) arrived |= required & SDHC_IS_BUFFER_WRITE_READY;
+    }
+    return arrived;
 }
 
-static USHORT T214DumpTimeoutError(PSDHC_EXTENSION s, PSDPORT_REQUEST request, ULONG events)
+static USHORT T214DumpTimeoutError(PSDHC_EXTENSION s, PSDPORT_REQUEST r, ULONG events)
 {
-    ULONG required = request->RequiredEvents;
-    ULONG arrived = events & required;
-    ULONG buffers = SDHC_IS_BUFFER_READ_READY | SDHC_IS_BUFFER_WRITE_READY;
-    ULONGLONG counter;
+    if (s->T214DumpLost) return T214DumpLossError(s);
+    if (!r->RequiredEvents || T214DumpProgressEvents(s, r, r->RequiredEvents, events)) return 0;
+    USHORT error = T214ChargeDumpPoll(s);
+    if (error || !s->T214DumpWaitLimitUs) return error;
+    /* The stall can straddle either deadline. Give a completion arriving
+     * during that last quantum to the port before latching the timeout. */
+    ULONG after = SdhcGetInterruptStatus(s);
+    if ((after & SDHC_IS_ERROR_INTERRUPT) || T214DumpProgressEvents(s, r, r->RequiredEvents, after))
+        return 0;
+    return T214CheckDumpWait(s);
+}
 
-    if (!required || !s->T214DumpDeadline) return 0;
-    if (arrived && ((arrived & ~buffers) || request->Type != SdRequestTypeStartTransfer ||
-                    !request->Command.BlockCount)) return 0;
-    if (KeQueryInterruptTimePrecise(&counter) < s->T214DumpDeadline) return 0;
-    if (arrived) {
-        /* A latched buffer-ready edge can outlive the block it described. */
-        ULONG ready = (arrived & SDHC_IS_BUFFER_READ_READY) ?
-            SDHC_PS_BUFFER_READ_ENABLE : SDHC_PS_BUFFER_WRITE_ENABLE;
-        if (SdhcReadRegisterUlong(s, SDHC_PRESENT_STATE) & ready) return 0;
+/* At HIGH_LEVEL there is no independent timer callback. Do not return a
+ * newly pending request with a missing hardware event and rely on another
+ * ISR call to start its timeout. Leave real events for SDPORT's ISR/DPC. */
+static NTSTATUS T214WaitDumpHandoff(PSDHC_EXTENSION s, PSDPORT_REQUEST r)
+{
+    ULONG remaining = r->RequiredEvents;
+    while (remaining) {
+        ULONG events = SdhcGetInterruptStatus(s);
+        if (events & SDHC_IS_ERROR_INTERRUPT) {
+            T214DumpHardwareError(s, SdhcGetErrorStatus(s));
+            return s->T214DumpLost ? STATUS_IO_TIMEOUT : STATUS_PENDING;
+        }
+        ULONG arrived = T214DumpProgressEvents(s, r, remaining, events);
+        remaining &= ~arrived;
+        if (!remaining) break;
+        if (arrived & SDHC_IS_CMD_COMPLETE) T214ArmDumpWait(s, remaining);
+        if (T214ChargeDumpPoll(s)) return STATUS_IO_TIMEOUT;
     }
-    T214StageMark(s, T214StageLost, (required & SDHC_IS_CMD_COMPLETE) ?
-                  T214LossCommandTimeout : T214LossDataTimeout);
-    return (required & SDHC_IS_CMD_COMPLETE) ? SDHC_ES_CMD_TIMEOUT : SDHC_ES_DATA_TIMEOUT;
+    return STATUS_PENDING;
+}
+
+/* Use the normal DPC error-completion path only for a request SDPORT
+ * already owns. A synchronous failure inside IssueRequest returns directly. */
+static VOID T214CompleteLostDumpRequest(PSDHC_EXTENSION s)
+{
+    PSDPORT_REQUEST pending = s->OutstandingRequests[0];
+    if (pending && s->T214DumpLost)
+        SdhcRequestDpc(s, pending, SDHC_IS_ERROR_INTERRUPT, T214DumpLossError(s));
 }
 
 #ifdef _MSC_VER
@@ -325,7 +349,7 @@ static NTSTATUS T214DumpTakeoverClock(PSDHC_EXTENSION s)
     T214StageMark(s, T214StageClock, 0);
     /* dumpsdport can return the last reset's status after exhausting writes.
      * An unconfirmed last write must still fail at that recovery boundary. */
-    if (s->T214DumpWriteFailures >= T214_DUMP_WRITE_ATTEMPTS) return STATUS_IO_TIMEOUT;
+    if (s->T214DumpLost) return STATUS_IO_DEVICE_ERROR;
     NTSTATUS status = T214InitializeDump(s);
     if (!NT_SUCCESS(status)) return status;
     PUCHAR car = s->T214Car;
@@ -344,10 +368,10 @@ static NTSTATUS T214DumpTakeoverClock(PSDHC_EXTENSION s)
     if ((T214Read(car, 0x150) & 0xe00000ffu) != (3u << 29))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     T214Write(car, 0x320, sdmmc1);
-    KeStallExecutionProcessor(2);
+    T214DumpStall(s, 2);
     if (!(T214Read(car, 0x10) & sdmmc1)) return STATUS_DEVICE_POWER_FAILURE;
     T214Write(car, 0x304, sdmmc1);
-    KeStallExecutionProcessor(2);
+    T214DumpStall(s, 2);
     if (T214Read(car, 0x04) & sdmmc1) return STATUS_DEVICE_POWER_FAILURE;
     s->SpeedMode = SdhcSpeedModeNormal;
 #if NV_T214_DDR200
@@ -361,7 +385,7 @@ static NTSTATUS T214DumpTakeoverClock(PSDHC_EXTENSION s)
 
 static NTSTATUS T214ReadIdentitySector(PSDHC_EXTENSION s, ULONG Lba, PUCHAR Buffer)
 {
-    if (!T214WaitClear(s->BaseAddress, SDHC_PRESENT_STATE,
+    if (!T214WaitClear(s, s->BaseAddress, SDHC_PRESENT_STATE,
                       SDHC_PS_CMD_INHIBIT | SDHC_PS_DAT_INHIBIT, 100000))
         return STATUS_DEVICE_BUSY;
     T214Write(s->BaseAddress, SDHC_INTERRUPT_STATUS, 0xffffffffu);
@@ -390,7 +414,7 @@ static NTSTATUS T214ReadIdentitySector(PSDHC_EXTENSION s, ULONG Lba, PUCHAR Buff
         }
         SdhcWriteRegisterUshort(s, SDHC_INTERRUPT_STATUS, (USHORT)(events & 0x23u));
         if (received && commandDone && transferDone) return STATUS_SUCCESS;
-        KeStallExecutionProcessor(5);
+        T214DumpStall(s, 5);
     }
     return STATUS_IO_TIMEOUT;
 }
@@ -433,7 +457,7 @@ static NTSTATUS T214ValidateDumpTarget(PSDHC_EXTENSION s)
         ULONG n;
         for (n = 0; n < 1000; n += 5) {
             if (!(SdhcReadRegisterUchar(s, SDHC_RESET) & (SDHC_RESET_CMD | SDHC_RESET_DAT))) break;
-            KeStallExecutionProcessor(5);
+            T214DumpStall(s, 5);
         }
         if (n == 1000) status = STATUS_IO_TIMEOUT;
     }
@@ -453,5 +477,5 @@ static NTSTATUS T214PrepareDumpWrite(PSDHC_EXTENSION s, PSDPORT_REQUEST r)
         !LiteBlocksInExtent(r->Command.Argument, r->Command.BlockCount, WINARM_FIRST, WINARM_COUNT) ||
         (s->TargetFacts & LiteWriteFacts) == LiteWriteFacts)
         return STATUS_SUCCESS;
-    return T214ValidateDumpTarget(s);
+    return T214DumpResult(s, T214LossIdentity, T214ValidateDumpTarget(s));
 }

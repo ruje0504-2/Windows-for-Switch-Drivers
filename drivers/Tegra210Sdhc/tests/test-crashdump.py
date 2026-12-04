@@ -108,7 +108,7 @@ enum { STATUS_SUCCESS=0, STATUS_INSUFFICIENT_RESOURCES=-1, STATUS_NOT_SUPPORTED=
  STATUS_MEDIA_WRITE_PROTECTED=-6, STATUS_DEVICE_POWER_FAILURE=-7,
  STATUS_PENDING=1, STATUS_MORE_PROCESSING_REQUIRED=-8,
  STATUS_DEVICE_CONFIGURATION_ERROR=-9, STATUS_INVALID_PARAMETER=-10,
- STATUS_DEVICE_NOT_READY=-11 };
+ STATUS_DEVICE_NOT_READY=-11, STATUS_CRC_ERROR=-12, STATUS_DEVICE_DATA_ERROR=-13, STATUS_DEVICE_PROTOCOL_ERROR=-14 };
 enum {SdResetTypeAll,SdResetTypeCmd,SdResetTypeDat};
 enum {SdhcSpeedModeNormal=0,SdhcSpeedModeHigh=1,SdhcSpeedModeSDR104=4};
 enum {SdBusSpeedNormal=0,SdBusSpeedHigh=1,SdBusSpeedSDR12=2,SdBusSpeedSDR25=3,
@@ -140,7 +140,9 @@ typedef struct {
  struct { ULONG MaximumOutstandingRequests,MaximumBlockCount,MaximumBlockSize,BaseClockFrequencyKhz;
   struct {BOOLEAN ScatterGatherDma,Address64Bit;} Supported; } Capabilities;
  void *OutstandingRequests[1];
- ULONGLONG T214DumpDeadline;
+ ULONGLONG T214DumpDeadline,T214DumpWaitedUs,T214DumpLastProgressUs;
+ ULONG T214DumpWaitLimitUs;
+ UCHAR T214DumpLost;
  BOOLEAN T214DumpPioStarted;
  UCHAR T214DumpWriteFailures,T214DumpLastCmd;
  USHORT T214DumpWrites;
@@ -161,6 +163,7 @@ static ULONG raw32(PUCHAR p,ULONG off){ULONG v;memcpy(&v,p+off,4);return v;}
 static void put32(PUCHAR p,ULONG off,ULONG v){memcpy(p+off,&v,4);}
 static unsigned mode,fifo,sector_reads,active_lba,error_resets,elapsed_us,mmio_writes;
 static ULONGLONG interrupt_time;
+static bool freeze_interrupt_time;
 static ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG *counter){
  *counter=interrupt_time;return interrupt_time;
 }
@@ -183,7 +186,7 @@ static unsigned inhibit_clear_after_us;
 static PUCHAR inhibit_regs;
 static bool sim_card_active,sim_card_app_cmd,sim_card_s18a,sim_card_18v;
 static ULONG sim_card_last_arg,sim_card_pio_len,sim_card_pio_pos;
-static USHORT sim_card_last_cmd,sim_card_last_tm;
+static USHORT sim_card_last_cmd,sim_card_last_tm,suppress_events;
 static UCHAR sim_card_pio_buf[64];
 static UCHAR mbr[512],ntfs[512],maps[5][16384];
 static unsigned map_calls,unmap_calls,map_fail,gate_acquires,gate_releases,free_calls,close_calls;
@@ -198,7 +201,7 @@ static unsigned card_power_writes, off_started, last_off_us, isolated_us;
 static bool pads_discharging, discharge_seen, e4_low, block_e4_rise, block_e4_fall, block_pad_mux;
 static void KeStallExecutionProcessor(ULONG us){
  elapsed_us+=us;
- interrupt_time+=(ULONGLONG)us*10;
+ if(!freeze_interrupt_time) interrupt_time+=(ULONGLONG)us*10;
  if (e4_low && (raw32(maps[2],0x444)&(1u<<12)) && (raw32(maps[2],0x4e4)&(1u<<12)) &&
      (raw32(maps[1],0x3000)&0xc)==4 && !(raw32(maps[4],0x300)&0x3f) &&
      !(raw32(maps[4],0x310)&0x3f) && !(raw32(maps[4],0x320)&0x3f)) isolated_us+=us;
@@ -390,7 +393,7 @@ static void SdhcWriteRegisterUshort(PSDHC_EXTENSION s,ULONG off,USHORT v){
     put32(s->regs,0x10,0x900);
     if(v&0x20)st|=(sim_card_last_tm&0x10)?0x20:0x10;
    }
-   put32(s->regs,0x30,st&en);
+   put32(s->regs,0x30,st&en&~suppress_events);
    return;
   }
   assert(v==0x113a);assert(raw32(s->regs,0x38)==0); /* no IRQ signals for private I/O */
@@ -405,7 +408,7 @@ static NTSTATUS T214DdrRecover(PSDHC_EXTENSION s){(void)s;assert(!"dump must not
 static NTSTATUS T214DdrClock(PSDHC_EXTENSION s,ULONG f){(void)s;(void)f;assert(!"dump must not invoke DDR clock");return STATUS_NOT_SUPPORTED;}
 static void T214DmaDone(PSDHC_EXTENSION s,PSDPORT_REQUEST r){(void)s;(void)r;assert(!"dump must not complete DMA");}
 static void T214ObserveCardInfo(PSDHC_EXTENSION s,PSDPORT_REQUEST r){(void)s;(void)r;}
-static NTSTATUS SdhcConvertErrorToStatus(USHORT e){return e?STATUS_IO_DEVICE_ERROR:0;}
+
 static UCHAR NvDiagErrorKind(ULONG e){return (UCHAR)(e?1:0);}
 static LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *f){if(f)f->QuadPart=19200000;LARGE_INTEGER v={.QuadPart=1000};return v;}
 static void SdPortCompleteRequest(PSDPORT_REQUEST r,NTSTATUS st){completed_calls++;last_completed_req=r;last_completed_status=st;}
@@ -447,17 +450,18 @@ prefix += '\n'.join(re.findall(r'^#define T214_(?:MISC|PMC)_BASE[^\n]+', board, 
 prefix += re.search(r'^#define T214_IO_BIT[^\n]+', board, re.M).group(0) + '\n'
 prefix += board[board.index('#define T214_PE_CNF'):board.index('static BOOLEAN T214CardPower')]
 prefix += board[board.index('#define T214_SDMMC1_CLK_PAD'):board.index('static NTSTATUS T214PadCalibrate')]
+prefix += function(header[header.rindex('SdhcConvertErrorToStatus(\n'):], 'SdhcConvertErrorToStatus', 'static NTSTATUS')
 prefix += function(header[header.index('SdhcGetHwUhsMode(\n'):], 'SdhcGetHwUhsMode', 'static USHORT')
 prefix += function(header[header.index('SdhcGetResponseLength(\n'):], 'SdhcGetResponseLength', 'static UCHAR')
 prefix += r'''
 struct _NV_DUMP_PREP_RECEIPT;
 static void T214HostDumpPrepReceipt(const void *raw);
 static NTSTATUS T214PrepareDumpWrite(PSDHC_EXTENSION s, PSDPORT_REQUEST r);
-static void T214ArmDumpWait(PSDHC_EXTENSION s, ULONG required);
+static void SdhcRequestDpc(PVOID slot, PSDPORT_REQUEST r, ULONG events, ULONG errors);
 static USHORT T214DumpTimeoutError(PSDHC_EXTENSION s, PSDPORT_REQUEST request, ULONG events);
 '''
 
-body = '#include "t214_dump_stage.h"\n'
+body = '#include "t214_dump_stage.h"\n#include "t214_dump_wait.h"\n'
 for name, result in [('LiteForgetCard', 'void'), ('LiteObserveRead', 'void'), ('LiteBlocksInExtent', 'BOOLEAN'), ('LiteAllowRequest', 'BOOLEAN'),
                      ('SdhcEnableInterrupt', 'void'), ('SdhcDisableInterrupt', 'void'),
                      ('SdhcGetInterruptStatus', 'USHORT'), ('SdhcGetErrorStatus', 'USHORT'),
@@ -524,6 +528,8 @@ static void poll_done(SDHC_EXTENSION *ext,SDPORT_REQUEST *req){
 }
 int main(void){
  SDHC_EXTENSION s;
+ T214RecordDumpPrepReceipt(0,STATUS_SUCCESS,0);
+ assert(receipt_calls==1 && last_receipt_action==0 && last_receipt_status==0);
  assert(T214InheritedClockKhz(15)==48000&&T214InheritedClockKhz(3u<<29)==199680);
  assert(T214InheritedClockKhz(7u<<29|3)==(NV_T214_DDR200?399360u:0));
  assert(T214InheritedClockKhz(2u<<29)==0);
@@ -601,7 +607,7 @@ int main(void){
   put32(maps[0],0x10,0);put32(maps[0],4,1u<<14);
   gate_fail=fault==0;reset_fail=fault==1;source_fail=fault==2;pll_fail=fault==3;
   checked_host=s.regs;card_power_writes=0;elapsed_us=0;
-  assert(SdhcResetHost(&s,SdResetTypeAll)<0&&card_power_writes==0&&elapsed_us<=1004);
+  assert(SdhcResetHost(&s,SdResetTypeAll)<0&&card_power_writes==0&&elapsed_us<=1004 && s.T214DumpLost==T214LossClock);
   checked_host=NULL;T214Release(&s);gate_fail=reset_fail=source_fail=pll_fail=false;
  }
  /* I2C5 gate bypass, CAR/bus-clear recovery, transient PMIC retry and stuck-busy timeout. */
@@ -673,6 +679,40 @@ int main(void){
   assert(completed_calls==1&&last_completed_status==STATUS_SUCCESS&&wr.Status==STATUS_SUCCESS&&!s.OutstandingRequests[0]);
  }
 
+ /* No ISR callback and frozen interrupt time: command issue and the R1b
+  * data tail must both fail synchronously at their exact charged budget. */
+ {
+  SDPORT_REQUEST req={0}, other={0};
+  req.Type=SdRequestTypeCommandNoTransfer;req.Command.Class=SdCommandClassStandard;
+  req.Command.TransferType=SdTransferTypeNone;
+  freeze_interrupt_time=true;sim_card_active=true;
+  ULONGLONG frozen=interrupt_time;
+  for(unsigned phase=0;phase<2;phase++){
+   slot(&s); req.Command.Index=phase?7:8;req.Command.ResponseType=phase?SdResponseTypeR1B:SdResponseTypeR6;
+   suppress_events=phase?SDHC_IS_TRANSFER_COMPLETE:SDHC_IS_CMD_COMPLETE;
+   unsigned done=completed_calls;
+   assert(SdhcSlotIssueRequest(&s,&req)==STATUS_IO_TIMEOUT);
+   assert(s.T214DumpWaitedUs==(phase?T214_DUMP_DATA_WAIT_US:T214_DUMP_COMMAND_WAIT_US));
+   assert(s.T214DumpLost==(phase?T214LossDataTimeout:T214LossCommandTimeout));
+   assert(!s.OutstandingRequests[0] && interrupt_time==frozen && completed_calls==done);
+   assert(SdhcSlotIssueRequest(&s,&other)==STATUS_IO_DEVICE_ERROR);
+  }
+  /* A previously accepted write in MORE state is retired by the retry entry
+   * even if SDPORT never calls the ISR again. Late DPC is harmless. */
+  slot(&s);req.Type=SdRequestTypeStartTransfer;req.Command.TransferMethod=SdTransferMethodPio;
+  req.Command.Index=25;req.Command.BlockCount=1;req.Status=STATUS_MORE_PROCESSING_REQUIRED;
+  req.RequiredEvents=SDHC_IS_BUFFER_WRITE_READY;s.OutstandingRequests[0]=&req;
+  T214ArmDumpWait(&s,SDHC_IS_TRANSFER_COMPLETE);
+  T214DumpStall(&s,T214_DUMP_DATA_WAIT_US-T214_DUMP_POLL_US);
+  unsigned before=completed_calls;
+  NTSTATUS retry=SdhcSlotIssueRequest(&s,&other);
+  assert(retry==STATUS_IO_DEVICE_ERROR && s.T214DumpWaitedUs==T214_DUMP_DATA_WAIT_US);
+  assert(last_completed_req==&req && last_completed_status==STATUS_IO_TIMEOUT && completed_calls==before+1);
+  assert(!s.OutstandingRequests[0] && !req.RequiredEvents);
+  SdhcRequestDpc(&s,&req,SDHC_IS_BUFFER_WRITE_READY,0);assert(completed_calls==before+1);
+  puts("PASS frozen interrupt time: missing CMD 2000000 us, missing data 10000000 us, no ISR; late DPC and busy retry complete once");
+  suppress_events=0;sim_card_active=false;freeze_interrupt_time=false;
+ }
  /* Polling must retain all status enables while keeping IRQ delivery off. */
  {
   SDPORT_REQUEST r={0};
@@ -683,44 +723,52 @@ int main(void){
   sim_card_active=true;
   assert(SdhcSlotIssueRequest(&s,&r)==STATUS_PENDING);
   sim_card_active=false;put32(s.regs,0x30,0);
-  interrupt_time=s.T214DumpDeadline-1;
+  freeze_interrupt_time=true;interrupt_time=s.T214DumpDeadline-1;
   assert(!SdhcSlotInterrupt(&s,&events,&errors,&cc,&sdio,&tune));
-  ++interrupt_time;
+  freeze_interrupt_time=false;++interrupt_time;
   assert(SdhcSlotInterrupt(&s,&events,&errors,&cc,&sdio,&tune));
   assert(events==SDHC_IS_ERROR_INTERRUPT&&errors==SDHC_ES_CMD_TIMEOUT&&raw32(s.regs,0x30)==0);
   SdhcRequestDpc(&s,&r,events,errors);assert(last_completed_status<0&&!s.OutstandingRequests[0]);
   assert(!SdhcSlotInterrupt(&s,&events,&errors,&cc,&sdio,&tune));
+  assert(s.T214DumpLost==T214LossCommandTimeout && last_completed_status==STATUS_IO_TIMEOUT);
+  assert(SdhcSlotIssueRequest(&s,&r)==STATUS_IO_DEVICE_ERROR);
+  /* Start a separate dump lifetime. CMD completion transitions to the data budget. */
+  slot(&s);
   r.Type=SdRequestTypeCommandWithTransfer;r.RequiredEvents=SDHC_IS_CMD_COMPLETE|SDHC_IS_BUFFER_WRITE_READY;
   s.OutstandingRequests[0]=&r;SdhcRequestDpc(&s,&r,SDHC_IS_CMD_COMPLETE,0);
-  assert(s.T214DumpDeadline==interrupt_time+T214_DUMP_DATA_WAIT_100NS);
+  assert(s.T214DumpDeadline==interrupt_time+10ull*T214_DUMP_DATA_WAIT_US);
   r.Type=SdRequestTypeStartTransfer;r.Command.BlockCount=1;interrupt_time=s.T214DumpDeadline;
   put32(s.regs,0x30,SDHC_IS_BUFFER_WRITE_READY);put32(s.regs,0x24,0);
   assert(SdhcSlotInterrupt(&s,&events,&errors,&cc,&sdio,&tune)&&errors==SDHC_ES_DATA_TIMEOUT);
   put32(s.regs,0x24,SDHC_PS_BUFFER_WRITE_ENABLE);
-  assert(SdhcSlotInterrupt(&s,&events,&errors,&cc,&sdio,&tune)&&!errors);
-  r.Command.BlockCount=0;r.RequiredEvents=SDHC_IS_TRANSFER_COMPLETE;put32(s.regs,0x24,0);
   assert(SdhcSlotInterrupt(&s,&events,&errors,&cc,&sdio,&tune)&&errors==SDHC_ES_DATA_TIMEOUT);
-  put32(s.regs,0x30,SDHC_IS_TRANSFER_COMPLETE);
-  assert(SdhcSlotInterrupt(&s,&events,&errors,&cc,&sdio,&tune)&&!errors);
-  put32(s.regs,0x30,(SDHC_ES_DATA_CRC_ERROR<<16)|SDHC_IS_ERROR_INTERRUPT);
-  assert(SdhcSlotInterrupt(&s,&events,&errors,&cc,&sdio,&tune)&&errors==SDHC_ES_DATA_CRC_ERROR);
-  s.CrashdumpMode=0;put32(s.regs,0x30,0);
-  assert(!SdhcSlotInterrupt(&s,&events,&errors,&cc,&sdio,&tune));
-  s.CrashdumpMode=1;r.Command.Index=25;r.Command.BlockCount=0;
+  /* A new submission before the port delivers the error DPC retires the old
+   * request exactly once. A late successful DPC cannot revive it. */
+  SDPORT_REQUEST next={0};
+  unsigned done=completed_calls,before=mmio_writes;
+  r.Status=STATUS_MORE_PROCESSING_REQUIRED;
+  assert(SdhcSlotIssueRequest(&s,&next)==STATUS_IO_DEVICE_ERROR);
+  assert(completed_calls==done+1 && last_completed_req==&r && last_completed_status==STATUS_IO_TIMEOUT);
+  assert(!s.OutstandingRequests[0] && !r.RequiredEvents && mmio_writes==before);
+  SdhcRequestDpc(&s,&r,SDHC_IS_BUFFER_WRITE_READY|SDHC_IS_TRANSFER_COMPLETE,0);
+  assert(completed_calls==done+1 && SdhcSlotIssueRequest(&s,&next)==STATUS_IO_DEVICE_ERROR);
+  slot(&s);r.Command.Index=25;r.Command.BlockCount=0;
   for(unsigned attempt=1;attempt<=T214_DUMP_WRITE_ATTEMPTS;attempt++){
    s.OutstandingRequests[0]=&r;r.RequiredEvents=SDHC_IS_TRANSFER_COMPLETE;
-   SdhcRequestDpc(&s,&r,SDHC_IS_ERROR_INTERRUPT,SDHC_ES_DATA_TIMEOUT);
-   assert(s.T214DumpWriteFailures==attempt&&last_completed_status<0);
+   SdhcRequestDpc(&s,&r,SDHC_IS_ERROR_INTERRUPT,SDHC_ES_DATA_CRC_ERROR);
+   assert(s.T214DumpWriteFailures==attempt && last_completed_status<0);
+   assert(s.T214DumpLost==(attempt==T214_DUMP_WRITE_ATTEMPTS ? T214LossWriteAttempts : T214LossNone));
   }
-  assert(T214DumpTakeoverClock(&s)==STATUS_IO_TIMEOUT);
-  /* Finishing the command phase alone cannot acknowledge the write. */
-  s.OutstandingRequests[0]=&r;r.Type=SdRequestTypeCommandWithTransfer;
+  assert(T214DumpTakeoverClock(&s)==STATUS_IO_DEVICE_ERROR && SdhcSlotIssueRequest(&s,&next)==STATUS_IO_DEVICE_ERROR);
+  /* Without a terminal loss, a successful COMPLETE clears earlier write errors. */
+  slot(&s);s.T214DumpWriteFailures=2;s.OutstandingRequests[0]=&r;r.Type=SdRequestTypeCommandWithTransfer;
   r.RequiredEvents=SDHC_IS_CMD_COMPLETE;SdhcRequestDpc(&s,&r,SDHC_IS_CMD_COMPLETE,0);
-  assert(s.T214DumpWriteFailures==T214_DUMP_WRITE_ATTEMPTS);
+  assert(s.T214DumpWriteFailures==2);
   s.OutstandingRequests[0]=&r;r.Type=SdRequestTypeStartTransfer;
   r.RequiredEvents=SDHC_IS_TRANSFER_COMPLETE;SdhcRequestDpc(&s,&r,SDHC_IS_TRANSFER_COMPLETE,0);
-  assert(s.T214DumpWriteFailures==0);
+  assert(!s.T214DumpWriteFailures);
   current_irql=PASSIVE_LEVEL;
+
  }
 
  slot(&s);put32(s.regs,0x34,0);put32(s.regs,0x38,0xffffffff);
@@ -767,7 +815,12 @@ int main(void){
 
  /* Exercise partial stall exceeding 500 ms and resumption. */
  ready_blocks=8;elapsed_us=0;written_bytes=0;r.RequiredEvents=0;
+ T214ArmDumpWait(&s,SDHC_IS_TRANSFER_COMPLETE);
+ T214DumpStall(&s,T214_DUMP_DATA_WAIT_US-50);
+ ULONGLONG before_fifo=s.T214DumpWaitedUs;
+ elapsed_us=0;
  assert(SdhcStartPioTransfer(&s,&r)==STATUS_PENDING&&r.Command.BlockCount==24);
+ assert(s.T214DumpLastProgressUs==before_fifo && !s.T214DumpLost);
  assert(r.Command.DataBuffer==payload+4096&&r.Status==STATUS_MORE_PROCESSING_REQUIRED);
  assert(r.RequiredEvents==SDHC_IS_BUFFER_WRITE_READY&&elapsed_us==NV_PIO_DUMP_POLL_US);
  ready_blocks=24;r.RequiredEvents=0;
@@ -801,9 +854,9 @@ int main(void){
 #endif
  r.Command.Argument=WINARM_FIRST;r.Command.Index=38;assert(!LiteAllowRequest(&s,&r));r.Command.Index=25;
  slot(&s);ntfs[72]^=1;assert(T214PrepareDumpWrite(&s,&r)==STATUS_MEDIA_WRITE_PROTECTED);ntfs[72]^=1;
- assert(!(s.TargetFacts&LiteWriteFacts));restored(&s);
+ assert(!(s.TargetFacts&LiteWriteFacts)&&s.T214DumpLost==T214LossIdentity);restored(&s);
  slot(&s);mbr[440]^=1;assert(T214PrepareDumpWrite(&s,&r)==STATUS_MEDIA_WRITE_PROTECTED);mbr[440]^=1;
- assert(!(s.TargetFacts&LiteWriteFacts));restored(&s);
+ assert(!(s.TargetFacts&LiteWriteFacts)&&s.T214DumpLost==T214LossIdentity);restored(&s);
  for(mode=1;mode<=2;mode++){
   slot(&s);elapsed_us=0;
   assert(T214PrepareDumpWrite(&s,&r)==(mode==1?STATUS_IO_DEVICE_ERROR:STATUS_IO_TIMEOUT));
@@ -813,9 +866,9 @@ int main(void){
  mode=0;slot(&s);s.AppPrefixAccepted=1;before=sector_reads;
  assert(T214PrepareDumpWrite(&s,&r)==STATUS_MEDIA_WRITE_PROTECTED&&sector_reads==before);
  slot(&s);s.TargetFacts=0;assert(T214PrepareDumpWrite(&s,&r)==STATUS_MEDIA_WRITE_PROTECTED&&sector_reads==before);
- slot(&s);s.OutstandingRequests[0]=&r;assert(T214PrepareDumpWrite(&s,&r)==STATUS_DEVICE_BUSY&&sector_reads==before);
+ slot(&s);s.OutstandingRequests[0]=&r;assert(T214PrepareDumpWrite(&s,&r)==STATUS_IO_DEVICE_ERROR&&sector_reads==before);
  slot(&s);ready_blocks=0;put32(s.regs,0x24,3);elapsed_us=0;
- assert(T214PrepareDumpWrite(&s,&r)==STATUS_DEVICE_BUSY&&sector_reads==before&&elapsed_us==100000);restored(&s);
+ assert(T214PrepareDumpWrite(&s,&r)==STATUS_IO_DEVICE_ERROR&&sector_reads==before&&elapsed_us==100000);restored(&s);
  slot(&s);mode=1;reset_stuck=1;elapsed_us=0;
  assert(T214PrepareDumpWrite(&s,&r)==STATUS_IO_TIMEOUT&&elapsed_us==1000);restored(&s);
  reset_stuck=0;mode=0;
@@ -842,6 +895,8 @@ int main(void){
   write.Command.BlockCount=0;
   assert(SdhcStartPioTransfer(&s,&write)==STATUS_INVALID_PARAMETER && !written_bytes);
   write.Command.BlockCount=1;
+  assert(s.T214DumpLost==T214LossDataTimeout);
+  slot(&s);s.TargetFacts=LiteWriteFacts;
   put32(s.regs,SDHC_INTERRUPT_STATUS,SDHC_IS_CMD_COMPLETE|SDHC_IS_CARD_DETECT);
   ev=err=0xff;cc=sdio=tun=TRUE;
   assert(SdhcSlotInterrupt(&s,&ev,&err,&cc,&sdio,&tun));
@@ -976,18 +1031,39 @@ int main(void){
   q.Command.ResponseType=SdResponseTypeR1B;q.Command.TransferType=SdTransferTypeNone;
   assert(SdhcSlotIssueRequest(&s,&q)==STATUS_PENDING&&elapsed_us==0);poll_done(&s,&q);
 
+  put32(s.regs,0x24,0);
+  /* Two physical write handoffs, each completed only after the last block
+   * and TRANSFER_COMPLETE. A command-phase completion is not a write. */
+  s.TargetFacts=LiteWriteFacts;
+  for(unsigned n=1;n<=2;n++){
+   memset(&q,0,sizeof(q));q.Type=SdRequestTypeCommandWithTransfer;q.Command.Index=25;
+   q.Command.Class=SdCommandClassStandard;q.Command.ResponseType=SdResponseTypeR1;
+   q.Command.TransferType=SdTransferTypeMultiBlock;q.Command.TransferMethod=SdTransferMethodPio;
+   q.Command.TransferDirection=SdTransferDirectionWrite;q.Command.Argument=WINARM_FIRST+32;
+   q.Command.UseAutoCmd12=TRUE;q.Command.BlockSize=512;q.Command.BlockCount=2;
+   q.Command.Length=1024;q.Command.DataBuffer=payload;
+   ready_blocks=2;written_bytes=65536-1024;
+   assert(SdhcSlotIssueRequest(&s,&q)==STATUS_PENDING);poll_done(&s,&q);
+   if(n==1) assert(T214_STAGE_NUMBER(g_T214DumpStageLog.Words[(g_T214DumpStageLog.Next-1)%64])==T214StageFirstWrite);
+   assert(s.T214DumpWrites==n-1);
+   q.Type=SdRequestTypeStartTransfer;
+   assert(SdhcSlotIssueRequest(&s,&q)==STATUS_PENDING);poll_done(&s,&q);
+   assert(s.T214DumpWrites==n && !s.T214DumpLost);
+   ULONG last=g_T214DumpStageLog.Words[(g_T214DumpStageLog.Next-1)%64];
+   assert(last==T214StageWord(n==1?T214StageFirstComplete:T214StageWriteN,25,n));
+  }
   put32(s.regs,0x24,SDHC_PS_DAT_INHIBIT);inhibit_regs=s.regs;inhibit_clear_after_us=0;elapsed_us=0;
   memset(&q,0,sizeof(q));q.Type=SdRequestTypeCommandNoTransfer;q.Command.Index=55;
   q.Command.Class=SdCommandClassApp;q.Command.ResponseType=SdResponseTypeR1;
   q.Command.TransferType=SdTransferTypeNone;q.Command.Argument=rca;
   assert(SdhcSlotIssueRequest(&s,&q)==STATUS_PENDING&&elapsed_us==0);poll_done(&s,&q);
   assert(s.AppPrefixAccepted);
-  /* Stuck CMD_INHIBIT after CMD55 -> times out with STATUS_DEVICE_BUSY, clears slot & AppPrefixAccepted! */
+  /* Stuck CMD_INHIBIT fails the command and latches the dump slot. */
   put32(s.regs,0x24,SDHC_PS_CMD_INHIBIT);elapsed_us=0;
   memset(&q,0,sizeof(q));q.Type=SdRequestTypeCommandNoTransfer;q.Command.Index=42;
   q.Command.Class=SdCommandClassApp;q.Command.ResponseType=SdResponseTypeR1;
   q.Command.TransferType=SdTransferTypeNone;q.Command.Argument=0;
-  assert(SdhcSlotIssueRequest(&s,&q)==STATUS_DEVICE_BUSY&&elapsed_us==NV_PIO_DUMP_POLL_US);
+  assert(SdhcSlotIssueRequest(&s,&q)==STATUS_IO_TIMEOUT&&elapsed_us==NV_PIO_DUMP_POLL_US&&s.T214DumpLost==T214LossCommandTimeout);
   assert(!s.OutstandingRequests[0]&&!s.AppPrefixAccepted);
   put32(s.regs,0x24,0);
 
@@ -1034,9 +1110,11 @@ int main(void){
   block_e4_rise=failure==1;block_pad_mux=failure==2;block_e4_fall=failure==3;
   pmic_fail_once=failure==4?2:0;
   unsigned old_writes=card_power_writes;
+  s.T214DumpLost=T214LossNone; /* independent simulated power fault */
   s.T214DumpFreshPower=TRUE;
   NTSTATUS failed=T214Power(&s,TRUE);
   assert(failed==(failure==4?STATUS_IO_DEVICE_ERROR:STATUS_DEVICE_POWER_FAILURE));
+  assert(s.T214DumpLost==(failure==4?T214LossLdo2:T214LossPower));
   if (failure==0) assert(card_power_writes==old_writes);
   assert(!s.T214DumpFreshPower && !s.T214CardOn && !(s.regs[0x2c]&4));
   assert(raw32(maps[2],0x444)&T214_IO_BIT);
@@ -1054,7 +1132,8 @@ subprocess.run(['python3', str(root / 'tests/test-deployment.py')], check=True)
 
 with tempfile.TemporaryDirectory(prefix='lite-crashdump-') as temp:
     path = Path(temp)
-    for scratch in ([], ['-DNV_T214_DUMP_STAGE_SCRATCH=63']):
+    for scratch in (['-DNV_T214_CRASHDUMP=0'], ['-DNV_T214_CRASHDUMP=1'],
+                    ['-DNV_T214_CRASHDUMP=1', '-DNV_T214_DUMP_STAGE_SCRATCH=63']):
         subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                         *scratch, '-I', str(root / 'src'), str(root / 'tests/test-dump-logic.c'),
                         '-o', str(path / 'logic')], check=True)

@@ -515,3 +515,23 @@ the normal driver reinitialization callback verifies HIDREV and persists a recog
 REG_DWORD LastDumpStage under DumpPreparation at PASSIVE, then clears
 the scratch only after the registry flush succeeds. Warm/cold reset
 retention requires measurement. The RAM ring is local to the current boot.
+
+### Dump fail-fast policy
+
+The dump slot charges each miniport stall in microseconds. A command gets
+2 seconds without progress, a data phase gets 10. The first of the charged
+budget and the monotonic interrupt-time deadline expires. Moving a PIO block,
+completing the command phase, or completing a request starts the next window.
+A stale buffer-ready edge or a retry of an untouched block cannot renew it.
+
+Before yielding a new pending operation, the miniport polls the required
+hardware events without acknowledging them. The port still consumes them
+through its ISR/DPC. A missing event can therefore fail the submission even
+when no further interrupt callback arrives. A first terminal reason survives
+resets for the lifetime of the dump slot. The DPC retires an already-owned
+request with an error, and subsequent submissions return STATUS_IO_DEVICE_ERROR.
+Hardware command and data timeouts latch immediately. Other failed writes
+latch on the third failure. A completed write resets that retry count.
+
+LOST detail codes 1 through 8 mean command timeout, data timeout, exhausted
+writes, clock, power, LDO2, card identity and reset respectively.

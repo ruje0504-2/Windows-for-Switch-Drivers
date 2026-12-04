@@ -22,6 +22,9 @@ def function(text, name, result):
     return result + ' ' + text[start:end] + '\n'
 
 prefix = r'''
+#define T214PortWait(s, us) SdPortWait(us)
+#define T214Stall(s, us) KeStallExecutionProcessor(us)
+#define T214DumpResult(s, reason, st) (st)
 #include <assert.h>
 #include <stdint.h>
 #include <stdbool.h>

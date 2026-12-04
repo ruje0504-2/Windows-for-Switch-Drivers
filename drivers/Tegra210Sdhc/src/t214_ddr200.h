@@ -39,7 +39,7 @@ static NTSTATUS T214DdrCommand(PSDHC_EXTENSION s, ULONG Index, ULONG Argument,
     BOOLEAN commandDone = FALSE, dataDone = Bytes == 0;
     T214Write(b, 0x38, 0);
     T214Write(b, 0x34, 0x037f8033);
-    if (!T214WaitClear(b, SDHC_PRESENT_STATE, 3, 10000)) goto done;
+    if (!T214WaitClear(s, b, SDHC_PRESENT_STATE, 3, 10000)) goto done;
     T214Write(b, 0x30, 0xffffffffu);
     SdhcWriteRegisterUchar(s, SDHC_TIMEOUT_CONTROL, 14);
     SdhcWriteRegisterUshort(s, SDHC_BLOCK_SIZE, (USHORT)Bytes);
@@ -179,7 +179,7 @@ static NTSTATUS T214DdrManualTuning(PSDHC_EXTENSION s, PULONG Selected,
     s->T214DdrTuningClock = clock;
     s->T214DdrTuningSource = T214Read(s->T214Car, 0x150);
     for (ULONG tap = 0; tap < T214_DDR200_TAPS; ++tap) {
-        if (!T214WaitClear(b, SDHC_PRESENT_STATE, 3, 10000)) goto done;
+        if (!T214WaitClear(s, b, SDHC_PRESENT_STATE, 3, 10000)) goto done;
         T214Write(b, 0x30, 0xffffffffu);
         SdhcWriteRegisterUshort(s, SDHC_CLOCK_CONTROL, clock & ~SDHC_CC_CLOCK_ENABLE);
         T214DdrSetTap(s, tap);

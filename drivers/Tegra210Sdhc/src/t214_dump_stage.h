@@ -56,7 +56,7 @@ static struct {
 
 static VOID T214StageMark(PSDHC_EXTENSION s, ULONG stage, ULONG detail)
 {
-    if (!s->CrashdumpMode) return;
+    if (!s->CrashdumpMode || (s->T214DumpLost && stage != T214StageLost)) return;
     ULONG word = T214StageWord(stage, s->T214DumpLastCmd, detail);
     ULONG next = g_T214DumpStageLog.Next;
     g_T214DumpStageLog.Words[next % 64] = word;
