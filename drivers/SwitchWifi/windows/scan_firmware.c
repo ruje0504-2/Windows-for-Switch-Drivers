@@ -32,7 +32,7 @@ static NTSTATUS PrepareChannels(SWIFI_WIN_CONTROL *Control, const SWIFI_FIRMWARE
         ULONG Ch = Spec->Channels[I], J;
         for (J = 0; J < Info->ChannelCount && Info->Channels[J] != Ch; ++J) {}
         if (J == Info->ChannelCount) return STATUS_INVALID_PARAMETER;
-        if (ActiveOnly || (Spec->HomeMs && !Spec->Passive)) {
+        if (!Spec->Passive) {
             if (Deadline && KeQueryInterruptTime() >= Deadline) return STATUS_IO_TIMEOUT;
             ULONG Flags = SwifiScanChanspec(Info->IoctlVersion, Ch);
             NTSTATUS Status = SwifiFirmwareGetU32(Control, 0, "per_chan_info", &Flags);

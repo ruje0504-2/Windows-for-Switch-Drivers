@@ -338,17 +338,21 @@ static NTSTATUS NextScan(SWIFI_SCAN *S)
         }
         return STATUS_IO_TIMEOUT;
     }
-    if (!++S->Sync) ++S->Sync;
-    if (S->Spec.HomeMs) {
-        if (S->NextChannel >= S->Spec.ChannelCount) return STATUS_INVALID_DEVICE_STATE;
-        SWIFI_SCAN_SPEC One = S->Spec;
-        One.ChannelCount = 1;
-        One.Channels[0] = S->Spec.Channels[S->NextChannel];
-        One.Passive = S->Spec.Passive || S->Spec.PassiveChannel[S->NextChannel];
+    if (S->NextChannel >= S->Spec.ChannelCount) return STATUS_INVALID_DEVICE_STATE;
+    ULONG First = S->NextChannel;
+    SWIFI_SCAN_SPEC Part = S->Spec;
+    Part.Passive = S->Spec.Passive || S->Spec.PassiveChannel[First];
+    ++S->NextChannel;
+    /* One dwell per connected request. Otherwise keep contiguous channels
+     * with the same probe permission together under a single escan mode. */
+    while (!S->Spec.HomeMs && S->NextChannel < S->Spec.ChannelCount &&
+        (S->Spec.Passive || S->Spec.PassiveChannel[S->NextChannel]) == Part.Passive) {
         ++S->NextChannel;
-        return SwifiScanIssue(S->Control, S->Info, &One, S->Sync);
     }
-    return SwifiScanIssue(S->Control, S->Info, &S->Spec, S->Sync);
+    Part.ChannelCount = S->NextChannel - First;
+    RtlCopyMemory(Part.Channels, S->Spec.Channels + First, Part.ChannelCount);
+    if (!++S->Sync) ++S->Sync;
+    return SwifiScanIssue(S->Control, S->Info, &Part, S->Sync);
 }
 
 static NTSTATUS AddChannel(SWIFI_SCAN *S, ULONG Channel, WDI_BAND_ID Band)
@@ -538,7 +542,7 @@ BOOLEAN SwifiScanFirmwareEvent(SWIFI_SCAN *S, const swifi_event_completion *E)
             if (S->Draining) Finish(S, S->DrainStatus, TRUE);
             else if (EventStatus) Finish(S, STATUS_UNSUCCESSFUL, TRUE);
             else {
-                BOOLEAN PassDone = !S->Spec.HomeMs || S->NextChannel == S->Spec.ChannelCount;
+                BOOLEAN PassDone = S->NextChannel == S->Spec.ChannelCount;
                 if (PassDone && S->Repeat == 1) Finish(S, STATUS_SUCCESS, TRUE);
                 else {
                     if (PassDone) {

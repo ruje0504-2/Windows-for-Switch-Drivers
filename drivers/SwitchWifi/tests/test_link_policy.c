@@ -80,7 +80,14 @@ static ULONGLONG KeQueryInterruptTime(void) { return now; }
 static NTSTATUS SwifiFirmwareGetU32(SWIFI_WIN_CONTROL *c, int i, const char *name, ULONG *v)
 {
     assert(c && !i && !strcmp(name,"per_chan_info"));
-    *v = 3 | ((*v & 255) == 52 ? 0x08u : (*v & 255) == 56 ? 0x10u : 0u); return 0;
+    switch (*v & 255) {
+    case 52: *v=3|0x08; break; /* radar */
+    case 56: *v=3|0x10; break; /* inactive */
+    case 60: *v=3|0x20; break; /* passive */
+    case 64: *v=3|0x40; break; /* restricted */
+    default: *v=3; break;
+    }
+    return 0;
 }
 struct SWIFI_SCAN {
     ULONGLONG Deadline, MaximumEnd, BatchEnd, HomeUntil;
@@ -98,15 +105,23 @@ struct SWIFI_SCAN {
 };
 typedef struct { SWIFI_SCAN *Scan; } TIMER, *WDFTIMER;
 #define ScanTimerContext(t) (t)
-static UCHAR channels[8], passive[8];
+static UCHAR channels[16], passive[16];
+static unsigned channel_count;
 static unsigned scans, finished, aborts, emitted, restores, faults;
 static NTSTATUS issue_status, abort_status, final_status;
 static void WdfWaitLockAcquire(int *l, void *t) { assert(!*l && !t); ++*l; }
 static void WdfWaitLockRelease(int *l) { assert(*l==1); --*l; }
 static NTSTATUS SwifiScanIssue(SWIFI_WIN_CONTROL *c, SWIFI_FIRMWARE_INFO *i, const SWIFI_SCAN_SPEC *s, USHORT sync)
 {
-    assert(c && i && sync && s->ChannelCount==1 && s->HomeMs==45 && scans<8);
-    channels[scans]=s->Channels[0]; passive[scans++]=s->Passive; return issue_status;
+    assert(c && i && sync && s->ChannelCount && channel_count+s->ChannelCount<=sizeof(channels));
+    if (s->HomeMs) assert(s->ChannelCount==1 && s->HomeMs==45);
+    ++scans;
+    for (unsigned n=0; n<s->ChannelCount; ++n) {
+        UCHAR ch=s->Channels[n]; assert(ch!=56);
+        if (ch==52 || ch==60 || ch==64) assert(s->Passive);
+        channels[channel_count]=ch; passive[channel_count++]=s->Passive;
+    }
+    return issue_status;
 }
 static NTSTATUS SwifiScanAbortFirmware(SWIFI_WIN_CONTROL *ctl) { assert(ctl->Running); ++aborts; return abort_status; }
 static NTSTATUS SwifiScanRestore(SWIFI_WIN_CONTROL *ctl, ULONG *policy) { assert(ctl->Running && policy); ++restores; return 0; }
@@ -211,5 +226,19 @@ int main(void)
     const UCHAR expected[]={1,52,149,1,52,149}, modes[]={0,1,0,0,1,0};
     assert(finished==1 && !aborts && !memcmp(channels,expected,6) && !memcmp(passive,modes,6));
     free(done); scan_deadlines(&s,&timer,&ev);
+    for (unsigned active_only=0; active_only<2; ++active_only) {
+        SWIFI_FIRMWARE_INFO mixed={.IoctlVersion=2,.ChannelCount=7,.Channels={1,6,52,56,60,64,149}};
+        SWIFI_SCAN idle={.Info=&mixed,.Control=&ctl,.Device=&d,.Lock=&lock,.Online=1,.Repeat=1};
+        idle.DoneMemory=idle.Done=calloc(1,sizeof(*idle.Done)); done=idle.DoneMemory; assert(done);
+        issue_status=0; finished=scans=channel_count=0;
+        assert(!PrepareChannels(&ctl,&mixed,&idle.Spec,(BOOLEAN)active_only,0));
+        assert(!NextScan(&idle));
+        while (!finished) assert(SwifiScanFirmwareEvent(&idle,&ev));
+        const UCHAR mixed_channels[]={1,6,52,60,64,149}, mixed_modes[]={0,0,1,1,1,0};
+        const UCHAR allowed[]={1,6,149};
+        if (active_only) assert(scans==1 && channel_count==3 && !memcmp(channels,allowed,3));
+        else assert(scans==3 && channel_count==6 && !memcmp(channels,mixed_channels,6) && !memcmp(passive,mixed_modes,6));
+        free(done);
+    }
     puts("PASS: raw firmware refusals, transport errors, legal scan channels and partial BSS delivery only at policy deadlines");
 }
