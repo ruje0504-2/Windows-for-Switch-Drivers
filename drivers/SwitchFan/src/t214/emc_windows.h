@@ -192,7 +192,7 @@ static VOID SwFanEmcCpuRateChanged(PSWFAN_DEVICE d, ULONG Khz)
     if (!Khz) return;
     LONG previous = InterlockedExchange(&d->Emc.CpuRateKhz,(LONG)Khz);
     if (previous == (LONG)Khz) return;
-    if (Khz > d->BootCpuKhz && (LONG)Khz > previous) SwFanKickThermal(d);
+    if (Khz > d->BootCpuKhz && (LONG)Khz > previous) SwFanKickThermal(d,d->CpuLoadUpdate);
     KeAcquireSpinLock(&d->TimerLock,&irql);
     if (!d->Stopping && !d->TimerStopping && d->EmcDpc) (VOID)WdfDpcEnqueue(d->EmcDpc);
     KeReleaseSpinLock(&d->TimerLock,irql);

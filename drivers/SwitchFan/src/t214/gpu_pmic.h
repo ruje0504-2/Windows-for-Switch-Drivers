@@ -61,7 +61,7 @@ static NTSTATUS SwFanGpuDispatch(PSWFAN_DEVICE d, WDFREQUEST r, ULONG_PTR *info)
     ULONG priorKhz = d->GpuReportedKhz;
     s = SwFanGpuPmic(d, r, info);
     if (!NT_SUCCESS(s)) return s;
-    if (op.write && op.reg == TG_GPU_PMIC_REPORT_GPU_KHZ && op.value > priorKhz) SwFanKickThermal(d);
+    if (op.write && op.reg == TG_GPU_PMIC_REPORT_GPU_KHZ && op.value > priorKhz) SwFanKickThermal(d,FALSE);
     SwFanCheckGpuLiveness(d);
     if (!op.write || op.reg == TG_GPU_PMIC_REPORT_GPU_STATUS) SwFanGpuEvtHud(d, FALSE);
     if (rail) {
@@ -165,7 +165,7 @@ static NTSTATUS SwFanSetPowerMode(PSWFAN_DEVICE Dev, ULONG Mode)
     Dev->CpuOverclockEnabled = Dev->BaseCpuOverclockEnabled;
     SwFanPublishGpuPolicy(Dev, GpuMode, GpuMinKhz, GpuMaxKhz);
     if (Dev->PowerMode != Mode) {
-        SwFanKickThermal(Dev);
+        SwFanKickThermal(Dev,FALSE);
         InterlockedExchange(&Dev->Emc.InitKick,1);
     }
     Dev->PowerMode = Mode;

@@ -30,6 +30,8 @@ int main(void)
     assert(sw_emc_live_due(20000004,3,3,1,0,10000000)==40000001);
     assert(sw_emc_live_due(40000001,3,3,1,0,10000000)==0);
     assert(sw_emc_live_due(10,0,3,1,0,10)==0);
+    assert(!sw_emc_poll_override_ms(0) && sw_emc_poll_override_ms(1)==20 && sw_emc_poll_override_ms(20)==20);
+    assert(sw_emc_poll_override_ms(125)==125 && sw_emc_poll_override_ms(10000)==10000 && sw_emc_poll_override_ms(UINT32_MAX)==10000);
     unsigned retries=0;
     const unsigned ms[]={500,1000,2000,5000,5000};
     for(unsigned i=0;i<5;++i) assert(sw_emc_step_delay(1,1,1,&retries)==ms[i]);

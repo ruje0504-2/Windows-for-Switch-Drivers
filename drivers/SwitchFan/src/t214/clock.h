@@ -141,7 +141,7 @@ static NTSTATUS SwCpuApplyLocked(PSWFAN_DEVICE Dev, BOOLEAN Overclock)
             return Status;
         }
         Dev->CpuApplied = TRUE;
-        SwFanKickThermal(Dev);
+        SwFanKickThermal(Dev,FALSE);
     } else {
         Status = SwCpuRelock(Dev, Dev->BootPllx);
         if (!NT_SUCCESS(Status)) return Status;

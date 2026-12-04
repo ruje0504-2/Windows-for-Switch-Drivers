@@ -66,4 +66,11 @@ static inline uint32_t sw_emc_step_delay(int enabled, int pending, int not_ready
     if (*retries < 3) ++*retries;
     return ms;
 }
+/* Zero selects event-driven operation. The periodic override is in ms. */
+static inline uint32_t sw_emc_poll_override_ms(uint32_t ms)
+{
+    if (!ms) return 0;
+    if (ms < 20) return 20;
+    return ms > 10000 ? 10000 : ms;
+}
 #endif

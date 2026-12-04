@@ -9,12 +9,12 @@ struct sw_fan_cadence {
 };
 static inline unsigned sw_fan_period(enum sw_fan_band band)
 {
-    const unsigned ms[] = {8000, 4000, 1000, 1000};
+    const unsigned ms[] = {4000, 4000, 1000, 1000};
     return ms[band];
 }
 static inline uint8_t sw_fan_conversion(enum sw_fan_band band)
 {
-    const uint8_t rate[] = {0x01, 0x02, 0x04, 0x05};
+    const uint8_t rate[] = {0x02, 0x02, 0x04, 0x05};
     return rate[band];
 }
 static inline void sw_fan_cadence_sample(struct sw_fan_cadence *s, unsigned temp,

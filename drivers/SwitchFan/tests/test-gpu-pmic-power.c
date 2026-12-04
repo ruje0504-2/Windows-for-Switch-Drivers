@@ -328,7 +328,7 @@ static VOID SwFanEmcCpuRateChanged(PSWFAN_DEVICE d, ULONG khz)
 static BOOLEAN eventWaitLive;
 #define SWFAN_GPU_WAIT_LIVE(d,now) ((void)(d),(void)(now),eventWaitLive)
 static ULONG reasons, acknowledgments, refreshes, thermalKicks;
-static void SwFanKickThermal(PSWFAN_DEVICE d) { (void)d; ++thermalKicks; }
+static void SwFanKickThermal(PSWFAN_DEVICE d, BOOLEAN loadHint) { (void)loadHint; (void)d; ++thermalKicks; }
 static void SwFanCheckGpuLiveness(PSWFAN_DEVICE d) { (void)d; }
 static void SwFanQueueEmc(PSWFAN_DEVICE d) { (void)d; ++refreshes; }
 static ULONG policySignals;

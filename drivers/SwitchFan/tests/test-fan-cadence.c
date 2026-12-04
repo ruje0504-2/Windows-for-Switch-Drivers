@@ -6,7 +6,8 @@ int main(void)
 {
     struct sw_fan_cadence c = {.band=SwFanNormal};
     for(unsigned i=0;i<2;++i) sw_fan_cadence_sample(&c,52,1,0,1);
-    assert(c.band==SwFanCool && sw_fan_period(c.band)==8000 && sw_fan_conversion(c.band)==1);
+    assert(c.band==SwFanCool && sw_fan_period(c.band)==4000 && sw_fan_conversion(c.band)==2);
+    assert(sw_fan_period(c.band) < 5000); /* frozen event freshness */
     sw_fan_cadence_sample(&c,56,1,0,1);
     assert(c.band==SwFanNormal && sw_fan_period(c.band)==4000 && sw_fan_conversion(c.band)==2);
     sw_fan_cadence_sample(&c,44,1,1,1);
