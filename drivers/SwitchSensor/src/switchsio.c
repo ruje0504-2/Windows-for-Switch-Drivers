@@ -55,9 +55,10 @@ typedef struct {
     WDFDEVICE Device;
     WDFINTERRUPT Interrupt;
     HANDLE Thread;
+    KWAIT_BLOCK GatherWaitBlocks[4]; /* worker-owned, nonpaged KMDF context */
     KTIMER DeadlineTimer;   /* ordinary cadence, handshake, watchdog and IRQ waits */
-    PEX_TIMER SliceTimer;   /* high-resolution one-shot for masked RX slices only */
-    KEVENT StopEvent, WorkReady, SliceElapsed;
+    PEX_TIMER SliceTimer, CadenceTimer; /* active RX slice and active TX deadline */
+    KEVENT StopEvent, WorkReady, SliceElapsed, CadenceElapsed;
     WDFIOTARGET Home;
     WDFSPINLOCK SnapshotLock;
     KSPIN_LOCK HidLock;
@@ -66,7 +67,7 @@ typedef struct {
     SWSENS_STATUS Sensor;
     SWSIO_CRC_STATS Crc;     /* SnapshotLock, reset once per D0 */
     UCHAR Rx[RxCapacity];
-    ULONG RxHead, RxCount;  /* interrupt lock */
+    ULONG RxHead, RxCount, NotifyCount;  /* interrupt lock; NotifyCount is a ring watermark */
     BOOLEAN RxLost, IrqOn, FirstBurst, Stopping;  /* interrupt lock; IrqOn is also FIFO ownership */
     BOOLEAN Awaiting, SentInput, PassiveAllowed, PioRequest;
     ULONG CleanPio;         /* interrupt lock; consecutive clean solicited PIO replies */
@@ -487,7 +488,10 @@ static BOOLEAN Receive(WDFINTERRUPT interrupt, ULONG message)
     }
     BOOLEAN empty = !d->RxCount && !d->RxLost;
     DrainFifoLocked(d, ReadReg(d, Lsr));
-    if (empty && (d->RxCount || d->RxLost)) (VOID)WdfInterruptQueueDpcForIsr(interrupt);
+    BOOLEAN reached = d->NotifyCount && (d->RxCount >= d->NotifyCount || d->RxLost);
+    if (reached) d->NotifyCount = 0;
+    if (reached || (empty && (d->RxCount || d->RxLost)))
+        (VOID)WdfInterruptQueueDpcForIsr(interrupt);
     return TRUE;
 }
 
@@ -535,8 +539,8 @@ static NTSTATUS WaitUntil(SIO_DEVICE *d, ULONGLONG due)
     return status;
 }
 
-static EXT_CALLBACK SliceExpired;
-static VOID SliceExpired(PEX_TIMER timer, PVOID context)
+static EXT_CALLBACK TimerExpired;
+static VOID TimerExpired(PEX_TIMER timer, PVOID context)
 {
     UNREFERENCED_PARAMETER(timer);
     KeSetEvent((PKEVENT)context, IO_NO_INCREMENT, FALSE);
@@ -560,6 +564,7 @@ static VOID ParseRing(SIO_DEVICE *d)
     UCHAR bytes[128];
     for (ULONG copied = 0; copied < RxCapacity; copied += sizeof(bytes)) {
         WdfInterruptAcquireLock(d->Interrupt);
+        d->NotifyCount = 0;
         BOOLEAN lost = d->RxLost;
         if (lost) {
             d->RxHead = d->RxCount = 0;
@@ -638,7 +643,13 @@ static VOID ReceiveWindow(SIO_DEVICE *d, ULONG period)
                 while (Now100ns() < end && !KeReadStateEvent(&d->StopEvent)) YieldProcessor();
                 coarse = FALSE;
             } else {
-                WaitSlice(d, deadline);
+                if (period == SioFastMs) WaitSlice(d, deadline);
+                else {
+                    /* Idle RX stays sleepable at ordinary clock resolution.
+                     * Late dispatch hands the remaining frame back to PIO. */
+                    ULONGLONG next = min(deadline, now + RxSliceUs * 10ULL);
+                    (VOID)WaitUntil(d, next);
+                }
                 coarse = Now100ns() - now >= CoarseWaitUs * 10ULL;
             }
         }
@@ -730,17 +741,54 @@ static BOOLEAN NeedsRxGather(SIO_DEVICE *d)
     if (d->Command != SioInput || d->Stream.used) return FALSE;
     WdfInterruptAcquireLock(d->Interrupt);
     ULONG head = d->RxHead, count = d->RxCount;
-    BOOLEAN gather = !d->RxLost && count != 0 && d->Rx[head] == 0x92;
-    if (gather && count >= SioHeaderBytes) {
-        ULONG length = d->Rx[(head + 2) % RxCapacity] | ((ULONG)d->Rx[(head + 3) % RxCapacity] << 8);
-        gather = length <= SioMaxPayload && count < SioHeaderBytes + length;
-    }
+    ULONG expected = SioHeaderBytes;
+    if (count >= SioHeaderBytes)
+        expected += d->Rx[(head + 2) % RxCapacity] | ((ULONG)d->Rx[(head + 3) % RxCapacity] << 8);
+    BOOLEAN gather = !d->RxLost && count && d->Rx[head] == 0x92 &&
+                     expected <= sizeof(d->Stream.bytes) && count < expected;
+    if (gather) d->NotifyCount = expected;
     WdfInterruptReleaseLock(d->Interrupt);
     return gather;
 }
 
+/* WorkReady can supersede this one-shot (for example, a newly idle report).
+ * Cancel on every exit. A late callback can only signal the event; Poll
+ * always rechecks the precise deadline before transmitting. */
+static VOID WaitFastSend(SIO_DEVICE *d, ULONGLONG due)
+{
+    PVOID objects[] = {&d->StopEvent, &d->CadenceElapsed, &d->WorkReady, &d->DeadlineTimer};
+    ULONGLONG now = Now100ns();
+    if (now >= due || KeReadStateEvent(&d->StopEvent)) return;
+    KeClearEvent(&d->CadenceElapsed);
+    ExSetTimer(d->CadenceTimer, -(LONGLONG)(due - now), 0, NULL);
+    NTSTATUS status = KeWaitForMultipleObjects(3, objects, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+    if (status == STATUS_WAIT_2) {
+        DrainHid(d);
+        now = Now100ns();
+        if (now < due && NeedsRxGather(d)) {
+            /* The gather uses the ordinary timer. A complete frame, HID
+             * credit or the original active TX deadline can end it sooner. */
+            LARGE_INTEGER delay;
+            delay.QuadPart = -(LONGLONG)min(due - now, GatherUs * 10ULL);
+            KeSetTimer(&d->DeadlineTimer, delay, NULL);
+            status = KeWaitForMultipleObjects(4, objects, WaitAny, Executive, KernelMode, FALSE,
+                                              NULL, d->GatherWaitBlocks);
+            if (status != STATUS_WAIT_3) KeCancelTimer(&d->DeadlineTimer);
+            if (status == STATUS_WAIT_2) DrainHid(d);
+        }
+    }
+    ExCancelTimer(d->CadenceTimer, NULL);
+}
+
 static VOID WaitForWork(SIO_DEVICE *d, ULONGLONG due)
 {
+    BOOLEAN fast = d->Command == SioInput && d->SentInput && due == d->NextSend &&
+                   due == d->SentAt + MS_TO_100NS(SioFastMs) &&
+                   SioPeriodMs(&d->Cadence, Now100ns()) == SioFastMs;
+    if (fast) {
+        WaitFastSend(d, due);
+        return;
+    }
     if (WaitUntil(d, due) != STATUS_WAIT_2) return;
     DrainHid(d);
     if (NeedsRxGather(d)) {
@@ -821,7 +869,7 @@ static NTSTATUS EnterD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     WriteReg(D, Mcr, 0x62); /* RTS, hardware CTS/RTS */
     D->Stopping = D->FirstBurst = FALSE;
     D->Stream.used = 0;
-    D->RxHead = D->RxCount = 0;
+    D->NotifyCount = D->RxHead = D->RxCount = 0;
     D->Cadence.neutral = FALSE;
     D->RxLost = D->Delivered = D->HomeDown = FALSE;
     D->Command = SioInit;
@@ -839,14 +887,31 @@ static NTSTATUS EnterD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     return STATUS_SUCCESS;
 }
 
+static VOID DeleteTimers(SIO_DEVICE *d)
+{
+    if (d->CadenceTimer) {
+        ExDeleteTimer(d->CadenceTimer, TRUE, TRUE, NULL);
+        d->CadenceTimer = NULL;
+    }
+    if (d->SliceTimer) {
+        ExDeleteTimer(d->SliceTimer, TRUE, TRUE, NULL);
+        d->SliceTimer = NULL;
+    }
+}
+
 static NTSTATUS Start(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
 {
     SIO_DEVICE *D = SioDevice(Device);
     OBJECT_ATTRIBUTES attributes;
     UNREFERENCED_PARAMETER(Previous);
     KeClearEvent(&D->StopEvent);
-    D->SliceTimer = ExAllocateTimer(SliceExpired, &D->SliceElapsed, EX_TIMER_HIGH_RESOLUTION);
+    D->SliceTimer = ExAllocateTimer(TimerExpired, &D->SliceElapsed, EX_TIMER_HIGH_RESOLUTION);
     if (!D->SliceTimer) return STATUS_INSUFFICIENT_RESOURCES;
+    D->CadenceTimer = ExAllocateTimer(TimerExpired, &D->CadenceElapsed, EX_TIMER_HIGH_RESOLUTION);
+    if (!D->CadenceTimer) {
+        DeleteTimers(D);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     KIRQL irql;
     KeAcquireSpinLock(&D->HidLock, &irql);
     D->Running = TRUE;
@@ -857,8 +922,7 @@ static NTSTATUS Start(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
         KeAcquireSpinLock(&D->HidLock, &irql);
         D->Running = FALSE;
         KeReleaseSpinLock(&D->HidLock, irql);
-        ExDeleteTimer(D->SliceTimer, TRUE, TRUE, NULL);
-        D->SliceTimer = NULL;
+        DeleteTimers(D);
         D->Thread = NULL;
         return status;
     }
@@ -881,15 +945,14 @@ static NTSTATUS Stop(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
         ZwClose(D->Thread);
         D->Thread = NULL;
         KeCancelTimer(&D->DeadlineTimer);
-        ExDeleteTimer(D->SliceTimer, TRUE, TRUE, NULL);
-        D->SliceTimer = NULL;
+        DeleteTimers(D);
     }
     /* Both readers are quiescent. Drop automatic RTS, deassert manual RTS
      * and flush the receive FIFO before powering the peer down. */
     WriteReg(D, Mcr, 0x20);
     WriteReg(D, Fifo, SioRxFcr & ~0x04u); /* clear RX only */
     (VOID)ReadReg(D, Mcr);
-    D->RxHead = D->RxCount = 0;
+    D->NotifyCount = D->RxHead = D->RxCount = 0;
     D->RxLost = FALSE;
     D->Stream.used = 0;
     D->Awaiting = FALSE;
@@ -1054,6 +1117,7 @@ static NTSTATUS Add(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     KeInitializeEvent(&D->WorkReady, SynchronizationEvent, FALSE);
     KeInitializeTimerEx(&D->DeadlineTimer, SynchronizationTimer);
     KeInitializeEvent(&D->SliceElapsed, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&D->CadenceElapsed, SynchronizationEvent, FALSE);
     WDF_OBJECT_ATTRIBUTES_INIT(&A);
     A.ParentObject = Device;
     Status = WdfSpinLockCreate(&A, &D->SnapshotLock);
