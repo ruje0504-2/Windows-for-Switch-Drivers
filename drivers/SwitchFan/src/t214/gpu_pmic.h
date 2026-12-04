@@ -11,6 +11,22 @@ static BOOLEAN SwFanGpuConsumerLive(PSWFAN_DEVICE d, ULONGLONG now, ULONGLONG le
     return tg_emc_gpu_consumer_live(d->EmcGpuAbiTime, now, legacyWindow, SWFAN_GPU_WAIT_LIVE(d, now));
 }
 
+/* CpuLock protects the published snapshot. All three readers share the
+ * same D0/fault test, and stale telemetry requests one asynchronous GET_RATE. */
+static ULONG SwFanCachedEmcKhzLocked(PSWFAN_DEVICE d)
+{
+    SWFAN_EMC *e = &d->Emc;
+    if (d->Stopping || d->TimerStopping || !e->Active ||
+        (e->Published.Flags & (SWFAN_EMC_MAILBOX_FAULT | SWFAN_EMC_TRANSITION_FAULT))) return 0;
+    ULONGLONG now = KeQueryInterruptTime();
+    if ((!e->SampleTime || now - e->SampleTime > 10000000ULL) &&
+        !InterlockedExchange(&e->RefreshRequested,1))
+        SwFanQueueEmc(d);
+    if (!e->SampleTime || e->SampleTime < e->ResumeTime || !(e->Published.Flags & SWFAN_EMC_RATE_VALID))
+        return 0;
+    return e->Published.ActualKhz;
+}
+
 /* The default queue is sequential. Observe the accepted PMIC transaction
  * before completing it; never wait here for a client to report back. */
 static NTSTATUS SwFanGpuDispatch(PSWFAN_DEVICE d, WDFREQUEST r, ULONG_PTR *info)
@@ -20,6 +36,19 @@ static NTSTATUS SwFanGpuDispatch(PSWFAN_DEVICE d, WDFREQUEST r, ULONG_PTR *info)
     NTSTATUS s = WdfRequestRetrieveInputBuffer(r, sizeof(op), (PVOID *)&buffer, NULL);
     if (!NT_SUCCESS(s)) return s;
     op = *buffer;
+    if (!op.write && op.reg == TG_GPU_PMIC_QUERY_EMC_KHZ) {
+        s = WdfRequestRetrieveOutputBuffer(r, sizeof(op), (PVOID *)&buffer, NULL);
+        if (!NT_SUCCESS(s)) return s;
+        if (!d->IsLite || !d->Pmic || !d->CpuConfigured) return STATUS_DEVICE_NOT_READY;
+        SwFanCpuLock(d);
+        op.value = SwFanCachedEmcKhzLocked(d);
+        SwFanCpuUnlock(d);
+        SwFanGpuEvtHud(d, FALSE);
+        if (!op.value) return STATUS_DEVICE_NOT_READY;
+        *buffer = op;
+        *info = sizeof(op);
+        return STATUS_SUCCESS;
+    }
     BOOLEAN handoff = op.reg == TG_GPU_PMIC_REPORT_GPU_STATUS &&
                       (op.address & TG_GPU_RAIL_HANDOFF_MASK) == TG_GPU_RAIL_HANDOFF_MAGIC;
     BOOLEAN rail = op.write == 1 && (handoff || op.reg == TG_GPU_PMIC_CLAIM_RAIL || op.reg == TG_GPU_PMIC_RELEASE_RAIL);
@@ -29,8 +58,11 @@ static NTSTATUS SwFanGpuDispatch(PSWFAN_DEVICE d, WDFREQUEST r, ULONG_PTR *info)
         before = d->EmcGpuVote;
         SwFanPmicUnlock(d);
     }
+    ULONG priorKhz = d->GpuReportedKhz;
     s = SwFanGpuPmic(d, r, info);
     if (!NT_SUCCESS(s)) return s;
+    if (op.write && op.reg == TG_GPU_PMIC_REPORT_GPU_KHZ && op.value > priorKhz) SwFanKickThermal(d);
+    SwFanCheckGpuLiveness(d);
     if (!op.write || op.reg == TG_GPU_PMIC_REPORT_GPU_STATUS) SwFanGpuEvtHud(d, FALSE);
     if (rail) {
         SwFanPmicLock(d);
@@ -72,6 +104,7 @@ static NTSTATUS SwFanDvfsFailureLocked(PSWFAN_DEVICE Dev, NTSTATUS Cause)
     Dev->PowerMode = SwFanPowerModeDefaultFixed;
     if (!SwFanPublishGpuPolicy(Dev, 0, 460800u, 460800u) && firstFault)
         SwFanGpuEvtSignal(Dev,TG_GPU_EVT_POLICY);
+    SwFanQueueEmc(Dev);
     SwFanTrace(L"CpuLastError", (ULONG)Dev->Dfll.LastStatus);
     return Dev->Dfll.LastStatus;
 }
@@ -131,7 +164,12 @@ static NTSTATUS SwFanSetPowerMode(PSWFAN_DEVICE Dev, ULONG Mode)
     }
     Dev->CpuOverclockEnabled = Dev->BaseCpuOverclockEnabled;
     SwFanPublishGpuPolicy(Dev, GpuMode, GpuMinKhz, GpuMaxKhz);
+    if (Dev->PowerMode != Mode) {
+        SwFanKickThermal(Dev);
+        InterlockedExchange(&Dev->Emc.InitKick,1);
+    }
     Dev->PowerMode = Mode;
+    SwFanQueueEmc(Dev);
     SwFanCpuUnlock(Dev);
     SwFanTrace(L"PowerMode", Mode);
     return STATUS_SUCCESS;
@@ -157,9 +195,7 @@ static VOID SwFanGetPowerStatus(PSWFAN_DEVICE Dev, SWFAN_POWER_STATUS *Out)
     Out->CpuActualKhz = Dev->Car != NULL ? SwCpuKhz(Dev) : 0u;
     /* A boot handoff is not a runtime sample. Consumers that need the boot
      * value, sample age or enumeration error use GET_EMC_STATUS separately. */
-    Out->RamActualKhz = !Dev->Stopping && Dev->Emc.SampleTime &&
-        KeQueryInterruptTime() - Dev->Emc.SampleTime <= 60000000ULL ?
-        Dev->Emc.Published.ActualKhz : 0u;
+    Out->RamActualKhz = SwFanCachedEmcKhzLocked(Dev);
     Out->GpuPolicyMode = TG_GPU_DVFS_POLICY_MODE(Policy);
     Out->GpuPolicyMinKhz = TG_GPU_DVFS_POLICY_MIN_KHZ(Policy);
     Out->GpuPolicyMaxKhz = TG_GPU_DVFS_POLICY_MAX_KHZ(Policy);
@@ -199,8 +235,18 @@ static VOID SwFanGetPowerStatus(PSWFAN_DEVICE Dev, SWFAN_POWER_STATUS *Out)
     Out->CpuDfllActive = Dev->Dfll.Control.active;
     Out->CpuLastError = (ULONG)Dev->Dfll.LastStatus;
     Out->CpuLoadPermille = Dev->Dfll.LoadPermille;
-    Out->GpuSampleAgeMs = Dev->GpuSampleTime ?
-        (ULONG)((KeQueryInterruptTime() - Dev->GpuSampleTime) / 10000u) : ~0u;
+    ULONGLONG now = KeQueryInterruptTime();
+    ULONGLONG gpuAge = Dev->GpuSampleTime && now >= Dev->GpuSampleTime ?
+        (now - Dev->GpuSampleTime)/10000ULL : UINT32_MAX;
+    Out->GpuSampleAgeMs = gpuAge > UINT32_MAX ? UINT32_MAX : (ULONG)gpuAge;
+    /* A recognized, live event client reports counter changes. Its last
+     * measured value remains current without inventing a new measurement
+     * timestamp. Existing HUDs accept age zero, new clients see the flag. */
+    if (Dev->GpuSampleTime && Dev->GpuReportedKhz && !Dev->Stopping && !Dev->TimerStopping &&
+        (Out->Flags & SWFAN_POWER_FLAG_LIVE_GPU_COUNTER) && SWFAN_GPU_WAIT_LIVE(Dev,now)) {
+        Out->Flags |= SWFAN_POWER_FLAG_EVENT_GPU_SAMPLE;
+        Out->GpuSampleAgeMs = 0;
+    }
     Out->SocTempC = Dev->SocTempC;
     Out->BoardTempC = Dev->BoardTempC;
     Out->TempSampleAgeMs = Dev->TempSampleTime && Dev->TempValid ?

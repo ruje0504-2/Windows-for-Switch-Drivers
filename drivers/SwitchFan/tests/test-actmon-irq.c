@@ -114,5 +114,7 @@ int main(void)
     assert(!sw_emc_irq_target(&c,0,2500001,floor));
     assert(!sw_emc_irq_target(&c,0,0,2500001));
     c.fault=1;assert(!sw_emc_irq_target(&c,1000000,16000,floor));
+    unsigned retries=0;
+    assert(!sw_emc_step_delay(0,1,0,&retries) && !sw_emc_step_delay(1,0,0,&retries));
     puts("PASS: ACTMON IRQ windows/registers, coalesced events, boost/decay, confirmed-clock thresholds, shared IRQ, faults and restoration (model only)");
 }

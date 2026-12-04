@@ -25,5 +25,15 @@ int main(void)
     c.ready=1;c.rate_count=1;
     assert(!sw_emc_irq_target(&c,0,0,204001));
     assert(!sw_emc_runtime_floor(0));
+    assert(sw_emc_live_due(30000000,1,1,1,1,0)==0); /* steady WAIT never expires */
+    assert(sw_emc_live_due(3,3,3,1,0,0)==20000004);
+    assert(sw_emc_live_due(20000004,3,3,1,0,10000000)==40000001);
+    assert(sw_emc_live_due(40000001,3,3,1,0,10000000)==0);
+    assert(sw_emc_live_due(10,0,3,1,0,10)==0);
+    unsigned retries=0;
+    const unsigned ms[]={500,1000,2000,5000,5000};
+    for(unsigned i=0;i<5;++i) assert(sw_emc_step_delay(1,1,1,&retries)==ms[i]);
+    assert(sw_emc_step_delay(1,1,0,&retries)==100 && retries==0);
+    assert(!sw_emc_step_delay(0,1,1,&retries) && !sw_emc_step_delay(1,0,0,&retries));
     puts("PASS: IRQ demand, trained OPP rounding, floor204, read-only telemetry and invalid/fault rejection (model only)");
 }

@@ -80,6 +80,8 @@ static int WdfIoQueueRetrieveNextRequest(WDFQUEUE q,WDFREQUEST *r)
 static void WdfRequestCompleteWithInformation(WDFREQUEST r,int s,size_t n)
 { assert(!locked && r->completions++==0); r->status=s; r->bytes=n; }
 #define WdfRequestComplete(r,s) WdfRequestCompleteWithInformation(r,s,0)
+static void SwFanCheckGpuLiveness(PSWFAN_DEVICE d) { (void)d; assert(!locked); }
+static void SwFanQueueEmc(PSWFAN_DEVICE d) { (void)d; assert(!locked); }
 #include "../src/gpu_event.h"
 
 static void sample(SWFAN_DEVICE *d,BOOLEAN valid,ULONG temp)

@@ -141,6 +141,7 @@ static NTSTATUS SwCpuApplyLocked(PSWFAN_DEVICE Dev, BOOLEAN Overclock)
             return Status;
         }
         Dev->CpuApplied = TRUE;
+        SwFanKickThermal(Dev);
     } else {
         Status = SwCpuRelock(Dev, Dev->BootPllx);
         if (!NT_SUCCESS(Status)) return Status;
@@ -149,6 +150,9 @@ static NTSTATUS SwCpuApplyLocked(PSWFAN_DEVICE Dev, BOOLEAN Overclock)
     }
     SwFanTrace(L"CpuActualKhz", SwCpuKhz(Dev));
     SwFanTrace(L"CpuOverclockActive", Dev->CpuApplied);
+#ifdef SWFAN_HAVE_DFLL
+    SwFanEmcCpuRateChanged(Dev, SwCpuKhz(Dev));
+#endif
     return Status;
 }
 
@@ -196,7 +200,6 @@ static VOID SwCpuPrepare(WDFDEVICE Device)
 
 static VOID SwCpuTemperature(PSWFAN_DEVICE Dev, ULONG Temp, BOOLEAN Valid)
 {
-    NTSTATUS Status;
     SwFanCpuLock(Dev);
     if (!Dev->CpuConfigured) { SwFanCpuUnlock(Dev); return; }
     /* Consume the latest SensorLock->CpuLock published sample if one exists so
@@ -214,9 +217,6 @@ static VOID SwCpuTemperature(PSWFAN_DEVICE Dev, ULONG Temp, BOOLEAN Valid)
 #endif
     if (!Valid || Temp >= 80) Dev->CpuThrottled = TRUE;
     else if (Temp <= 70) Dev->CpuThrottled = FALSE;
-    Status = SwCpuApplyLocked(Dev, Dev->CpuOverclockEnabled && !Dev->CpuThrottled);
-    SwFanTrace(L"CpuLastError", (ULONG)Status);
-    SwFanTrace(L"CpuThrottled", Dev->CpuThrottled);
-    SwFanTrace(L"CpuActualKhz", SwCpuKhz(Dev));
+    (VOID)SwCpuApplyLocked(Dev, Dev->CpuOverclockEnabled && !Dev->CpuThrottled);
     SwFanCpuUnlock(Dev);
 }

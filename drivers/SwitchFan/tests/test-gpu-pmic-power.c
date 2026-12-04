@@ -91,7 +91,7 @@ typedef struct {
     LARGE_INTEGER PmicIds[2];
     ULONG ConnectionCount, BootPllx, BootCpuKhz;
     UCHAR BootVout;
-    BOOLEAN IsLite, Stopping, BacklightReady;
+    BOOLEAN IsLite, Stopping, TimerStopping, BacklightReady;
     BOOLEAN CpuConfigured, CpuApplied, CpuThrottled, CpuOverclockEnabled;
     BOOLEAN BaseCpuOverclockEnabled, GpuBridgeSeen, TempValid;
     ULONG DisplayState, Duty, LastTemp, TempSeq;
@@ -325,7 +325,12 @@ static VOID SwFanEmcCpuRateChanged(PSWFAN_DEVICE d, ULONG khz)
     assert(cpu_locked); /* callback only publishes a vote; no EMC/PMIC wait */
     d->Emc.CpuRateKhz=(LONG)khz;
 }
-static ULONG reasons, acknowledgments;
+static BOOLEAN eventWaitLive;
+#define SWFAN_GPU_WAIT_LIVE(d,now) ((void)(d),(void)(now),eventWaitLive)
+static ULONG reasons, acknowledgments, refreshes, thermalKicks;
+static void SwFanKickThermal(PSWFAN_DEVICE d) { (void)d; ++thermalKicks; }
+static void SwFanCheckGpuLiveness(PSWFAN_DEVICE d) { (void)d; }
+static void SwFanQueueEmc(PSWFAN_DEVICE d) { (void)d; ++refreshes; }
 static ULONG policySignals;
 static void SwFanGpuEvtSignal(PSWFAN_DEVICE d, ULONG reason)
 { (void)d; assert(!pmic_locked); reasons |= reason; if (reason==TG_GPU_EVT_POLICY) ++policySignals; }
@@ -543,12 +548,22 @@ int main(void)
     SwFanGetPowerStatus(&d, &st);
     assert(st.RamActualKhz == 0);
     d.Emc.SampleTime = interrupt_time;
+    d.Emc.Active = TRUE;
+    d.Emc.Published.Flags = SWFAN_EMC_RATE_VALID;
     d.Emc.Published.ActualKhz = 2133000u;
     SwFanGetPowerStatus(&d, &st);
     assert(st.RamActualKhz == 2133000u);
     interrupt_time += 60000001u;
     SwFanGetPowerStatus(&d, &st);
-    assert(st.RamActualKhz == 0);
+    assert(st.RamActualKhz == 2133000u && refreshes == 1);
+    op = (struct tg_gpu_pmic_request){0,TG_GPU_PMIC_QUERY_EMC_KHZ,0,0};
+    assert(send_gpu_pmic(&d,&op)==STATUS_SUCCESS && op.value==2133000u && refreshes==1);
+    d.Emc.ResumeTime = interrupt_time;
+    assert(send_gpu_pmic(&d,&op)==STATUS_DEVICE_NOT_READY);
+    d.Emc.ResumeTime = 0;
+    d.Emc.Published.Flags |= SWFAN_EMC_TRANSITION_FAULT;
+    SwFanGetPowerStatus(&d, &st); assert(st.RamActualKhz == 0);
+    d.Emc.Published.Flags = SWFAN_EMC_RATE_VALID;
     interrupt_time = 10000000;
     d.Emc.SampleTime = 0;
 
@@ -670,6 +685,14 @@ int main(void)
     assert(send_gpu_pmic(&d,&op)==STATUS_SUCCESS);
     SwFanGetPowerStatus(&d,&st);
     assert(st.GpuReportedKhz==844800 && st.GpuSampleAgeMs==0);
+    ULONGLONG savedTime=interrupt_time;
+    interrupt_time+=70000000;
+    SwFanGetPowerStatus(&d,&st);
+    assert(st.GpuSampleAgeMs==7000 && !(st.Flags&SWFAN_POWER_FLAG_EVENT_GPU_SAMPLE));
+    eventWaitLive=true; SwFanGetPowerStatus(&d,&st);
+    assert(st.GpuSampleAgeMs==0 && (st.Flags&SWFAN_POWER_FLAG_EVENT_GPU_SAMPLE));
+    assert(d.GpuSampleTime==savedTime);
+    eventWaitLive=false; interrupt_time=savedTime;
     SwFanCpuLock(&d);
     (void)SwFanPublishGpuPolicy(&d,0,460800,460800);
     ULONG priorPolicy=policySignals, priorSeq=d.PolicySeq;

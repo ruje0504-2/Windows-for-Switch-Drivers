@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 source = (Path(__file__).resolve().parents[1] / 'src/switchfan.c').read_text()
-names = ['SwFanSensorLock', 'SwFanSensorUnlock', 'SwFanSampleTemp',
+names = ['SwFanKickThermal', 'SwFanSensorLock', 'SwFanSensorUnlock', 'SwFanSampleTemp',
          'SwFanSetDuty', 'SwFanDutyForTemp', 'SwFanEvtTimer',
          'SwFanEvtD0Entry', 'SwFanEvtD0Exit', 'SwFanEvtRestart',
          'SwFanApplyBacklight', 'SwFanDisplayStateCallback']
@@ -30,6 +30,7 @@ prefix = r'''
 #include <string.h>
 #include <wchar.h>
 #include "fan_profile.h"
+#include "fan_cadence.h"
 typedef uint32_t ULONG; typedef uint8_t UCHAR; typedef int32_t LONG;
 typedef int32_t NTSTATUS; typedef bool BOOLEAN; typedef void VOID;
 typedef ULONG *PULONG; typedef void *WDFDEVICE; typedef void *WDFTIMER;
@@ -62,7 +63,8 @@ typedef struct {
  UCHAR *Pwm,*Car,*BacklightPwm; ULONG FanOffset,Duty,DisplayState,LastTemp,BootCpuKhz,Brightness;
  void *Sensor,*SensorLock,*Timer,*BacklightLock,*FanLock,*Device;
  BOOLEAN IsLite,Stopping,TimerStopping,BacklightReady,CpuConfigured,CpuApplied,TempValid,CpuOverclockEnabled;
- BOOLEAN SuspendCompleted; NTSTATUS SuspendStatus;
+ BOOLEAN SuspendCompleted,SamplePending; NTSTATUS SuspendStatus,LastSensorError;
+ struct sw_fan_cadence Cadence; UCHAR SensorRate;
  unsigned TimerLock;
  ULONG FanProfile,FanTargetPwm,FanProfileFlags;
  uint64_t FanSampleTime;
@@ -108,8 +110,8 @@ static void SwCpuTemperature(PSWFAN_DEVICE d,ULONG t,BOOLEAN valid){
 static void write_pwm(PULONG p,ULONG v){*p=v;event(v==(PWM_CSR_EN|PWM_ABSOLUTE_OFF)?'f':'F');}
 #define WRITE_REGISTER_ULONG(p,v) write_pwm((p),(v))
 #define READ_REGISTER_ULONG(p) (*(p))
-static LONG InterlockedIncrement(volatile LONG *p){return ++*p;}
-static void WdfTimerStart(void *t,unsigned ms){(void)t;assert(ms==2000||ms==500);last_timer_ms=ms;}
+static NTSTATUS SwFanWriteSensor(void *target,UCHAR reg,UCHAR rate){(void)target;assert(sensor_locked&&reg==0x0a&&rate>=1&&rate<=5);return 0;}
+static void WdfTimerStart(void *t,unsigned ms){(void)t;assert(ms==8000||ms==4000||ms==1000||ms==1);last_timer_ms=ms;}
 static NTSTATUS SwFanConfigureSensor(void *s){(void)s;return config_fail?-1:0;}
 static void SwFanStartBacklight(void *d){(void)d;}
 static void SwCpuPrepare(void *d){(void)d;}
@@ -118,7 +120,7 @@ static POWER_ACTION WdfDeviceGetSystemPowerAction(void *d){(void)d;return action
 tests = r'''
 static ULONG pwm;
 static void init(PSWFAN_DEVICE d){
- memset(d,0,sizeof(*d));d->Pwm=(UCHAR*)&pwm;d->Device=d;d->Sensor=&sensor_id;d->SensorLock=&sensor_id;
+ memset(d,0,sizeof(*d));d->Pwm=(UCHAR*)&pwm;d->Device=d;d->Timer=d;d->Cadence.band=SwFanNormal;d->Sensor=&sensor_id;d->SensorLock=&sensor_id;
  d->BacklightLock=&backlight_id;d->FanLock=&fan_id;d->FanProfile=SwFanProfileHandheld;
  assert(!backlight_locked&&!fan_locked&&!timer_locked&&!cpu_locked&&!sensor_locked);
  d->IsLite=d->BacklightReady=d->CpuConfigured=d->CpuOverclockEnabled=true;d->CpuApplied=true;
@@ -175,6 +177,12 @@ int main(void){
  init(&d);d.DisplayState=0;d.Duty=0;sensor_fail=true;SwFanEvtTimer(&d);
  assert(d.Duty==236&&!d.TempValid&&!d.CpuApplied&&d.Failures==1);
  assert(d.FanProfileFlags==SWFAN_PROFILE_FAILSAFE&&!d.FanFilter.initialized);
+ /* Non-Lite retains the three-failure fan floor. A repeated error writes
+    its registry diagnostic once; recovery clears it once. */
+ init(&d);d.IsLite=false;d.Duty=76;sensor_fail=true;unsigned writes=registry_writes;
+ SwFanEvtTimer(&d);SwFanEvtTimer(&d);assert(d.Duty==76 && registry_writes==writes+1);
+ SwFanEvtTimer(&d);assert(d.Duty==FAILSAFE_DUTY && registry_writes==writes+1);
+ sensor_fail=false;SwFanEvtTimer(&d);assert(registry_writes==writes+2 && !d.LastSensorError);
  /* Existing Erista behavior and shutdown/removal cooling stay intact. */
  init(&d);d.IsLite=false;d.DisplayState=0;SwFanEvtTimer(&d);assert(d.CpuApplied);
  for(action=PowerActionNone;action<=PowerActionShutdownReset;action++){
@@ -189,13 +197,13 @@ int main(void){
  d.TempValid=true;SwFanEvtD0Exit(&d,WdfPowerDeviceD3Final);assert(d.Duty==76);
  d.Duty=0;sleep_off=1;SwFanEvtD0Entry(&d,3);assert(d.Duty==76&&!d.TempValid&&!sleep_off);
  /* SwFanEvtRestart clears Stopping and immediately populates TempValid via
-    SwFanSampleTemp before the 500 ms timer fires; transient read errors do
+    SwFanSampleTemp before the immediate timer fires; transient read errors do
     not fail Restart, while sensor config failure engages failsafe cooling. */
  d.Stopping=d.TimerStopping=true;temp=41;
- assert(SwFanEvtRestart(&d)==0&&!d.Stopping&&!d.TimerStopping&&d.TempValid&&d.LastTemp==41&&last_timer_ms==500);
+ assert(SwFanEvtRestart(&d)==0&&!d.Stopping&&!d.TimerStopping&&d.TempValid&&d.LastTemp==41&&last_timer_ms==1);
  SwFanEvtD0Entry(&d,3);assert(!d.TempValid);
  d.Stopping=true;sensor_fail=true;
- assert(SwFanEvtRestart(&d)==0&&!d.Stopping&&!d.TempValid&&last_timer_ms==500);
+ assert(SwFanEvtRestart(&d)==0&&!d.Stopping&&!d.TempValid&&last_timer_ms==1);
  sensor_fail=false;ULONG sampled=0;
  assert(SwFanSampleTemp(&d,&sampled)==0&&sampled==41&&d.TempValid&&d.LastTemp==41);
  d.Stopping=true;assert(SwFanSampleTemp(&d,&sampled)==STATUS_DEVICE_NOT_READY);

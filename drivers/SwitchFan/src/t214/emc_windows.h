@@ -150,19 +150,49 @@ static NTSTATUS SwFanEmcInterruptDisable(WDFINTERRUPT Interrupt, WDFDEVICE Devic
     if (SwActmonMapped(e)) sw_actmon_irq_mask(&e->IrqState,&io);
     return STATUS_SUCCESS;
 }
-static VOID SwFanEmcDpc(WDFDPC Dpc)
+static VOID SwFanQueueEmc(PSWFAN_DEVICE d)
 {
-    PSWFAN_DEVICE d=SwFanGetDevice((WDFDEVICE)WdfDpcGetParentObject(Dpc));
     KIRQL irql;
     KeAcquireSpinLock(&d->TimerLock,&irql);
-    if (!d->Stopping && !d->TimerStopping) WdfWorkItemEnqueue(d->EmcWorkItem);
+    if (!d->Stopping && !d->TimerStopping && d->EmcTimer) WdfWorkItemEnqueue(d->EmcWorkItem);
     KeReleaseSpinLock(&d->TimerLock,irql);
+}
+
+static VOID SwFanEmcDpc(WDFDPC Dpc)
+{
+    SwFanQueueEmc(SwFanGetDevice((WDFDEVICE)WdfDpcGetParentObject(Dpc)));
+}
+
+/* Called from PMIC reports, WAIT ownership changes and thermal samples.
+ * No passive lock here: a queue cancellation can run at DISPATCH_LEVEL. */
+static VOID SwFanCheckGpuLiveness(PSWFAN_DEVICE d)
+{
+    if (!d->IsLite) return;
+    SWFAN_GPU_EVT *e = &d->GpuEvt;
+    WdfSpinLockAcquire(e->Lock);
+    ULONGLONG now = KeQueryInterruptTime();
+    BOOLEAN parked = tg_emc_gpu_wait_live(e->Accepting,e->Parked,e->LastDeliverTime,now);
+    ULONGLONG gpu = ReadULong64NoFence(&d->GpuAbiTime), emc = ReadULong64NoFence(&d->EmcGpuAbiTime);
+    BOOLEAN live = tg_emc_gpu_consumer_live(gpu, now, 20000000, parked) &&
+                   tg_emc_gpu_consumer_live(emc, now, 60000000, parked);
+    ULONGLONG due = sw_emc_live_due(now,gpu,emc,e->Accepting,e->Parked,e->LastDeliverTime);
+    /* A later heartbeat can extend an existing deadline. Its already armed
+     * callback will see that extension without an extra work-item enqueue. */
+    BOOLEAN changed = live != e->ConsumerLive || (!!due != !!e->LiveDue) || (due && due < e->LiveDue);
+    if (live && !e->ConsumerLive && !d->TimerStopping) InterlockedExchange(&d->Emc.InitKick,1);
+    e->LiveDue = due;
+    e->ConsumerLive = live;
+    WdfSpinLockRelease(e->Lock);
+    if (changed) SwFanQueueEmc(d);
 }
 
 static VOID SwFanEmcCpuRateChanged(PSWFAN_DEVICE d, ULONG Khz)
 {
     KIRQL irql;
-    if (!Khz || InterlockedExchange(&d->Emc.CpuRateKhz,(LONG)Khz)==(LONG)Khz) return;
+    if (!Khz) return;
+    LONG previous = InterlockedExchange(&d->Emc.CpuRateKhz,(LONG)Khz);
+    if (previous == (LONG)Khz) return;
+    if (Khz > d->BootCpuKhz && (LONG)Khz > previous) SwFanKickThermal(d);
     KeAcquireSpinLock(&d->TimerLock,&irql);
     if (!d->Stopping && !d->TimerStopping && d->EmcDpc) (VOID)WdfDpcEnqueue(d->EmcDpc);
     KeReleaseSpinLock(&d->TimerLock,irql);
@@ -327,7 +357,7 @@ static int SwEmcVerifyQos(void *p, uint32_t actual)
     return d->Emc.QosError;
 }
 
-static VOID SwFanEmcSampleLoad(PSWFAN_DEVICE Dev, SWFAN_EMC_STATUS *Status)
+static VOID SwFanEmcSampleLoad(PSWFAN_DEVICE Dev, SWFAN_EMC_STATUS *Status, BOOLEAN refresh)
 {
     SWFAN_EMC *e=&Dev->Emc;
     uint32_t average=0,raw=0;
@@ -382,7 +412,10 @@ static VOID SwFanEmcSampleLoad(PSWFAN_DEVICE Dev, SWFAN_EMC_STATUS *Status)
             enabled=enabled && SwFanGpuConsumerLive(Dev, KeQueryInterruptTime(), 60000000ULL);
             SwFanPmicUnlock(Dev);
             if (enabled && !e->Control.fault && Status->TargetKhz) {
-                if (!e->Qos.prepared || Status->TargetKhz!=Status->ActualKhz || e->Control.last_error) {
+                BOOLEAN pending = Status->TargetKhz != Status->ActualKhz;
+                if (!pending) e->StepDue = 0;
+                if ((!e->Qos.prepared || pending || e->Control.last_error) &&
+                    KeQueryInterruptTime() >= e->StepDue) {
                     uint32_t previous=Status->ActualKhz;
                     uint32_t step=sw_emc_transition_step(&e->Control,previous,Status->TargetKhz);
                     int transition;
@@ -392,6 +425,7 @@ static VOID SwFanEmcSampleLoad(PSWFAN_DEVICE Dev, SWFAN_EMC_STATUS *Status)
                         e->Control.last_error=transition;
                         e->Control.fault=1;
                     }
+                    if (transition) InterlockedExchange(&e->RefreshRequested,1);
                     Status->LastError=transition;
                     Status->ActualKhz=e->Control.actual_khz;
                     if (!transition && previous!=Status->ActualKhz) {
@@ -402,12 +436,19 @@ static VOID SwFanEmcSampleLoad(PSWFAN_DEVICE Dev, SWFAN_EMC_STATUS *Status)
                         Status->ActmonError=e->ActmonError;
                     }
                     if (!Status->ActualKhz) Status->Flags&=~SWFAN_EMC_RATE_VALID;
-                } else {
+                    ULONG delay = sw_emc_step_delay(!e->Control.fault,
+                        Status->TargetKhz != Status->ActualKhz, transition == SwEmcNotReady, &e->RetryStep);
+                    e->StepDue = delay ? KeQueryInterruptTime() + delay * 10000ULL : 0;
+                } else if (refresh && !pending && e->Qos.prepared) {
                     int check=SwEmcVerifyQos(Dev,Status->ActualKhz);
                     if (check) { e->Control.fault=1; e->Control.last_error=check; Status->LastError=check; }
                 }
+                if (e->Control.last_error && !Status->LastError) Status->LastError=e->Control.last_error;
                 if (!Status->LastError && !e->ActmonError && !e->Control.fault && e->Qos.prepared)
                     Status->Flags|=SWFAN_EMC_DYNAMIC_ENABLED|SWFAN_EMC_QOS_READY;
+            } else {
+                e->StepDue = 0;
+                e->RetryStep = 0;
             }
         } else if (result<0) e->ActmonError=result;
     } else Status->ActmonError=e->ActmonError;
@@ -631,7 +672,15 @@ static VOID SwFanEmcPoll(PSWFAN_DEVICE Dev, WDFDEVICE Device)
     SWFAN_EMC_STATUS status;
     uint32_t khz = 0;
     int error = SwEmcNotReady;
-    ULONGLONG sample = 0;
+    ULONGLONG sample = e->SampleTime;
+    BOOLEAN refresh = InterlockedExchange(&e->RefreshRequested,0) || !sample || Dev->EmcPollMs ||
+                      !e->Control.actual_khz;
+    ULONGLONG now = KeQueryInterruptTime();
+    BOOLEAN kick = InterlockedExchange(&e->InitKick,0) != 0;
+    if (kick) { e->InitRetries = 0; e->InitDue = 0; }
+    BOOLEAN initAllowed = e->InitDue ? now >= e->InitDue : e->InitRetries < 4;
+    if ((kick || e->InitDue) && initAllowed && !e->Control.ready && !e->Mailbox.poisoned)
+        e->ProbeAttempted = FALSE;
     e->Device = Device;
     RtlZeroMemory(&status, sizeof(status));
     status.Version = SWFAN_EMC_STATUS_VERSION;
@@ -674,13 +723,17 @@ static VOID SwFanEmcPoll(PSWFAN_DEVICE Dev, WDFDEVICE Device)
      * boot_khz is set only after clock 0 has identified itself as "emc". */
     if (e->Control.boot_khz) {
         status.Flags |= SWFAN_EMC_CLOCK_IDENTIFIED;
-        error = sw_emc_read_rate(&e->Control, &khz);
-        if (!error) {
-            sample = KeQueryInterruptTime();
+        error = SwEmcOk;
+        if (refresh) {
+            error = sw_emc_read_rate(&e->Control, &khz);
+            sample = error ? 0 : KeQueryInterruptTime();
+            if (!error) e->Control.actual_khz = khz;
+        } else khz = e->Control.actual_khz;
+        if (!error && khz) {
             status.Flags |= SWFAN_EMC_RATE_VALID;
             status.ActualKhz = khz;
             status.SampleAgeMs = 0;
-            if (!e->CpuFloorInitialized) {
+            if (!e->CpuFloorInitialized && initAllowed) {
                 /* boot_khz is the rate observed at probe, not proof of the
                  * old firmware boot clock after a driver reload. Establish
                  * the floor from this fresh GET_RATE before any SET_RATE. */
@@ -688,7 +741,7 @@ static VOID SwFanEmcPoll(PSWFAN_DEVICE Dev, WDFDEVICE Device)
                 if (!floor) e->CpuFloorInitialized=TRUE;
                 else error=floor;
             }
-            if (!e->FloorsInitialized) {
+            if (!e->FloorsInitialized && initAllowed) {
                 if (khz <= 1600000u) {
                     NTSTATUS rel=STATUS_SUCCESS;
                     SwFanPmicLock(Dev);
@@ -723,7 +776,11 @@ static VOID SwFanEmcPoll(PSWFAN_DEVICE Dev, WDFDEVICE Device)
     if (e->Mailbox.poisoned) status.Flags |= SWFAN_EMC_MAILBOX_FAULT;
     if (e->Control.fault) status.Flags |= SWFAN_EMC_TRANSITION_FAULT;
     status.LastError = e->Control.fault ? e->Control.last_error : error;
-    SwFanEmcSampleLoad(Dev,&status);
+    ULONG transitions = e->TransitionCount;
+    SwFanEmcSampleLoad(Dev,&status,refresh);
+    if (transitions != e->TransitionCount) sample = KeQueryInterruptTime();
+    if (!(status.Flags & SWFAN_EMC_RATE_VALID)) sample = 0;
+    if (!Dev->EmcPollMs) status.Flags |= SWFAN_EMC_EVENT_DRIVEN;
     if (e->Mailbox.poisoned) status.Flags|=SWFAN_EMC_MAILBOX_FAULT;
     SwFanCpuLock(Dev);
     const ULONG mask = SWFAN_EMC_RATE_VALID | SWFAN_EMC_MAILBOX_FAULT | SWFAN_EMC_TRANSITION_FAULT;
@@ -731,24 +788,51 @@ static VOID SwFanEmcPoll(PSWFAN_DEVICE Dev, WDFDEVICE Device)
     ULONG newKhz = (status.Flags & mask) == SWFAN_EMC_RATE_VALID ? status.ActualKhz : 0;
     e->Published = status;
     e->SampleTime = sample;
+    BOOLEAN eligible = Dev->PowerMode < SwNvpCount && !Dev->Dfll.FaultLatched &&
+        e->Interrupt && SwActmonMapped(e) && !e->ActmonError && !e->Mailbox.poisoned && !e->Control.fault;
     SwFanCpuUnlock(Dev);
     /* There is no EMC_KHZ bit in v1. RESYNC makes even fixed GPU clients
      * pull QUERY_EMC_KHZ; unchanged telemetry never reawakens them. */
     if (oldKhz != newKhz) SwFanGpuEvtSignal(Dev,TG_GPU_EVT_EMC_VOTE | TG_GPU_EVT_RESYNC);
+    if (!(status.Flags & SWFAN_EMC_ACTMON_VALID)) e->StepDue = 0;
+    if (!eligible) {
+        e->StepDue = e->InitDue = 0;
+        e->RetryStep = 0;
+    } else if (sample && e->CpuFloorInitialized && e->FloorsInitialized && e->Control.ready &&
+               status.ActmonError != SwActmonWaiting) {
+        e->InitDue = 0;
+        e->InitRetries = 0;
+    } else if (initAllowed) {
+        e->InitDue = e->InitRetries < 4 ? KeQueryInterruptTime() + 5000000ULL : 0;
+        if (e->InitRetries < 4) ++e->InitRetries;
+    }
+
+    ULONGLONG due = e->StepDue;
+    if (eligible) {
+        WdfSpinLockAcquire(Dev->GpuEvt.Lock);
+        ULONGLONG liveDue = Dev->GpuEvt.LiveDue;
+        WdfSpinLockRelease(Dev->GpuEvt.Lock);
+        if (liveDue && (!due || liveDue < due)) due = liveDue;
+    }
+    if (e->InitDue && (!due || e->InitDue < due)) due = e->InitDue;
+    now = KeQueryInterruptTime();
+    /* Explicit rollback restores the old polling cadence, including fixed mode. */
+    if (Dev->EmcPollMs) due = now + Dev->EmcPollMs * 10000ULL;
+    KIRQL irql;
+    KeAcquireSpinLock(&Dev->TimerLock, &irql);
+    if (!Dev->Stopping && !Dev->TimerStopping) {
+        if (due) WdfTimerStart(Dev->EmcTimer, due > now ? -(LONGLONG)(due-now) : -1);
+        else (VOID)WdfTimerStop(Dev->EmcTimer,FALSE);
+    }
+    KeReleaseSpinLock(&Dev->TimerLock, irql);
 }
 
 static VOID SwFanEvtEmcTimer(WDFTIMER Timer)
 {
     WDFDEVICE device=(WDFDEVICE)WdfTimerGetParentObject(Timer);
     PSWFAN_DEVICE d=SwFanGetDevice(device);
-    KIRQL irql;
-    if (d->Stopping || d->TimerStopping) return;
-    WdfWaitLockAcquire(d->EmcLock,NULL);
-    if (!d->Stopping && !d->TimerStopping) SwFanEmcPoll(d,device);
-    WdfWaitLockRelease(d->EmcLock);
-    KeAcquireSpinLock(&d->TimerLock,&irql);
-    if (!d->Stopping && !d->TimerStopping) WdfTimerStart(Timer,WDF_REL_TIMEOUT_IN_MS(100));
-    KeReleaseSpinLock(&d->TimerLock,irql);
+    SwFanCheckGpuLiveness(d);
+    SwFanQueueEmc(d);
 }
 
 static VOID SwFanEmcWorkItem(WDFWORKITEM WorkItem)
@@ -766,10 +850,11 @@ static VOID SwFanGetEmcStatus(PSWFAN_DEVICE Dev, SWFAN_EMC_STATUS *Out)
     *Out = Dev->Emc.Published;
     Out->Version = SWFAN_EMC_STATUS_VERSION;
     Out->BootKhz = Dev->Config.RamActualKhz;
-    Out->SampleAgeMs = Dev->Emc.SampleTime ?
-        (ULONG)((KeQueryInterruptTime() - Dev->Emc.SampleTime) / 10000u) : ~0u;
-    if (Dev->Stopping || Out->SampleAgeMs > 6000u) {
-        Out->Flags &= ~(SWFAN_EMC_RATE_VALID|SWFAN_EMC_ACTMON_VALID|SWFAN_EMC_DYNAMIC_ENABLED|SWFAN_EMC_WATERMARK_IRQ);
+    ULONGLONG age = Dev->Emc.SampleTime ?
+        (KeQueryInterruptTime() - Dev->Emc.SampleTime) / 10000u : MAXULONG;
+    Out->SampleAgeMs = age > MAXULONG ? MAXULONG : (ULONG)age;
+    if (!SwFanCachedEmcKhzLocked(Dev)) {
+        Out->Flags &= ~(SWFAN_EMC_RATE_VALID|SWFAN_EMC_ACTMON_VALID|SWFAN_EMC_DYNAMIC_ENABLED|SWFAN_EMC_WATERMARK_IRQ|SWFAN_EMC_QOS_READY);
         Out->ActualKhz = 0;
         Out->AverageActiveKhz=Out->RawActiveKhz=Out->TargetKhz=0;
     }

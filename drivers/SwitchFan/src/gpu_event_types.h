@@ -6,9 +6,9 @@ typedef struct {
     WDFQUEUE Queue;
     WDFSPINLOCK Lock;
     ULONG Seq, Reasons, Epoch, TelemetryMs;
-    BOOLEAN Enabled, Accepting, TempValid;
+    BOOLEAN Enabled, Accepting, TempValid, ConsumerLive;
     volatile LONG Parked;
-    ULONGLONG LastDeliverTime, HudLastQueryTime;
+    ULONGLONG LastDeliverTime, HudLastQueryTime, LiveDue;
     ULONG TempSeq, VoteWord;
     ULONGLONG TempTime;
     int32_t TempC;

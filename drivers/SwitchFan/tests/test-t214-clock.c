@@ -58,6 +58,7 @@ static void regwrite(ULONG *p,ULONG v){
  if(p==car+0xe0/4 && (v&(1u<<30))) *p|=1u<<27;
 }
 #define WRITE_REGISTER_ULONG(p,v) regwrite((p),(v))
+static void SwFanKickThermal(PSWFAN_DEVICE d){assert(d->CpuApplied);}
 #include "../src/t214/clock.h"
 int main(void){
  (void)&SwCpuApply;

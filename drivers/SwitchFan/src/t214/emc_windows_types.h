@@ -20,7 +20,9 @@ typedef struct {
     struct sw_emc_mailbox Mailbox;
     struct sw_emc_control Control;
     SWFAN_EMC_STATUS Published;
-    ULONGLONG SampleTime;
+    ULONGLONG SampleTime, ResumeTime, StepDue, InitDue;
+    unsigned RetryStep, InitRetries;
+    volatile LONG RefreshRequested, InitKick;
     WDFIOTARGET CoreTarget;
     WDFDEVICE Device;
     volatile UCHAR *ActmonMap[SwActmonMapCount];

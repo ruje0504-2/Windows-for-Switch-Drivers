@@ -65,6 +65,7 @@ static VOID SwFanGpuEvtCanceled(WDFQUEUE q, WDFREQUEST r)
     WdfSpinLockAcquire(d->GpuEvt.Lock);
     SwFanGpuEvtRemoveLocked(d, r, FALSE);
     WdfSpinLockRelease(d->GpuEvt.Lock);
+    SwFanCheckGpuLiveness(d);
     WdfRequestComplete(r, STATUS_CANCELLED);
 }
 
@@ -116,6 +117,7 @@ static VOID SwFanGpuEvtSignal(PSWFAN_DEVICE d, ULONG reason)
         }
     }
     WdfSpinLockRelease(e->Lock);
+    SwFanCheckGpuLiveness(d);
     for (ULONG i = 0; i < count; ++i)
         WdfRequestCompleteWithInformation(requests[i], STATUS_SUCCESS, sizeof(struct tg_gpu_platform_event));
 }
@@ -176,6 +178,7 @@ static VOID SwFanGpuEvtWait(PSWFAN_DEVICE d, WDFREQUEST r, size_t inLen, size_t 
         }
     }
     WdfSpinLockRelease(e->Lock);
+    SwFanCheckGpuLiveness(d);
     if (info || !NT_SUCCESS(status)) WdfRequestCompleteWithInformation(r, status, info);
 }
 
@@ -202,6 +205,7 @@ static VOID SwFanGpuEvtTemperature(PSWFAN_DEVICE d)
         if (e->Slots[i].Request) notify = SwFanGpuEvtOutside(e,e->Slots[i].Lo,e->Slots[i].Hi,now);
     }
     WdfSpinLockRelease(e->Lock);
+    if (changed) SwFanQueueEmc(d);
     if (notify) SwFanGpuEvtSignal(d,TG_GPU_EVT_THERMAL);
 }
 
