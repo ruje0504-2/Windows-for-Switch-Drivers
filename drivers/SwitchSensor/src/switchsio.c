@@ -10,8 +10,8 @@
 
 enum { Data = 0, Ier, Fifo, Lcr, Mcr, Lsr, Msr, Scratch, Irda };
 enum { RxCapacity = 1024, ResponseMs = 300, RxStallMs = 2, HidDepth = 64, RxIer = 0x15,
-       RxSliceBytes = 32, RxSliceUs = 200, RxWindowUs = 7500, IdleWindowUs = 12000, GatherUs = 2010,
-       CoarseWaitUs = 600, CoarseFillUs = 200, MaxFills = 4, RecoverPioFrames = 64, PollPriority = 12,
+       IrqDrainBytes = 32, RxSliceUs = 500, RxWindowUs = 15000, IdleWindowUs = 18000,
+       RxHardWindowUs = 24000, GatherUs = 2010, RecoverPioFrames = 64, PollPriority = 8,
        CrcLockRun = 8, CrcMissLimit = 8, CrcLearnLimit = 32, CrcRejectLimit = 16 };
 #define MS_TO_100NS(ms) ((ULONGLONG)(ms) * 10000)
 
@@ -57,7 +57,7 @@ typedef struct {
     HANDLE Thread;
     KWAIT_BLOCK GatherWaitBlocks[4]; /* worker-owned, nonpaged KMDF context */
     KTIMER DeadlineTimer;   /* ordinary cadence, handshake, watchdog and IRQ waits */
-    PEX_TIMER SliceTimer, CadenceTimer; /* active RX slice and active TX deadline */
+    PEX_TIMER SliceTimer, CadenceTimer; /* owned RX burst and active TX deadline */
     KEVENT StopEvent, WorkReady, SliceElapsed, CadenceElapsed;
     WDFIOTARGET Home;
     WDFSPINLOCK SnapshotLock;
@@ -75,6 +75,7 @@ typedef struct {
     SIO_STREAM Stream;      /* single PASSIVE owner, joined before D0 exit */
     UCHAR Command;
     ULONGLONG SentAt, NextSend, NextVhf, LastReply, LastRxProgress;
+    ULONGLONG IdleSlot; /* nominal idle deadline before ordinary timer rounding */
     ULONGLONG LastCrcReject; /* worker only, a complete input with a valid header */
     BOOLEAN HomeDown, Delivered;
     PAD_REPORT LastPad;
@@ -83,7 +84,7 @@ typedef struct {
     UCHAR MouseButtons;  /* last state accepted by VHF */
     ULONG ReportedState;
     volatile LONG RxLosses, IrqCount;
-    volatile LONG FastRequests, IdleRequests, InputFrames, PassiveWindows, WindowTimeouts, CoarseFills;
+    volatile LONG FastRequests, IdleRequests, InputFrames, PassiveWindows, WindowTimeouts;
     volatile LONG PassiveEnabled;  /* current RX mode, visible via timing IOCTL */
     BOOLEAN Running, ReadCredit, HidDraining, HidClosing;
     KEVENT HidQuiet;
@@ -420,7 +421,12 @@ static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
     InterlockedIncrement(&D->InputFrames);
     SampleHome(D);
     SioObserve(&D->Cadence, &Pad, D->HomeDown, Now);
-    if (D->SentInput) D->NextSend = D->SentAt + MS_TO_100NS(SioPeriodMs(&D->Cadence, Now));
+    if (D->SentInput && SioPeriodMs(&D->Cadence, Now) == SioFastMs) {
+        D->IdleSlot = 0;
+        D->NextSend = D->SentAt + MS_TO_100NS(SioFastMs);
+    } else if (D->SentInput && !D->IdleSlot) {
+        D->IdleSlot = D->NextSend = D->SentAt + MS_TO_100NS(SioIdleMs);
+    }
     if (!D->Vhf && Now >= D->NextVhf) {
         NTSTATUS Status = StartHid(D);
         if (!NT_SUCCESS(Status)) TraceState(D, (ULONG)Status);
@@ -470,7 +476,7 @@ static VOID SetRxIrq(SIO_DEVICE *d, BOOLEAN on)
  * keep the same 32-byte DIRQL limit at the ISR and both ownership handoffs. */
 static VOID DrainFifoLocked(SIO_DEVICE *d, ULONG status)
 {
-    for (ULONG i = 0; i < RxSliceBytes; ++i) {
+    for (ULONG i = 0; i < IrqDrainBytes; ++i) {
         if (i) status = ReadReg(d, Lsr);
         if (status & 0x1e) MarkRxLost(d);
         if (!(status & 1)) break;
@@ -606,11 +612,12 @@ static VOID ParseRing(SIO_DEVICE *d)
  * it. A stale DPC or HID credit can wake the thread, but cannot grant the FIFO. */
 static BOOLEAN WaitForBurst(SIO_DEVICE *d, ULONGLONG deadline)
 {
-    while (!KeReadStateEvent(&d->StopEvent) && Now100ns() < deadline) {
+    while (!KeReadStateEvent(&d->StopEvent)) {
         WdfInterruptAcquireLock(d->Interrupt);
         BOOLEAN owned = !d->IrqOn && !d->Stopping;
         WdfInterruptReleaseLock(d->Interrupt);
         if (owned) return TRUE;
+        if (Now100ns() >= deadline) break;
         (VOID)WaitUntil(d, deadline);
     }
     return FALSE;
@@ -626,15 +633,16 @@ static ULONGLONG LinkDeadline(SIO_DEVICE *d)
 static VOID ReceiveWindow(SIO_DEVICE *d, ULONG period)
 {
     ULONG windowUs = period == SioFastMs ? RxWindowUs : IdleWindowUs;
-    ULONGLONG deadline = min(d->SentAt + windowUs * 10ULL, LinkDeadline(d));
+    ULONGLONG hardEnd = min(d->SentAt + RxHardWindowUs * 10ULL, LinkDeadline(d));
+    ULONGLONG nominalEnd = min(d->SentAt + windowUs * 10ULL, hardEnd);
+    ULONGLONG deadline = nominalEnd;
     unsigned budget = sizeof(d->Stream.bytes);
-    BOOLEAN complete = FALSE, damaged = FALSE, coarse = FALSE;
-    unsigned fills = 0;
+    BOOLEAN complete = FALSE, damaged = FALSE;
     InterlockedIncrement(&d->PassiveWindows);
-    BOOLEAN owned = WaitForBurst(d, deadline);
+    BOOLEAN owned = WaitForBurst(d, min(deadline, d->SentAt + MS_TO_100NS(period)));
     while (owned && budget && Now100ns() < deadline && !KeReadStateEvent(&d->StopEvent)) {
-        unsigned before = budget, n;
-        for (n = 0; n < RxSliceBytes && budget; ++n) {
+        unsigned before = budget;
+        while (budget) {
             ULONG status = ReadReg(d, Lsr);
             damaged = (status & 0x1e) != 0;
             if (damaged || !(status & 1)) break;
@@ -642,32 +650,22 @@ static VOID ReceiveWindow(SIO_DEVICE *d, ULONG period)
             complete = (BOOLEAN)SioPush(&d->Stream, (UCHAR)ReadReg(d, Data));
             if (complete) break;
         }
-        if (budget != before) d->LastRxProgress = Now100ns();
-        if (complete || damaged) break;
-        if (n < RxSliceBytes && budget) {
-            ULONGLONG now = Now100ns();
-            if (period == SioFastMs && coarse && fills < MaxFills && d->Stream.used >= SioHeaderBytes) {
-                /* A sub-ms timer that actually slept >=600 us can stretch a
-                 * flow-controlled frame past 8 ms. Let one more short FIFO
-                 * fill on this preemptible thread. No lock or MMIO in the wait. */
-                unsigned left = d->Stream.total - d->Stream.used;
-                unsigned us = min(CoarseFillUs, left * 10u);
-                ULONGLONG end = min(deadline, now + us * 10ULL);
-                ++fills;
-                InterlockedIncrement(&d->CoarseFills);
-                while (Now100ns() < end && !KeReadStateEvent(&d->StopEvent)) YieldProcessor();
-                coarse = FALSE;
-            } else {
-                if (period == SioFastMs) WaitSlice(d, deadline);
-                else {
-                    /* Idle RX stays sleepable at ordinary clock resolution.
-                     * Late dispatch hands the remaining frame back to PIO. */
-                    ULONGLONG next = min(deadline, now + RxSliceUs * 10ULL);
-                    (VOID)WaitUntil(d, next);
-                }
-                coarse = Now100ns() - now >= CoarseWaitUs * 10ULL;
-            }
+        ULONGLONG now = Now100ns();
+        if (budget != before) {
+            d->LastRxProgress = now;
+            /* At a 16-byte RTS watermark a 1.5 ms dispatch floor can take
+             * 13 sleeps. Extend only a progressing, header-checked frame. */
+            if (d->Stream.used >= SioHeaderBytes)
+                deadline = min(hardEnd, max(nominalEnd, now + MS_TO_100NS(RxStallMs)));
         }
+        if (complete || damaged || !budget) break;
+        ULONGLONG wakeBy = deadline;
+        if (budget == before) {
+            ULONGLONG retry = max(d->NextSend, d->LastRxProgress + MS_TO_100NS(RxStallMs));
+            if (now >= retry) break;
+            wakeBy = min(deadline, retry);
+        }
+        WaitSlice(d, wakeBy);
     }
     WdfInterruptAcquireLock(d->Interrupt);
     BOOLEAN stop = d->Stopping;
@@ -697,7 +695,7 @@ static VOID ResetLink(SIO_DEVICE *d)
     d->Command = SioInit;
     d->PioRequest = d->SentInput = d->Awaiting = FALSE;
     d->Stream.used = 0;
-    d->NextSend = 0;
+    d->IdleSlot = d->NextSend = 0;
     TraceState(d, SioInit);
 }
 
@@ -736,9 +734,20 @@ static VOID Transmit(SIO_DEVICE *d)
         d->PioRequest = d->PassiveAllowed && !window;
         d->SentInput = TRUE;
         ULONG period = SioPeriodMs(&d->Cadence, d->SentAt);
-        if (period == SioFastMs) InterlockedIncrement(&d->FastRequests);
-        else InterlockedIncrement(&d->IdleRequests);
-        d->NextSend = d->SentAt + MS_TO_100NS(period);
+        d->NextSend = d->SentAt + MS_TO_100NS(SioFastMs);
+        if (period == SioFastMs) {
+            d->IdleSlot = 0;
+            InterlockedIncrement(&d->FastRequests);
+        } else {
+            /* Keep the 20 ms phase across ordinary tick rounding. After a
+             * missed slot start afresh, with at least 8 ms between requests. */
+            ULONGLONG step = MS_TO_100NS(SioIdleMs);
+            if (!d->IdleSlot || d->IdleSlot > d->SentAt || d->SentAt >= d->IdleSlot + step)
+                d->IdleSlot = d->SentAt;
+            d->IdleSlot += step;
+            d->NextSend = max(d->NextSend, d->IdleSlot);
+            InterlockedIncrement(&d->IdleRequests);
+        }
         if (window) ReceiveWindow(d, period);
     } else d->NextSend = d->SentAt + MS_TO_100NS(100);
 }
@@ -893,6 +902,7 @@ static NTSTATUS EnterD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     D->CrcRejectRun = 0;
     WdfSpinLockRelease(D->SnapshotLock);
     D->LastCrcReject = 0;
+    D->IdleSlot = 0;
     D->LastReply = D->LastRxProgress = D->SentAt = D->NextSend = D->NextVhf = D->LastMouseTime = 0;
     D->PioRequest = D->SentInput = D->Awaiting = FALSE;
     D->CleanPio = 0;
@@ -1084,7 +1094,7 @@ static VOID ReadSensor(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, siz
             out->InputFrames = (ULONG)InterlockedCompareExchange(&D->InputFrames, 0, 0);
             out->PassiveWindows = (ULONG)InterlockedCompareExchange(&D->PassiveWindows, 0, 0);
             out->WindowTimeouts = (ULONG)InterlockedCompareExchange(&D->WindowTimeouts, 0, 0);
-            out->CoarseFills = (ULONG)InterlockedCompareExchange(&D->CoarseFills, 0, 0);
+            out->CoarseFills = 0; /* timing v1 ABI, busy fills retired in 0.2.8 */
         }
         WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? sizeof(*out) : 0);
         return;

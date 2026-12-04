@@ -117,21 +117,26 @@ static inline int16_t SioAxis(int raw)
 }
 
 enum { SioFastMs = 8, SioIdleMs = 20, SioNeutralMs = 500, SioRxFcr = 0x87,
-       SioPointerDeadZone = 3500, SioScrollDeadZone = 5000 };
+       SioRestJitter = 2048, SioPointerDeadZone = 3500, SioScrollDeadZone = 5000 };
 
 typedef struct {
     uint64_t neutralSince;  /* interrupt time in 100 ns units */
+    int16_t restAxis[4];    /* cadence only, in decoded HID units */
     int neutral;
 } SIO_CADENCE;
 
 static inline void SioObserve(SIO_CADENCE *cadence, const SIO_PAD *pad, int home, uint64_t now)
 {
     int neutral = !home && !pad->buttons && !pad->dpad && pad->hat == SioNeutralHat;
+    int reanchor = !neutral || !cadence->neutral;
     for (unsigned i = 0; i < 4; ++i) {
-        int limit = i < 2 ? SioPointerDeadZone : SioScrollDeadZone;
-        if (pad->axis[i] < -limit || pad->axis[i] > limit) neutral = 0;
+        int delta = (int)pad->axis[i] - cadence->restAxis[i];
+        if (delta < -SioRestJitter || delta > SioRestJitter) reanchor = 1;
     }
-    if (neutral && !cadence->neutral) cadence->neutralSince = now;
+    if (reanchor) {
+        for (unsigned i = 0; i < 4; ++i) cadence->restAxis[i] = pad->axis[i];
+        cadence->neutralSince = now;
+    }
     cadence->neutral = neutral;
 }
 

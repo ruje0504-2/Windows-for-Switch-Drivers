@@ -33,9 +33,11 @@ def run(suite):
                         "-fsanitize=" + os.environ.get("SIO_SANITIZER", "address,undefined"),
                         "-I" + str(root), "-I" + str(here.parent / "src"),
                         str(here / "test_transport.c"), "-o", str(exe)], check=True)
-        subprocess.run([str(exe), suite], check=True, timeout=45)
+        result = subprocess.run([str(exe), suite], timeout=45)
+        if result.returncode:
+            raise SystemExit(result.returncode if result.returncode > 0 else 128 - result.returncode)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("suite", nargs="?", default="transport", choices=("transport", "hid"))
+    parser.add_argument("suite", nargs="?", default="transport", choices=("transport", "hid", "rates"))
     run(parser.parse_args().suite)

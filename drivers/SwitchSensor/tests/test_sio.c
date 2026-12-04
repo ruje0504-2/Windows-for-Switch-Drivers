@@ -97,6 +97,42 @@ static void TestDesktopNavigation(void)
     assert(pad.hat == SioNeutralHat && pad.dpad == 15);
 }
 
+static void TestRestCadence(void)
+{
+    const int centers[] = {1850, 2250};
+    for (unsigned c = 0; c < 2; ++c) {
+        SIO_PAD baseline = {.hat = SioNeutralHat};
+        for (unsigned i = 0; i < 4; ++i) baseline.axis[i] = SioAxis(centers[c]);
+        for (unsigned axis = 0; axis < 4; ++axis) for (int sign = -1; sign <= 1; sign += 2) {
+            SIO_CADENCE cadence = {0};
+            SIO_PAD pad = baseline;
+            SioObserve(&cadence, &pad, 0, 0);
+            assert(!memcmp(&pad, &baseline, sizeof(pad)));
+            pad.axis[axis] += (int16_t)(sign * SioRestJitter);
+            SioObserve(&cadence, &pad, 0, 4999999);
+            assert(SioPeriodMs(&cadence,4999999)==8 && SioPeriodMs(&cadence,5000000)==20);
+            pad.axis[axis] += (int16_t)sign;
+            SioObserve(&cadence, &pad, 0, 5100000);
+            assert(SioPeriodMs(&cadence,5100000)==8 && cadence.restAxis[axis]==pad.axis[axis]);
+            SioObserve(&cadence, &pad, 0, 10100000);
+            assert(SioPeriodMs(&cadence,10099999)==8 && SioPeriodMs(&cadence,10100000)==20);
+        }
+        for (unsigned key = 0; key < 4; ++key) {
+            SIO_CADENCE cadence = {0};
+            SIO_PAD pad = baseline;
+            SioObserve(&cadence, &pad, 0, 0);
+            if (key == 0) pad.buttons = SioPadZr;
+            if (key == 1) pad.dpad = SioDown | SioUp;
+            if (key == 2) pad.hat = 0;
+            SioObserve(&cadence, &pad, key == 3, 5000000);
+            assert(SioPeriodMs(&cadence,5000000)==8 && SioPeriodMs(&cadence,18000000)==8);
+            SioObserve(&cadence, &baseline, 0, 19000000);
+            assert(SioPeriodMs(&cadence,23999999)==8 && SioPeriodMs(&cadence,24000000)==20);
+        }
+    }
+    puts("PASS raw centers 1850/2250, four axes +/-2048, cumulative motion, exact 500 ms, buttons/D-pad/hat/Home");
+}
+
 int main(void)
 {
     static const uint8_t commands[][8] = {
@@ -156,26 +192,7 @@ int main(void)
     bounded.bytes[0]=0xa5;assert(!SioPush(&bounded,0x92) && !bounded.used && bounded.bytes[0]==0xa5);
     bounded.used=UINT16_MAX;assert(!SioPush(&bounded,0x92) && !bounded.used);
     assert(Feed(&bounded,wire,sizeof(wire))==1);
-    SIO_PAD idle={.hat=SioNeutralHat};
-    SIO_CADENCE cadence = {0};
-    SioObserve(&cadence,&idle,0,0);
-    assert(SioPeriodMs(&cadence,4999999)==8 && SioPeriodMs(&cadence,5000000)==20);
-    idle.axis[0] = -3500; idle.axis[3] = 5000;
-    SioObserve(&cadence,&idle,0,5010000);
-    assert(SioPeriodMs(&cadence,5010000)==20);
-    for(unsigned i=0;i<4;++i) {
-        int limit = i<2 ? 3500 : 5000;
-        for(int sign=-1;sign<=1;sign+=2) {
-            idle.axis[i]=(int16_t)(sign*(limit+1));
-            SioObserve(&cadence,&idle,0,5100000);
-            assert(SioPeriodMs(&cadence,99999999)==8);
-            idle.axis[i]=0;
-            SioObserve(&cadence,&idle,0,5200000);
-            assert(SioPeriodMs(&cadence,10199999)==8 && SioPeriodMs(&cadence,10200000)==20);
-        }
-    }
-    SioObserve(&cadence,&idle,1,10500000);
-    assert(SioPeriodMs(&cadence,20000000)==8);
+    TestRestCadence();
     assert(SioInputReport(stream.bytes+8,stream.total-8,&pad,&motion));
     assert(motion.count == 15 && motion.accelMg[0] == 1000 &&
            motion.accelMg[1] == 1000 && motion.accelMg[2] == 500);
