@@ -518,8 +518,9 @@ native Windows Python. It resolves the bound INF through SetupAPI and checks
 the active and DriverStore SYS hashes, both loaded identities and preparation
 state against the signed Lite package. Both receipt SystemTime values must be
 at least the current kernel boot FILETIME. An earlier boot's LastRelease is
-ignored. A LastRelease from the current boot must have Action 2 and a strictly
-smaller sequence than LastPrepare. Offline snapshot JSON requires
+ignored. A current-boot LastRelease must have Action 2, a strictly earlier QPC
+and a SystemTime at or before LastPrepare. Seq restarts on each dump image load.
+Offline snapshot JSON requires
 BootTimeUtc (an integer Windows FILETIME) and LastRelease (a binary receipt
 path or null for an observed absent value). The optional `--disable-hibernation`
 switch runs powercfg before checking. Use `--read-receipt FILE` to read a
