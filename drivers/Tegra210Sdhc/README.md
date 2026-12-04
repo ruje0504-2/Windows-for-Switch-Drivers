@@ -547,8 +547,10 @@ Hardware errors complete their request. Three failed CMD24/25 writes latch
 the slot. A confirmed complete write clears that count. Three consecutive
 non-data commands with hardware command timeouts also latch the slot. A
 successful command or a different completed outcome breaks that streak.
-Reset-all retires a leftover request before clock takeover. The reset itself
-does not consume a write attempt.
+Reset-all detaches a leftover request before clock takeover. An abandoned
+CMD24 or CMD25 consumes one write attempt before the port is notified.
+The third failure latches the slot and terminates recovery. A reset with
+no pending write consumes no write attempt.
 
 LOST detail codes 1 through 8 mean command timeout, data timeout, exhausted
 writes, clock, power, LDO2, card identity and reset respectively. Detail 9

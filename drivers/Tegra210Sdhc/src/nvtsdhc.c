@@ -2498,7 +2498,13 @@ Return value:
 #if NV_T214_CRASHDUMP
     if (SdhcExtension->CrashdumpMode && ResetType == SdResetTypeAll) {
         PSDPORT_REQUEST pending = SdhcExtension->OutstandingRequests[0];
-        if (pending) T214CompleteDumpError(SdhcExtension, pending, STATUS_IO_DEVICE_ERROR);
+        if (pending) {
+            T214DetachDumpRequest(SdhcExtension, pending);
+            if (!SdhcExtension->T214DumpLost &&
+                (pending->Command.Index == 24 || pending->Command.Index == 25))
+                T214DumpWriteFailed(SdhcExtension);
+            SdPortCompleteRequest(pending, STATUS_IO_DEVICE_ERROR);
+        }
         NTSTATUS status = T214DumpTakeoverClock(SdhcExtension);
         if (!NT_SUCCESS(status)) return T214DumpResult(SdhcExtension, T214LossClock, status);
     }

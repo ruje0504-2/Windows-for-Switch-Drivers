@@ -638,16 +638,16 @@ int main(void){
   s.regs[0x2c]=7;s.regs[0x2d]=ddr?1:0;s.regs[0x3e]=ddr?0x8c:0x8b;
   s.T214CardOn=1;s.T214Voltage18=1;checked_host=s.regs;card_power_writes=0;
   SDPORT_REQUEST abandoned={0};
-  abandoned.Type=SdRequestTypeStartTransfer;abandoned.Command.Index=25;
+  abandoned.Type=SdRequestTypeStartTransfer;abandoned.Command.Index=ddr?24:25;
   abandoned.RequiredEvents=SDHC_IS_TRANSFER_COMPLETE;s.OutstandingRequests[0]=&abandoned;
-  s.T214DumpWriteFailures=2;s.T214DumpPioStarted=TRUE;s.T214DumpWaitLimitUs=T214_DUMP_DATA_WAIT_US;
+  s.T214DumpWriteFailures=0;s.T214DumpPioStarted=TRUE;s.T214DumpWaitLimitUs=T214_DUMP_DATA_WAIT_US;
   s.IssuedWriteCount=1;NvDiag.DataRequest=&abandoned;
   unsigned completions=completed_calls;
   assert(SdhcResetHost(&s,SdResetTypeAll)==0);
   assert(last_completed_req==&abandoned && last_completed_status==STATUS_IO_DEVICE_ERROR && completed_calls==completions+1);
   assert(!abandoned.RequiredEvents && !s.OutstandingRequests[0] && !s.T214DumpLost);
   assert(!s.T214DumpPioStarted && !s.T214DumpWaitLimitUs && !s.IssuedWriteCount && !NvDiag.DataRequest);
-  assert(s.T214DumpWriteFailures==2);
+  assert(s.T214DumpWriteFailures==1);
   SdhcRequestDpc(&s,&abandoned,SDHC_IS_TRANSFER_COMPLETE,0);assert(completed_calls==completions+1);
   assert(raw32(maps[0],0x150)==0x60000000&&s.Capabilities.BaseClockFrequencyKhz==199680);
   assert(!(s.regs[0x2c]&4)&&!(s.regs[0x3e]&15)&&s.regs[0x29]==15);
@@ -662,8 +662,28 @@ int main(void){
   fresh.Command.TransferType=SdTransferTypeNone;sim_card_active=true;
   assert(SdhcSlotIssueRequest(&s,&fresh)==STATUS_PENDING);poll_done(&s,&fresh);
   sim_card_active=false;
+  /* A retired read is free. Three abandoned writes in total must stop
+   * reset-all even when the port always resets ahead of our data budget. */
+  abandoned.Command.Index=17;s.OutstandingRequests[0]=&abandoned;
+  assert(SdhcResetHost(&s,SdResetTypeAll)==STATUS_SUCCESS && s.T214DumpWriteFailures==1);
+  abandoned.Command.Index=ddr?24:25;
+  for(unsigned attempt=2;attempt<=3;attempt++){
+   abandoned.RequiredEvents=SDHC_IS_TRANSFER_COMPLETE;s.OutstandingRequests[0]=&abandoned;
+   completions=completed_calls;unsigned power_before=card_power_writes;
+   NTSTATUS reset=SdhcResetHost(&s,SdResetTypeAll);
+   assert(last_completed_req==&abandoned && last_completed_status==STATUS_IO_DEVICE_ERROR);
+   assert(!s.OutstandingRequests[0] && !abandoned.RequiredEvents && s.T214DumpWriteFailures==attempt);
+   SdhcRequestDpc(&s,&abandoned,SDHC_IS_ERROR_INTERRUPT,SDHC_ES_DATA_TIMEOUT);
+   assert(completed_calls==completions+1 && s.T214DumpWriteFailures==attempt);
+   if(attempt==2) assert(reset==STATUS_SUCCESS && !s.T214DumpLost);
+   else {
+    assert(reset==STATUS_IO_DEVICE_ERROR && s.T214DumpWriteFailures==3 && s.T214DumpLost==T214LossWriteAttempts);
+    assert(card_power_writes==power_before && SdhcSlotIssueRequest(&s,&fresh)==STATUS_IO_DEVICE_ERROR);
+   }
+  }
   checked_host=NULL;T214Release(&s);
  }
+ puts("PASS reset-all charges abandoned CMD24/25 once, ignores reads and late DPC, third write latches before power/clock recovery");
  for(unsigned fault=0;fault<4;fault++){
   slot(&s);map_calls=0;put32(maps[1],0x804,0x2120);assert(T214InitializeDump(&s)==0);
   put32(maps[0],0x150,0xe0000003);put32(maps[0],0x5a4,fault==3?0x40006804:0x48006804);
