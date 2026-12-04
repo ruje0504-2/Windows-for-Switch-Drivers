@@ -36,7 +36,7 @@ static void test_tick_fifo(void)
                 NTSTATUS status = run_page((BOOLEAN)read, speeds[s], quantums[q], 0);
                 assert(status == STATUS_SUCCESS && bus.sleeps >= 127 && bus.max_sleep_us <= 100);
                 if (q) {
-                    assert(bus.elapsed_ticks > 839200u * 10);
+                    assert(bus.elapsed_ticks > 869200u * 10);
                     assert(bus.total_stall_us >= 127u * 200 && bus.total_stall_us <= 128u * 200 + 50);
                 }
                 printf("PASS %u Hz 4096 B %s, %u us clock, %llu us elapsed, %u sleeps, payload exact\n",
@@ -48,28 +48,28 @@ static void test_tick_fifo(void)
     for (unsigned read = 0; read < 2; ++read) {
         assert(run_page((BOOLEAN)read, 400000, 15625, 16) == STATUS_IO_TIMEOUT);
         ULONGLONG idle = (bus.elapsed_ticks - bus.last_progress) / 10;
-        assert(bus.payload_words == 16 && idle >= 839200 && idle < 839200 + 15625);
+        assert(bus.payload_words == 16 && idle >= 869200 && idle < 869200 + 15625);
         assert(bus.bus_clears == 1);
     }
-    puts("PASS mid-packet stalled RX/TX, 839200 us no-progress budget plus at most one simulated tick");
+    puts("PASS mid-packet stalled RX/TX, 869200 us no-progress budget plus at most one simulated tick");
 }
 
 static void test_late_samples(void)
 {
     TEGRA_I2C_DEVICE dev = {.PhysLow = 0x7000C000, .PollTimer = &default_timer};
     reset_bus();
-    bus.register_clear_ticks = 5000u * 10;
+    bus.register_clear_ticks = 20000u * 10;
     bus.wake_quantum_us = 15625;
     assert(TegraI2cWaitRegister(&dev, I2C_FIFO_CONTROL, FIFO_FLUSH_TX_RX, 0));
-    assert(bus.elapsed_ticks == 15625u * 10 && bus.sleeps == 1);
+    assert(bus.elapsed_ticks == 31250u * 10 && bus.sleeps == 2);
     reset_bus();
     bus.preempt_after_sample = TRUE;
     assert(TegraI2cWaitRegister(&dev, I2C_FIFO_CONTROL, FIFO_FLUSH_TX_RX, 0));
-    assert(!bus.sleeps && bus.elapsed_ticks == 16000u * 10);
+    assert(!bus.sleeps && bus.elapsed_ticks == 31000u * 10);
     for (unsigned read = 0; read < 2; ++read) {
         for (unsigned late_fifo = 0; late_fifo < 2; ++late_fifo) {
             reset_bus();
-            bus.wake_late_us = 32000; /* One wake past the 20,200 us deadline. */
+            bus.wake_late_us = 52000; /* One wake past the 50,200 us deadline. */
             if (late_fifo) bus.fifo_ready_ticks = 5000u * 10;
             else bus.packet_done_ticks = 5000u * 10;
             UCHAR data = 0x23;
@@ -80,6 +80,30 @@ static void test_late_samples(void)
         }
     }
     puts("PASS register clear, RX/TX FIFO and packet-done first sampled after deadline, no recovery");
+}
+
+static void test_i2c5_cold_wake(void)
+{
+    TEGRA_I2C_DEVICE dev = {.PhysLow = I2C5_PHYS_BASE, .PollTimer = &default_timer};
+    UCHAR reg = 0x15;
+    reset_bus();
+    /* The 25.3 ms read sees no DONE. Preemption spans the 50.2 ms deadline,
+     * and MAX77620 completes at 50.3 ms, just as the thread resumes. */
+    bus.preempt_status_ticks = 25300u * 10;
+    bus.packet_done_ticks = 50300u * 10;
+    assert(TegraI2cTransfer(&dev, 0x3c, FALSE, &reg, 1, 400000, FALSE, FALSE, NULL) == STATUS_SUCCESS);
+    assert(!bus.preempt_status_ticks && bus.elapsed_ticks == bus.packet_done_ticks);
+    assert(dev.Stats.WriteBytes == 1 && !dev.Timeouts && bus.fifo_resets == 1 && !bus.bus_clears);
+    puts("PASS I2C5 0x3C, 25 ms preemption across deadline, PACKET_DONE on wake, STATUS_SUCCESS, Timeouts=0");
+
+    reset_bus();
+    /* A fresh sample at the deadline still sees no DONE. */
+    bus.packet_done_ticks = 50200u * 10 + 1;
+    assert(TegraI2cTransfer(&dev, 0x3c, FALSE, &reg, 1, 400000, FALSE, FALSE, NULL) == STATUS_IO_TIMEOUT);
+    assert(bus.elapsed_ticks == 50200u * 10 && dev.Timeouts == 1 && dev.LastAddress == 0x3c);
+    assert(!dev.LastError && !dev.Errors && !dev.Nacks && !dev.ArbLostRetries);
+    assert(dev.Stats.WriteBytes == 1 && bus.fifo_resets == 2 && !bus.bus_clears);
+    puts("PASS I2C5 0x3C, 50200 us without DONE, STATUS_IO_TIMEOUT, Timeouts=1, BusClear=0");
 }
 
 static void test_timer_lifetime(void)

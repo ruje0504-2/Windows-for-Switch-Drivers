@@ -244,7 +244,7 @@ static BOOLEAN TegraI2cPollDelay(PTEGRA_I2C_DEVICE Dev, const TEGRA_I2C_POLL *Po
 
 static BOOLEAN TegraI2cWaitRegister(PTEGRA_I2C_DEVICE Dev, ULONG Off, ULONG Mask, ULONG Expected)
 {
-    TEGRA_I2C_POLL Poll = TegraI2cStartPoll(10000);
+    TEGRA_I2C_POLL Poll = TegraI2cStartPoll(25000);
     ULONGLONG SampleTime;
     do {
         SampleTime = TegraI2cNow();
@@ -307,7 +307,7 @@ static NTSTATUS TegraI2cTransfer(PTEGRA_I2C_DEVICE Dev, USHORT Address, BOOLEAN 
         goto RecoverBusTimeout;
     }
 
-    ULONG NoProgressUs = 20000 + Length * 200;
+    ULONG NoProgressUs = 50000 + Length * 200;
     Poll = TegraI2cStartPoll(NoProgressUs);
     ++Dev->Stats.Packets;
     WrReg(Dev, I2C_TX_FIFO, HDR0_I2C_PACKET1);
@@ -1062,7 +1062,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlCopyMemory(&TegraI2cParamsPath[RegistryPath->Length / sizeof(WCHAR)], L"\\Parameters", sizeof(L"\\Parameters"));
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, TegraI2cParamsPath);
     }
-    TegraI2cTrace(NULL, L"DriverVersion", 11);
+    TegraI2cTrace(NULL, L"DriverVersion", 12);
 
     WDF_DRIVER_CONFIG_INIT(&Config, TegraI2cEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
