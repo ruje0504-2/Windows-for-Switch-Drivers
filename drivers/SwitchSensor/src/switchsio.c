@@ -85,7 +85,7 @@ typedef struct {
     ULONG ReportedState;
     volatile LONG RxLosses, IrqCount;
     volatile LONG FastRequests, IdleRequests, InputFrames, PassiveWindows, WindowTimeouts;
-    volatile LONG PassiveEnabled;  /* current RX mode, visible via timing IOCTL */
+    volatile LONG PassiveEnabled;  /* active-cadence RX eligibility, visible via timing IOCTL */
     BOOLEAN Running, ReadCredit, HidDraining, HidClosing;
     KEVENT HidQuiet;
     /* HidLock protects the FIFO, read credit and single VHF submit owner. */
@@ -723,6 +723,7 @@ static VOID Transmit(SIO_DEVICE *d)
     /* Idle replies use the existing IRQ receiver. Repeated 500 us RX slices
      * would otherwise keep the high-resolution clock busy between idle TXs. */
     BOOLEAN window = ready && d->Command == SioInput && d->PassiveEnabled && period == SioFastMs;
+    BOOLEAN qualifyPio = d->PassiveAllowed && !d->PassiveEnabled;
     d->FirstBurst = window;
     WdfInterruptReleaseLock(d->Interrupt);
     if (pending) {
@@ -737,7 +738,7 @@ static VOID Transmit(SIO_DEVICE *d)
     d->SentAt = Now100ns();
     d->Awaiting = TRUE;
     if (d->Command == SioInput) {
-        d->PioRequest = d->PassiveAllowed && !window;
+        d->PioRequest = qualifyPio && !window;
         d->SentInput = TRUE;
         d->NextSend = d->SentAt + MS_TO_100NS(SioFastMs);
         if (period == SioFastMs) {

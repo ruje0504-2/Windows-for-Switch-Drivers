@@ -835,6 +835,17 @@ static void coarse_transition(void)
 
 static void recover_passive(void)
 {
+    setup(1); m.d.Command=SioInput; m.now+=MS_TO_100NS(600); m.d.Cadence.neutral=1;
+    m.activityAt=m.now+MS_TO_100NS(1000); m.releaseAt=UINT64_MAX;
+    m.late=MS_TO_100NS(26); /* Idle PIO must not pre-qualify the first active timeout. */
+    simulate(2000);
+    unsigned first=0;
+    while(first<m.inputs && !m.passiveAtTx[first]) ++first;
+    assert(first>=49 && first<=51 && m.inputs>first+65 && m.d.WindowTimeouts==1);
+    for(unsigned n=first+1;n<=first+64;++n) assert(!m.passiveAtTx[n]);
+    assert(m.passiveAtTx[first+65] && m.d.PassiveEnabled && !m.d.RxLosses);
+    stop_sim();
+    puts("PASS idle PIO frames do not shorten the 64-frame recovery after the first active timeout");
     for (unsigned damaged=0;damaged<=1;++damaged) {
         setup(1); m.d.Command=SioInput; m.late=MS_TO_100NS(26);
         m.activityAt=1; m.releaseAt=UINT64_MAX;
