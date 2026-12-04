@@ -82,7 +82,12 @@ typedef struct _RH_QUERY_CONNECTION_PROPERTIES_OUTPUT_BUFFER {
 typedef struct _TEGRA_I2C_DEVICE {
     volatile UCHAR *Base;
     ULONG Length;
-    /* SpbCx dispatches this controller sequentially, including sequences. */
+    KSPIN_LOCK QueueLock;
+    LIST_ENTRY Pending;
+    WDFWORKITEM Worker;
+    KEVENT Idle;                /* Signaled after the last SpbRequestComplete returns. */
+    BOOLEAN Online, Busy;
+    /* Only the current executor uses Bounce. */
     UCHAR Bounce[I2C_MAX_TRANSFER];
     TEGRA_I2C_STATS Stats;
     PKEVENT SdGate;
@@ -99,11 +104,25 @@ typedef struct _TEGRA_I2C_TARGET {
 } TEGRA_I2C_TARGET, *PTEGRA_I2C_TARGET;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TEGRA_I2C_TARGET, TegraI2cGetTarget)
 
+typedef struct _TEGRA_I2C_REQUEST {
+    LIST_ENTRY Link;
+    SPBREQUEST Request;
+    TEGRA_I2C_TARGET Target;    /* Copy connection parameters before the callback returns. */
+    ULONG Count;
+    NTSTATUS MarkStatus;
+    BOOLEAN CancelSeen, CompleteInCancel;
+} TEGRA_I2C_REQUEST, *PTEGRA_I2C_REQUEST;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TEGRA_I2C_REQUEST, TegraI2cGetRequest)
+
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD TegraI2cEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE TegraI2cEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE TegraI2cEvtReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY TegraI2cEvtD0Entry;
+EVT_WDF_DEVICE_D0_EXIT TegraI2cEvtD0Exit;
+EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP TegraI2cEvtIoCleanup;
+static EVT_WDF_WORKITEM TegraI2cEvtWorker;
+static EVT_WDF_REQUEST_CANCEL TegraI2cEvtCancel;
 EVT_SPB_TARGET_CONNECT TegraI2cEvtTargetConnect;
 EVT_SPB_CONTROLLER_READ TegraI2cEvtRead;
 EVT_SPB_CONTROLLER_WRITE TegraI2cEvtWrite;
@@ -163,43 +182,91 @@ static VOID WrReg(PTEGRA_I2C_DEVICE Dev, ULONG Off, ULONG Value)
     WRITE_REGISTER_ULONG((PULONG)(Dev->Base + Off), Value);
 }
 
-static BOOLEAN TegraI2cWaitClear(PTEGRA_I2C_DEVICE Dev, ULONG Off, ULONG Mask, ULONG Microseconds)
+/* Interrupt time is in 100 ns units. A late scheduler wake consumes the
+ * same packet budget as FIFO service, the initial stall and short polls. */
+typedef struct {
+    ULONGLONG SpinUntil, Deadline;
+} TEGRA_I2C_POLL;
+
+static ULONGLONG TegraI2cNow(VOID)
 {
-    ULONG Waited;
-    for (Waited = 0; Waited < Microseconds; Waited += 5) {
-        if ((RdReg(Dev, Off) & Mask) == 0) {
-            return TRUE;
-        }
-        KeStallExecutionProcessor(5);
+    ULONGLONG Counter;
+    return KeQueryInterruptTimePrecise(&Counter);
+}
+
+static TEGRA_I2C_POLL TegraI2cStartPoll(ULONG Microseconds)
+{
+    ULONGLONG Start = TegraI2cNow();
+    TEGRA_I2C_POLL Poll = {Start + 200u * 10u, Start + (ULONGLONG)Microseconds * 10u};
+    return Poll;
+}
+
+static VOID TegraI2cStallBefore(ULONGLONG Now, ULONGLONG Limit, ULONG Microseconds)
+{
+    if (Now < Limit) {
+        ULONGLONG Remaining = (Limit - Now) / 10u;
+        ULONG Us = (ULONG)min(Remaining, Microseconds);
+        if (Us != 0) KeStallExecutionProcessor(Us);
     }
-    return (RdReg(Dev, Off) & Mask) == 0;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID TegraI2cSleep(LONGLONG Ticks)
+{
+    LARGE_INTEGER Interval;
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    Interval.QuadPart = -Ticks;
+    KeDelayExecutionThread(KernelMode, FALSE, &Interval);
+}
+
+/* SPB pre-transfer delay and DFLL backoff, both in microseconds. */
+static VOID TegraI2cDelay(ULONG Us)
+{
+    if (Us > 50u) TegraI2cSleep((LONGLONG)Us * 10);
+    else if (Us != 0) KeStallExecutionProcessor(Us);
+}
+
+static BOOLEAN TegraI2cPollDelay(const TEGRA_I2C_POLL *Poll, ULONG ShortUs)
+{
+    ULONGLONG Now = TegraI2cNow();
+    if (Now >= Poll->Deadline) return FALSE;
+    if (Now < Poll->SpinUntil) {
+        TegraI2cStallBefore(Now, min(Poll->SpinUntil, Poll->Deadline), ShortUs);
+    } else {
+        /* Request at most 100 us and never extend the deadline after a wake. */
+        TegraI2cSleep((LONGLONG)min(Poll->Deadline - Now, 100u * 10u));
+    }
+    return TegraI2cNow() < Poll->Deadline;
+}
+
+static BOOLEAN TegraI2cWaitRegister(PTEGRA_I2C_DEVICE Dev, ULONG Off, ULONG Mask, ULONG Expected)
+{
+    TEGRA_I2C_POLL Poll = TegraI2cStartPoll(10000);
+    do {
+        if ((RdReg(Dev, Off) & Mask) == Expected) return TRUE;
+    } while (TegraI2cPollDelay(&Poll, 5));
+    return FALSE;
 }
 
 static BOOLEAN TegraI2cLoadConfig(PTEGRA_I2C_DEVICE Dev)
 {
     WrReg(Dev, I2C_CONFIG_LOAD, CONFIG_LOAD_ALL);
-    return TegraI2cWaitClear(Dev, I2C_CONFIG_LOAD, 1, 10000);
+    return TegraI2cWaitRegister(Dev, I2C_CONFIG_LOAD, 1, 0);
 }
 
 static BOOLEAN TegraI2cResetFifos(PTEGRA_I2C_DEVICE Dev)
 {
     WrReg(Dev, I2C_INT_STATUS, 0xFFFFFFFF);
     WrReg(Dev, I2C_FIFO_CONTROL, RdReg(Dev, I2C_FIFO_CONTROL) | FIFO_FLUSH_TX_RX);
-    return TegraI2cWaitClear(Dev, I2C_FIFO_CONTROL, FIFO_FLUSH_TX_RX, 10000);
+    return TegraI2cWaitRegister(Dev, I2C_FIFO_CONTROL, FIFO_FLUSH_TX_RX, 0);
 }
 
 /* After an arbitration loss or timeout: 9 clock pulses to free a stuck slave. */
 static VOID TegraI2cBusClear(PTEGRA_I2C_DEVICE Dev)
 {
-    ULONG Waited;
     WrReg(Dev, I2C_BUS_CLEAR_CONFIG, (9u << 16) | (1u << 2) | 1u);  /* threshold 9, STOP, enable */
     if (TegraI2cLoadConfig(Dev)) {
-        for (Waited = 0; Waited < 10000; Waited += 5) {
-            if ((RdReg(Dev, I2C_INT_STATUS) & INT_BUS_CLEAR_DONE) != 0) {
-                break;
-            }
-            KeStallExecutionProcessor(5);
-        }
+        (VOID)TegraI2cWaitRegister(Dev, I2C_INT_STATUS, INT_BUS_CLEAR_DONE, INT_BUS_CLEAR_DONE);
     }
     WrReg(Dev, I2C_INT_STATUS, 0xFFFFFFFF);
 }
@@ -222,8 +289,8 @@ static NTSTATUS TegraI2cTransfer(PTEGRA_I2C_DEVICE Dev, USHORT Address, BOOLEAN 
                                  ULONG Length, ULONG Speed, BOOLEAN RepeatStart, BOOLEAN AllowArbRetry,
                                  BOOLEAN *ArbLostRetry)
 {
-    ULONG Done = 0, Waited = 0, Timeout = 20000 + Length * 200, Status, Word, Index;
-
+    ULONG Done = 0, Status, Word, Index;
+    TEGRA_I2C_POLL Poll;
     ULONG pause = 5;
     if (ArbLostRetry != NULL) {
         *ArbLostRetry = FALSE;
@@ -235,16 +302,17 @@ static NTSTATUS TegraI2cTransfer(PTEGRA_I2C_DEVICE Dev, USHORT Address, BOOLEAN 
         goto RecoverBusTimeout;
     }
 
+    Poll = TegraI2cStartPoll(20000 + Length * 200);
     ++Dev->Stats.Packets;
     WrReg(Dev, I2C_TX_FIFO, HDR0_I2C_PACKET1);
     WrReg(Dev, I2C_TX_FIFO, Length - 1);
     WrReg(Dev, I2C_TX_FIFO, ((ULONG)(Address & 0x7F) << 1) | (Read ? HDR_READ : 0) | (RepeatStart ? HDR_REPEAT_START : 0));
 
     if (Read) {
-        Waited = TegraI2cInitialDelay(Length < 4 ? Length : 4, Speed);
-        if (Waited) KeStallExecutionProcessor(Waited);
+        TegraI2cStallBefore(TegraI2cNow(), Poll.Deadline, TegraI2cInitialDelay(min(Length, 4u), Speed));
     }
     while (Done < Length) {
+        if (TegraI2cNow() >= Poll.Deadline) goto Timeout;
         Status = RdReg(Dev, I2C_INT_STATUS);
         if ((Status & INT_ERR_MASK) != 0) {
             goto Error;
@@ -271,20 +339,15 @@ static NTSTATUS TegraI2cTransfer(PTEGRA_I2C_DEVICE Dev, USHORT Address, BOOLEAN 
                 continue;
             }
         }
-        if (Waited >= Timeout) {
-            goto Timeout;
-        }
-        KeStallExecutionProcessor(pause);
-        Waited += pause;
+        if (!TegraI2cPollDelay(&Poll, pause)) goto Timeout;
         if (pause < 20) pause *= 2;
     }
 
     if (!Read) {
-        ULONG us = TegraI2cInitialDelay(Length, Speed);
-        if (us) KeStallExecutionProcessor(us);
-        Waited += us;
+        TegraI2cStallBefore(TegraI2cNow(), Poll.Deadline, TegraI2cInitialDelay(Length, Speed));
     }
     for (;;) {
+        if (TegraI2cNow() >= Poll.Deadline) goto Timeout;
         Status = RdReg(Dev, I2C_INT_STATUS);
         if ((Status & INT_ERR_MASK) != 0) {
             goto Error;
@@ -295,11 +358,7 @@ static NTSTATUS TegraI2cTransfer(PTEGRA_I2C_DEVICE Dev, USHORT Address, BOOLEAN 
             else Dev->Stats.WriteBytes += Length;
             return STATUS_SUCCESS;
         }
-        if (Waited >= Timeout) {
-            goto Timeout;
-        }
-        KeStallExecutionProcessor(pause);
-        Waited += pause;
+        if (!TegraI2cPollDelay(&Poll, pause)) goto Timeout;
         if (pause < 20) pause *= 2;
     }
 
@@ -448,28 +507,38 @@ static BOOLEAN TegraI2cIsSafeI2c5Retry(PTEGRA_I2C_DEVICE Dev, USHORT Address,
     return FALSE;
 }
 
+/* Called at a boundary where no packet or repeated-start chain is in flight. */
+static NTSTATUS TegraI2cRequestStatus(PTEGRA_I2C_DEVICE Dev, SPBREQUEST Request)
+{
+    KIRQL Irql;
+    NTSTATUS Status = STATUS_SUCCESS;
+    KeAcquireSpinLock(&Dev->QueueLock, &Irql);
+    if (TegraI2cGetRequest(Request)->CancelSeen) Status = STATUS_CANCELLED;
+    else if (!Dev->Online) Status = STATUS_DEVICE_NOT_READY;
+    KeReleaseSpinLock(&Dev->QueueLock, Irql);
+    return Status;
+}
+
 /* Run SPB transfers [0, Count) of Request; repeated start between them.
  * On I2C5 arbitration loss to DFLL, only requests proven idempotent by
  * TegraI2cIsSafeI2c5Retry may retry; all other transfers fail cleanly with
  * 0 BusClear clocks so upper layers own device-semantic recovery. */
-static VOID TegraI2cRunRequest(WDFDEVICE Controller, SPBTARGET Target, SPBREQUEST Request, ULONG Count)
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS TegraI2cExecuteRequest(PTEGRA_I2C_DEVICE Dev, const TEGRA_I2C_TARGET *Tgt,
+                                       SPBREQUEST Request, ULONG Count, SIZE_T *Information)
 {
-    PTEGRA_I2C_DEVICE Dev = TegraI2cGetDevice(Controller);
-    PTEGRA_I2C_TARGET Tgt = TegraI2cGetTarget(Target);
     NTSTATUS Status = STATUS_SUCCESS;
     SIZE_T Total = 0;
     ULONG Attempt, Index;
     BOOLEAN AllowSequenceRetry = TegraI2cIsSafeI2c5Retry(Dev, Tgt->Address, Request, Count);
     ++Dev->Stats.Requests;
     Status = TegraI2c5Acquire(Dev->SdGate);
-    if (!NT_SUCCESS(Status)) {
-        SpbRequestComplete(Request, Status);
-        return;
-    }
+    if (!NT_SUCCESS(Status)) return Status;
     for (Attempt = 0; Attempt <= I2C5_ARB_MAX_RETRIES; ++Attempt) {
         BOOLEAN ArbRetry = FALSE;
+        Status = TegraI2cRequestStatus(Dev, Request);
+        if (!NT_SUCCESS(Status)) break;
         Total = 0;
-        Status = STATUS_SUCCESS;
         for (Index = 0; Index < Count && NT_SUCCESS(Status); ++Index) {
             SPB_TRANSFER_DESCRIPTOR Desc;
             PMDL Mdl = NULL;
@@ -485,7 +554,7 @@ static VOID TegraI2cRunRequest(WDFDEVICE Controller, SPBTARGET Target, SPBREQUES
                 break;
             }
             if (Desc.DelayInUs != 0) {
-                KeStallExecutionProcessor(Desc.DelayInUs > 1000 ? 1000 : Desc.DelayInUs);
+                TegraI2cDelay(min(Desc.DelayInUs, 1000u));
             }
             if (!Read) {
                 Status = TegraI2cMdlCopy(Mdl, Bounce, Desc.TransferLength, TRUE);
@@ -512,11 +581,139 @@ static VOID TegraI2cRunRequest(WDFDEVICE Controller, SPBTARGET Target, SPBREQUES
             break;
         }
         ULONG backoff = I2C5_ARB_BACKOFF_US * (Attempt + 1u);
-        KeStallExecutionProcessor(backoff < 200u ? backoff : 200u);
+        TegraI2cDelay(min(backoff, 200u));
     }
     TegraI2c5Release(Dev->SdGate);
-    WdfRequestSetInformation((WDFREQUEST)Request, Total);
+    *Information = Total;
+    return Status;
+}
+
+/* Busy belongs to one FIFO head, including its completion callback. SpbCx
+ * can submit the next request reentrantly from SpbRequestComplete. */
+static VOID TegraI2cCompleteActive(PTEGRA_I2C_DEVICE Dev, SPBREQUEST Request, NTSTATUS Status)
+{
+    KIRQL Irql;
     SpbRequestComplete(Request, Status);
+    /* Request and its context can already be gone here. */
+    KeAcquireSpinLock(&Dev->QueueLock, &Irql);
+    if (IsListEmpty(&Dev->Pending)) {
+        Dev->Busy = FALSE;
+        KeSetEvent(&Dev->Idle, IO_NO_INCREMENT, FALSE);
+    } else {
+        WdfWorkItemEnqueue(Dev->Worker);
+    }
+    KeReleaseSpinLock(&Dev->QueueLock, Irql);
+}
+
+static VOID TegraI2cEvtCancel(WDFREQUEST Request)
+{
+    SPBREQUEST Spb = (SPBREQUEST)Request;
+    PTEGRA_I2C_DEVICE Dev = TegraI2cGetDevice(SpbRequestGetController(Spb));
+    PTEGRA_I2C_REQUEST Entry = TegraI2cGetRequest(Spb);
+    BOOLEAN Complete;
+    KIRQL Irql;
+    KeAcquireSpinLock(&Dev->QueueLock, &Irql);
+    Entry->CancelSeen = TRUE;
+    Complete = Entry->CompleteInCancel;
+    KeReleaseSpinLock(&Dev->QueueLock, Irql);
+    if (Complete) TegraI2cCompleteActive(Dev, Spb, STATUS_CANCELLED);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID TegraI2cProcessNext(PTEGRA_I2C_DEVICE Dev)
+{
+    PTEGRA_I2C_REQUEST Entry;
+    SPBREQUEST Request;
+    SIZE_T Total = 0;
+    NTSTATUS Status;
+    KIRQL Irql;
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    KeAcquireSpinLock(&Dev->QueueLock, &Irql);
+    NT_ASSERT(Dev->Busy && !IsListEmpty(&Dev->Pending));
+    PLIST_ENTRY Head = RemoveHeadList(&Dev->Pending);
+    Entry = CONTAINING_RECORD(Head, TEGRA_I2C_REQUEST, Link);
+    KeReleaseSpinLock(&Dev->QueueLock, Irql);
+
+    Request = Entry->Request;
+    Status = Entry->MarkStatus;
+    if (NT_SUCCESS(Status)) {
+        Status = TegraI2cRequestStatus(Dev, Request);
+        if (NT_SUCCESS(Status)) {
+            Status = TegraI2cExecuteRequest(Dev, &Entry->Target, Request, Entry->Count, &Total);
+        }
+    }
+    WdfRequestSetInformation((WDFREQUEST)Request, Total);
+    if (NT_SUCCESS(Entry->MarkStatus) &&
+        WdfRequestUnmarkCancelable((WDFREQUEST)Request) == STATUS_CANCELLED) {
+        /* KMDF has committed to calling EvtCancel. Whichever side arrives
+         * second completes this head. Never wait for a possibly serialized
+         * callback, and never advance the FIFO before that hand-off. */
+        KeAcquireSpinLock(&Dev->QueueLock, &Irql);
+        if (!Entry->CancelSeen) {
+            Entry->CompleteInCancel = TRUE;
+            KeReleaseSpinLock(&Dev->QueueLock, Irql);
+            return;
+        }
+        KeReleaseSpinLock(&Dev->QueueLock, Irql);
+        Status = STATUS_CANCELLED;
+    }
+    TegraI2cCompleteActive(Dev, Request, Status);
+}
+
+static VOID TegraI2cEvtWorker(WDFWORKITEM Item)
+{
+    TegraI2cProcessNext(TegraI2cGetDevice((WDFDEVICE)WdfWorkItemGetParentObject(Item)));
+}
+
+static VOID TegraI2cRunRequest(WDFDEVICE Controller, SPBTARGET Target, SPBREQUEST Request, ULONG Count)
+{
+    BOOLEAN Defer = KeGetCurrentIrql() > PASSIVE_LEVEL;
+    PTEGRA_I2C_DEVICE Dev = TegraI2cGetDevice(Controller);
+    PTEGRA_I2C_REQUEST Entry = TegraI2cGetRequest(Request);
+    BOOLEAN RunInline = FALSE;
+    KIRQL Irql;
+    KeAcquireSpinLock(&Dev->QueueLock, &Irql);
+    if (!Dev->Online) {
+        KeReleaseSpinLock(&Dev->QueueLock, Irql);
+        WdfRequestSetInformation((WDFREQUEST)Request, 0);
+        SpbRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+        return;
+    }
+    Entry->Request = Request;
+    Entry->Target = *TegraI2cGetTarget(Target);
+    Entry->Count = Count;
+    Entry->CancelSeen = FALSE;
+    Entry->CompleteInCancel = FALSE;
+    /* Ex never calls EvtCancel inline. Even a pre-cancelled request retires
+     * in admission order, without touching its MDLs or the controller. */
+    Entry->MarkStatus = WdfRequestMarkCancelableEx((WDFREQUEST)Request, TegraI2cEvtCancel);
+    InsertTailList(&Dev->Pending, &Entry->Link);
+    if (!Dev->Busy) {
+        Dev->Busy = TRUE;
+        KeClearEvent(&Dev->Idle);
+        if (Defer) WdfWorkItemEnqueue(Dev->Worker);
+        else RunInline = TRUE;
+    }
+    KeReleaseSpinLock(&Dev->QueueLock, Irql);
+    if (RunInline) TegraI2cProcessNext(Dev);
+}
+
+static VOID TegraI2cSetOnline(PTEGRA_I2C_DEVICE Dev, BOOLEAN Online)
+{
+    KIRQL Irql;
+    KeAcquireSpinLock(&Dev->QueueLock, &Irql);
+    Dev->Online = Online;
+    KeReleaseSpinLock(&Dev->QueueLock, Irql);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID TegraI2cStop(PTEGRA_I2C_DEVICE Dev)
+{
+    TegraI2cSetOnline(Dev, FALSE);
+    /* An inline owner or late cancel callback can still enqueue the next
+     * head. Wait for all completions first, then retire the worker callback. */
+    KeWaitForSingleObject(&Dev->Idle, Executive, KernelMode, FALSE, NULL);
+    WdfWorkItemFlush(Dev->Worker);
 }
 
 /* -------------------------------------------------------------------- SPB */
@@ -661,6 +858,7 @@ NTSTATUS TegraI2cEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 {
     PTEGRA_I2C_DEVICE Dev = TegraI2cGetDevice(Device);
     UNREFERENCED_PARAMETER(Translated);
+    TegraI2cStop(Dev);
     if (Dev->SdGateHandle != NULL) {
         ZwClose(Dev->SdGateHandle); Dev->SdGateHandle = NULL; Dev->SdGate = NULL;
     }
@@ -694,7 +892,7 @@ static VOID TegraI2cSelfTest(PTEGRA_I2C_DEVICE Dev, USHORT Address, UCHAR Regist
             break;
         }
         ULONG backoff = I2C5_ARB_BACKOFF_US * (Attempt + 1u);
-        KeStallExecutionProcessor(backoff < 200u ? backoff : 200u);
+        TegraI2cDelay(min(backoff, 200u));
     }
     TegraI2cTrace(Dev, Name, NT_SUCCESS(Status) ? (0x100u | Value) : (ULONG)Status);
 }
@@ -721,7 +919,21 @@ NTSTATUS TegraI2cEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     }
     TegraI2c5Release(Dev->SdGate);
     TegraI2cTrace(Dev, L"D0EntryDone", 1);
+    TegraI2cSetOnline(Dev, TRUE);
     return STATUS_SUCCESS;
+}
+
+NTSTATUS TegraI2cEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
+{
+    UNREFERENCED_PARAMETER(TargetState);
+    TegraI2cStop(TegraI2cGetDevice(Device));
+    return STATUS_SUCCESS;
+}
+
+/* PnP cleanup runs before destruction of the device's child work item. */
+VOID TegraI2cEvtIoCleanup(WDFDEVICE Device)
+{
+    TegraI2cStop(TegraI2cGetDevice(Device));
 }
 
 NTSTATUS TegraI2cEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
@@ -730,6 +942,8 @@ NTSTATUS TegraI2cEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDF_OBJECT_ATTRIBUTES Attributes;
     SPB_CONTROLLER_CONFIG SpbConfig;
     WDFDEVICE Device;
+    PTEGRA_I2C_DEVICE Dev;
+    WDF_WORKITEM_CONFIG WorkConfig;
     NTSTATUS Status;
     UNREFERENCED_PARAMETER(Driver);
 
@@ -741,6 +955,8 @@ NTSTATUS TegraI2cEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     Pnp.EvtDevicePrepareHardware = TegraI2cEvtPrepareHardware;
     Pnp.EvtDeviceReleaseHardware = TegraI2cEvtReleaseHardware;
     Pnp.EvtDeviceD0Entry = TegraI2cEvtD0Entry;
+    Pnp.EvtDeviceD0Exit = TegraI2cEvtD0Exit;
+    Pnp.EvtDeviceSelfManagedIoCleanup = TegraI2cEvtIoCleanup;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &Pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, TEGRA_I2C_DEVICE);
@@ -748,6 +964,17 @@ NTSTATUS TegraI2cEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
+
+    Dev = TegraI2cGetDevice(Device);
+    KeInitializeSpinLock(&Dev->QueueLock);
+    InitializeListHead(&Dev->Pending);
+    KeInitializeEvent(&Dev->Idle, NotificationEvent, TRUE);
+    WDF_WORKITEM_CONFIG_INIT(&WorkConfig, TegraI2cEvtWorker);
+    WorkConfig.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
+    Attributes.ParentObject = Device;
+    Status = WdfWorkItemCreate(&WorkConfig, &Attributes, &Dev->Worker);
+    if (!NT_SUCCESS(Status)) return Status;
 
     SPB_CONTROLLER_CONFIG_INIT(&SpbConfig);
     SpbConfig.ControllerDispatchType = WdfIoQueueDispatchSequential;
@@ -763,6 +990,8 @@ NTSTATUS TegraI2cEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, TEGRA_I2C_TARGET);
     SpbControllerSetTargetAttributes(Device, &Attributes);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, TEGRA_I2C_REQUEST);
+    SpbControllerSetRequestAttributes(Device, &Attributes);
     SpbControllerSetIoOtherCallback(Device, TegraI2cIoOther, NULL);
     return STATUS_SUCCESS;
 }
@@ -776,7 +1005,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlCopyMemory(&TegraI2cParamsPath[RegistryPath->Length / sizeof(WCHAR)], L"\\Parameters", sizeof(L"\\Parameters"));
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, TegraI2cParamsPath);
     }
-    TegraI2cTrace(NULL, L"DriverVersion", 10);
+    TegraI2cTrace(NULL, L"DriverVersion", 11);
 
     WDF_DRIVER_CONFIG_INIT(&Config, TegraI2cEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);

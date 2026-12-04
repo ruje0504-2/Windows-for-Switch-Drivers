@@ -27,6 +27,13 @@ typedef uint8_t UCHAR, *PUCHAR;
 typedef uint16_t USHORT;
 typedef uint32_t ULONG, *PULONG;
 typedef uint64_t ULONGLONG;
+typedef int64_t LONGLONG;
+typedef struct { LONGLONG QuadPart; } LARGE_INTEGER;
+#define PASSIVE_LEVEL 0
+#define KeGetCurrentIrql() PASSIVE_LEVEL
+#define KernelMode 0
+#define NT_ASSERT assert
+#define min(a,b) ((a)<(b)?(a):(b))
 #include "transaction_stats.h"
 typedef int32_t LONG;
 typedef int32_t NTSTATUS;
@@ -36,6 +43,7 @@ typedef const wchar_t *PCWSTR;
 #define TRUE true
 #define FALSE false
 #define STATUS_SUCCESS ((NTSTATUS)0)
+#define STATUS_CANCELLED ((NTSTATUS)0xC0000120u)
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000Du)
 #define STATUS_NO_SUCH_DEVICE ((NTSTATUS)0xC000000Eu)
 #define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009Au)
@@ -146,9 +154,12 @@ static struct {
     ULONG fifo_resets;
     ULONG tx_hdr_idx;
     ULONG tx_hdr[3];
-    ULONG stalls[64];
-    ULONG stall_count;
+    ULONG delays[64];
+    ULONG delay_count;
     ULONG total_stall_us;
+    ULONG sleeps, max_sleep_us, wake_late_us;
+    ULONGLONG elapsed_ticks, fifo_ready_ticks, packet_done_ticks;
+    BOOLEAN cancel_at_gate, gate_timeout;
     ULONG packet_index;
     ULONG arb_lost_mask;     /* bitmask of packet_index values that lose arbitration */
     ULONG nack_mask;         /* bitmask of packet_index values that NACK */
@@ -169,25 +180,43 @@ static void reset_bus(void) {
 }
 
 static void KeStallExecutionProcessor(ULONG us) {
-    if (bus.stall_count < 64) {
-        bus.stalls[bus.stall_count++] = us;
+    if (bus.delay_count < 64) {
+        bus.delays[bus.delay_count++] = us;
     }
+    assert(us <= 50);
     bus.total_stall_us += us;
+    bus.elapsed_ticks += us * 10u;
+}
+
+static ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG *counter) {
+    *counter = bus.elapsed_ticks;
+    return bus.elapsed_ticks;
+}
+static void KeDelayExecutionThread(int mode, BOOLEAN alertable, LARGE_INTEGER *interval) {
+    assert(mode == KernelMode && !alertable && interval->QuadPart < 0);
+    ULONG us = (ULONG)(-interval->QuadPart / 10);
+    if (bus.delay_count < 64) bus.delays[bus.delay_count++] = us;
+    ++bus.sleeps;
+    if (bus.max_sleep_us < us) bus.max_sleep_us = us;
+    bus.elapsed_ticks += (ULONGLONG)(-interval->QuadPart) + bus.wake_late_us * 10u;
 }
 
 static ULONG arbitration_delays(ULONG values[4]) {
     ULONG n=0;
-    for(ULONG i=0;i<bus.stall_count;i++) if(bus.stalls[i]>=50 && n<4) values[n++]=bus.stalls[i];
+    for(ULONG i=0;i<bus.delay_count;i++) if(bus.delays[i]>=50 && n<4) values[n++]=bus.delays[i];
     return n;
 }
 
 static ULONG RdReg(PTEGRA_I2C_DEVICE Dev, ULONG Off) {
     (void)Dev;
-    if (Off == I2C_INT_STATUS) return bus.int_status;
+    if (Off == I2C_INT_STATUS) {
+        if (bus.elapsed_ticks < bus.packet_done_ticks) return bus.int_status & ~(INT_PACKET_DONE | INT_ALL_PACKETS);
+        return bus.int_status;
+    }
     if (Off == I2C_FIFO_CONTROL) return bus.fifo_control;
     if (Off == I2C_CONFIG_LOAD) return bus.config_load;
     if (Off == I2C_FIFO_STATUS) {
-        if (bus.timeout_packet) return 0;
+        if (bus.timeout_packet || bus.elapsed_ticks < bus.fifo_ready_ticks) return 0;
         return (8u << 4) | 1u; /* TX empty slots + RX word ready */
     }
     if (Off == I2C_RX_FIFO) {
@@ -260,7 +289,7 @@ static VOID TegraI2cTraceErrors(PTEGRA_I2C_DEVICE Dev) {
     TegraI2cTrace(Dev, L"ArbLostRetries", (ULONG)Dev->ArbLostRetries);
 }
 
-static NTSTATUS TegraI2c5Acquire(PVOID gate) { (void)gate; ++bus.gate_acqs; return STATUS_SUCCESS; }
+static NTSTATUS TegraI2c5Acquire(PVOID gate) { (void)gate; ++bus.gate_acqs; return bus.gate_timeout ? STATUS_IO_TIMEOUT : STATUS_SUCCESS; }
 static VOID TegraI2c5Release(PVOID gate) { (void)gate; ++bus.gate_rels; }
 static VOID SpbRequestGetTransferParameters(SPBREQUEST req, ULONG idx, SPB_TRANSFER_DESCRIPTOR *desc, PMDL *mdl) {
     assert(idx < req->count);
@@ -269,11 +298,19 @@ static VOID SpbRequestGetTransferParameters(SPBREQUEST req, ULONG idx, SPB_TRANS
     desc->DelayInUs = req->xfers[idx].delay_us;
     *mdl = &req->xfers[idx].mdl;
 }
-static VOID WdfRequestSetInformation(WDFREQUEST req, SIZE_T total) { req->info = total; }
-static VOID SpbRequestComplete(SPBREQUEST req, NTSTATUS status) { req->status = status; req->completed = TRUE; }
+static NTSTATUS TegraI2cRequestStatus(PTEGRA_I2C_DEVICE dev, SPBREQUEST req) {
+    (void)dev; (void)req; return bus.cancel_at_gate ? STATUS_CANCELLED : STATUS_SUCCESS;
+}
 '''
 
 tests = r'''
+/* Run the real PASSIVE transfer body. Queue and completion ownership are
+ * exercised with concurrent WDF substitutes in test-request-queue.py. */
+static void execute(PTEGRA_I2C_DEVICE dev, SPBTARGET tgt, SPBREQUEST req, ULONG count) {
+    req->info = 0;
+    req->status = TegraI2cExecuteRequest(dev, tgt, req, count, &req->info);
+    req->completed = TRUE;
+}
 int main(void) {
     assert(TegraI2cInitialDelay(1,400000)==18 && TegraI2cInitialDelay(1,100000)==50);
     assert(TegraI2cInitialDelay(4096,100000)==50 && !TegraI2cInitialDelay(10,0));
@@ -294,7 +331,7 @@ int main(void) {
     req.count = 2;
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionToDevice, {NULL, &reg, 1}, 0};
     req.xfers[1] = (struct MockTransfer){SpbTransferDirectionFromDevice, {NULL, &val, 1}, 0};
-    TegraI2cRunRequest(&dev, &tgt, &req, 2);
+    execute(&dev, &tgt, &req, 2);
     assert(req.completed && req.status == STATUS_SUCCESS && req.info == 2);
     assert(val == 0x6Eu); /* Proves full sequence replayed reg 0x23 instead of reading DFLL's 0x26! */
     assert(bus.bus_clears == 0);
@@ -302,7 +339,7 @@ int main(void) {
     ULONG arb[4]={0};
     assert(arbitration_delays(arb)==2 && arb[0]==50 && arb[1]==100);
     assert(dev.Stats.Requests==1 && dev.Stats.Packets==5 && dev.Stats.ReadBytes==1 && dev.Stats.WriteBytes==2);
-    assert(bus.stalls[bus.stall_count-1]==18);
+    assert(bus.delays[bus.delay_count-1]==18);
     assert(bus.gate_acqs == 1 && bus.gate_rels == 1);
 
     /* 2. Exhausting all 1 + I2C5_ARB_MAX_RETRIES attempts on I2C5 returns
@@ -316,11 +353,12 @@ int main(void) {
     UCHAR write_cmd[2] = {0x23, 0x6E};
     req.count = 1;
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionToDevice, {NULL, write_cmd, 2}, 0};
-    TegraI2cRunRequest(&dev, &tgt, &req, 1);
+    execute(&dev, &tgt, &req, 1);
     assert(req.completed && req.status == STATUS_IO_DEVICE_ERROR && req.info == 0);
     assert(bus.bus_clears == 0);
     assert(dev.Errors == 1 && dev.ArbLostRetries == 4 &&
            dev.LastError == (INT_ARB_LOST | INT_PACKET_DONE) && dev.LastAddress == 0x33);
+    assert(bus.sleeps == 3 && bus.max_sleep_us == 200);
     assert(arbitration_delays(arb)==4 && arb[0]==50 && arb[1]==100 && arb[2]==150 && arb[3]==200);
 
     /* 3. Single-master bus (I2C1 0x7000c000): INT_ARB_LOST means stuck slave,
@@ -332,9 +370,9 @@ int main(void) {
     memset(&req, 0, sizeof(req));
     req.count = 1;
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionToDevice, {NULL, write_cmd, 2}, 0};
-    TegraI2cRunRequest(&dev, &tgt, &req, 1);
+    execute(&dev, &tgt, &req, 1);
     assert(req.completed && req.status == STATUS_IO_DEVICE_ERROR);
-    assert(bus.bus_clears == 1 && dev.Errors == 1 && dev.ArbLostRetries == 0 && bus.stall_count == 0);
+    assert(bus.bus_clears == 1 && dev.Errors == 1 && dev.ArbLostRetries == 0 && bus.delay_count == 0);
 
     /* 4. INT_NO_ACK and combined (INT_ARB_LOST | INT_NO_ACK) on I2C5 return
      *    STATUS_NO_SUCH_DEVICE without retry or BusClear. */
@@ -345,7 +383,7 @@ int main(void) {
     memset(&req, 0, sizeof(req));
     req.count = 1;
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionToDevice, {NULL, write_cmd, 2}, 0};
-    TegraI2cRunRequest(&dev, &tgt, &req, 1);
+    execute(&dev, &tgt, &req, 1);
     assert(req.completed && req.status == STATUS_NO_SUCH_DEVICE);
     assert(bus.bus_clears == 0 && dev.Nacks == 1 && dev.Errors == 1 && dev.ArbLostRetries == 0);
 
@@ -355,7 +393,7 @@ int main(void) {
     memset(&req, 0, sizeof(req));
     req.count = 1;
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionToDevice, {NULL, write_cmd, 2}, 0};
-    TegraI2cRunRequest(&dev, &tgt, &req, 1);
+    execute(&dev, &tgt, &req, 1);
     assert(req.completed && req.status == STATUS_NO_SUCH_DEVICE);
     assert(bus.bus_clears == 0 && dev.Nacks == 2 && dev.Errors == 2 && dev.ArbLostRetries == 0);
 
@@ -367,8 +405,11 @@ int main(void) {
     memset(&req, 0, sizeof(req));
     req.count = 1;
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionToDevice, {NULL, write_cmd, 2}, 0};
-    TegraI2cRunRequest(&dev, &tgt, &req, 1);
+    execute(&dev, &tgt, &req, 1);
     assert(req.completed && req.status == STATUS_IO_TIMEOUT && bus.bus_clears == 0 && dev.Timeouts == 1);
+
+    assert(bus.total_stall_us == 200 && bus.max_sleep_us == 100 && bus.sleeps == 98);
+    assert(bus.elapsed_ticks == 10000u * 10);
 
     /* 6. Genuine bus hang timeout on I2C5 skips BusClear (DFLL shares PWR_I2C),
      *    while single-master I2C1 still executes BusClear on timeout. */
@@ -380,7 +421,7 @@ int main(void) {
     memset(&req, 0, sizeof(req));
     req.count = 1;
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionFromDevice, {NULL, &val, 1}, 0};
-    TegraI2cRunRequest(&dev, &tgt, &req, 1);
+    execute(&dev, &tgt, &req, 1);
     assert(req.completed && req.status == STATUS_IO_TIMEOUT && bus.bus_clears == 0 && dev.Timeouts == 1);
 
     memset(&dev, 0, sizeof(dev));
@@ -391,8 +432,63 @@ int main(void) {
     memset(&req, 0, sizeof(req));
     req.count = 1;
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionFromDevice, {NULL, &val, 1}, 0};
-    TegraI2cRunRequest(&dev, &tgt, &req, 1);
+    execute(&dev, &tgt, &req, 1);
     assert(req.completed && req.status == STATUS_IO_TIMEOUT && bus.bus_clears == 1 && dev.Timeouts == 1);
+
+    /* The 20,200 us packet deadline includes the initial stall. A simulated
+     * 15.6 ms scheduler delay permits two sleeps, not 200 more 100 us waits. */
+    memset(&dev, 0, sizeof(dev));
+    dev.PhysLow = I2C5_PHYS_BASE;
+    reset_bus();
+    bus.timeout_packet = TRUE;
+    bus.wake_late_us = 15600;
+    execute(&dev, &tgt, &req, 1);
+    assert(req.status == STATUS_IO_TIMEOUT && bus.sleeps == 2 && bus.total_stall_us == 200);
+    assert(bus.max_sleep_us == 100 && bus.bus_clears == 0 && bus.elapsed_ticks == 31600u * 10);
+
+    /* The 4096-byte cap has an 839,200 us budget, shared by FIFO/data and
+     * packet completion. Keep the sub-100 us remainder for the last sleep. */
+    reset_bus();
+    bus.timeout_packet = TRUE;
+    UCHAR page[I2C_MAX_TRANSFER] = {0};
+    req.xfers[0] = (struct MockTransfer){SpbTransferDirectionFromDevice, {NULL, page, sizeof(page)}, 0};
+    execute(&dev, &tgt, &req, 1);
+    assert(req.status == STATUS_IO_TIMEOUT && bus.total_stall_us == 200);
+    assert(bus.elapsed_ticks == 839200u * 10 && bus.max_sleep_us == 100 && bus.sleeps == 8390);
+    reset_bus();
+    TEGRA_I2C_POLL partial = TegraI2cStartPoll(237);
+    while (TegraI2cPollDelay(&partial, 5)) {}
+    assert(bus.elapsed_ticks == 237u * 10 && bus.sleeps == 1 && bus.max_sleep_us == 37);
+
+    /* Both a late FIFO and a late packet-done can succeed after sleeping.
+     * Moving only packet-done past the same deadline must time out. */
+    reset_bus();
+    req.xfers[0] = (struct MockTransfer){SpbTransferDirectionFromDevice, {NULL, &val, 1}, 0};
+    bus.fifo_ready_ticks = 12000u * 10;
+    bus.packet_done_ticks = 15000u * 10;
+    bus.pmic_ptr = 0x23;
+    execute(&dev, &tgt, &req, 1);
+    assert(req.status == STATUS_SUCCESS && req.info == 1 && val == 0x6E);
+    assert(bus.total_stall_us == 200 && bus.sleeps == 148 && bus.elapsed_ticks == 15000u * 10);
+    reset_bus();
+    bus.fifo_ready_ticks = 12000u * 10;
+    bus.packet_done_ticks = 21000u * 10;
+    execute(&dev, &tgt, &req, 1);
+    assert(req.status == STATUS_IO_TIMEOUT && !req.info && bus.elapsed_ticks == 20200u * 10);
+    assert(bus.sleeps == 200 && bus.bus_clears == 0);
+
+    /* A cancel arriving during the shared LDO2 gate wait releases the gate
+     * without starting a packet. Failure to acquire must not signal the gate. */
+    reset_bus();
+    bus.cancel_at_gate = TRUE;
+    execute(&dev, &tgt, &req, 1);
+    assert(req.status == STATUS_CANCELLED && !req.info && !bus.packet_index);
+    assert(bus.gate_acqs == 1 && bus.gate_rels == 1);
+    reset_bus();
+    bus.gate_timeout = TRUE;
+    execute(&dev, &tgt, &req, 1);
+    assert(req.status == STATUS_IO_TIMEOUT && !req.info && !bus.packet_index);
+    assert(bus.gate_acqs == 1 && !bus.gate_rels);
 
     /* 7. Multi-write sequence on I2C5: once packet 0 has committed a write,
      *    arbitration loss on packet 1 must NOT replay packet 0 (no duplicate side effects). */
@@ -405,7 +501,7 @@ int main(void) {
     req.count = 2;
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionToDevice, {NULL, write_cmd, 2}, 0};
     req.xfers[1] = (struct MockTransfer){SpbTransferDirectionToDevice, {NULL, write_cmd2, 2}, 0};
-    TegraI2cRunRequest(&dev, &tgt, &req, 2);
+    execute(&dev, &tgt, &req, 2);
     assert(req.completed && req.status == STATUS_IO_DEVICE_ERROR && req.info == 2);
     assert(bus.packet_index == 2 && bus.bus_clears == 0 && dev.ArbLostRetries == 0 && dev.Errors == 1);
 
@@ -419,7 +515,7 @@ int main(void) {
     memset(&req, 0, sizeof(req));
     req.count = 1;
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionToDevice, {NULL, five_bytes, 5}, 0};
-    TegraI2cRunRequest(&dev, &tgt, &req, 1);
+    execute(&dev, &tgt, &req, 1);
     assert(req.completed && req.status == STATUS_IO_DEVICE_ERROR && req.info == 0);
     assert(bus.packet_index == 1 && bus.bus_clears == 0 && dev.ArbLostRetries == 0 && dev.Errors == 1);
 
@@ -435,7 +531,7 @@ int main(void) {
     req.count = 2;
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionToDevice, {NULL, &irq_reg, 1}, 0};
     req.xfers[1] = (struct MockTransfer){SpbTransferDirectionFromDevice, {NULL, &val, 1}, 0};
-    TegraI2cRunRequest(&dev, &pmic3c, &req, 2);
+    execute(&dev, &pmic3c, &req, 2);
     assert(req.completed && req.status == STATUS_IO_DEVICE_ERROR && req.info == 1);
     assert(bus.packet_index == 2 && bus.bus_clears == 0 && dev.ArbLostRetries == 0);
 
@@ -449,7 +545,7 @@ int main(void) {
     req.count = 2;
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionToDevice, {NULL, &buck_int, 1}, 0};
     req.xfers[1] = (struct MockTransfer){SpbTransferDirectionFromDevice, {NULL, &val, 1}, 0};
-    TegraI2cRunRequest(&dev, &tgt, &req, 2);
+    execute(&dev, &tgt, &req, 2);
     assert(req.completed && req.status == STATUS_IO_DEVICE_ERROR && req.info == 1);
     assert(bus.packet_index == 2 && bus.bus_clears == 0 && dev.ArbLostRetries == 0);
 
@@ -468,7 +564,7 @@ int main(void) {
             req.count = 2;
             req.xfers[0] = (struct MockTransfer){SpbTransferDirectionToDevice, {NULL, &r, 1}, 0};
             req.xfers[1] = (struct MockTransfer){SpbTransferDirectionFromDevice, {NULL, &val, 1}, 0};
-            TegraI2cRunRequest(&dev, &t, &req, 2);
+            execute(&dev, &t, &req, 2);
             assert(req.completed && req.status == STATUS_IO_DEVICE_ERROR && dev.ArbLostRetries == 0);
         }
     }
@@ -485,7 +581,8 @@ int main(void) {
 '''
 
 extracted = '\n\n'.join([
-    definition('static BOOLEAN TegraI2cWaitClear('),
+    source[source.index('typedef struct {\n    ULONGLONG SpinUntil'):source.index('static BOOLEAN TegraI2cLoadConfig(')]
+        .replace('_IRQL_requires_(PASSIVE_LEVEL)', ''),
     definition('static BOOLEAN TegraI2cLoadConfig('),
     definition('static BOOLEAN TegraI2cResetFifos('),
     definition('static VOID TegraI2cBusClear('),
@@ -493,7 +590,7 @@ extracted = '\n\n'.join([
     definition('static NTSTATUS TegraI2cTransfer('),
     definition('static NTSTATUS TegraI2cMdlCopy('),
     definition('static BOOLEAN TegraI2cIsSafeI2c5Retry('),
-    definition('static VOID TegraI2cRunRequest('),
+    definition('static NTSTATUS TegraI2cExecuteRequest('),
     definition('static VOID TegraI2cSelfTest('),
 ])
 
@@ -503,7 +600,8 @@ with tempfile.TemporaryDirectory() as tmp:
     case.write_text(stubs + '\n' + extracted + '\n' + tests)
     exe = root / 'arb_lost'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-O1', '-g',
-                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer',
                     '-Wall', '-Wextra', '-Werror', '-I', str(Path(__file__).resolve().parents[1]/'src'), str(case), '-o', str(exe)], check=True)
     subprocess.run([exe], check=True)
+print('PASS: 200 us spin, <=100 us sleeps, late FIFO/done success, shared deadline and gate cancellation')
 print('PASS: Tegra210I2c I2C5 DFLL multi-master INT_ARB_LOST FIFO flush, backoff, full-sequence replay and 0-BusClear verification')
