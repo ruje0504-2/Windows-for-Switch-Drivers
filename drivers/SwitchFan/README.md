@@ -1,6 +1,10 @@
 # Switch Lite fan, CPU and memory control
 
-**Fan33/Core7/Battery14 is installed and accepted by the owner after manual testing.**
+**SwitchFan 1.0.0.37** loaded with Code 0 on Stage 1 v2 boot `156489`. The reported EMC target and actual rate matched at 2500 MHz around the capture and 1600 MHz at handoff. Handheld mode was active, with no reported EMC or ACTMON errors. [Hardware identity](../../docs/hdh001/README.md#stage-1-v2-platform-drivers)
+
+The event-driven EMC scheduler leaves its one-shot timer disarmed in steady state. The driver exposes GPU Pattern C notifications and drains outstanding work on shutdown. Thermal sampling remains active. Stage 2A ended before the paired GPU WAIT and idle-poll measurements. The owner observed that Pacecar's RAM frequency display can go stale at a steady operating point. A fix is planned for 1.0.0.38 and awaits hardware acceptance.
+
+The November 15 owner test used Fan33/Core7/Battery14.
 Fan33 adds Noble ACTMON watermark interrupts and the actual Lite CPU→EMC
 bandwidth-floor table. Native readiness confirmed handled IRQs, completed EMC
 transitions and zero EMC/ACTMON/QoS errors. Workload duration and exhaustive
@@ -10,7 +14,7 @@ frequency coverage were not reported; no such stress acceptance is claimed.
 | Function | Current behavior |
 |---|---|
 | CPU/GPU modes | Seven captured Noble profiles; real DFLL/GPCCLK readbacks, thermal bounds and failed-transition handling |
-| RAM | Installed Fan33: IRQ demand + CPU/display floors,204MHz minimum, BPMP-trained204/1331.2/1600/2500MHz points |
+| RAM | ACTMON interrupt demand, CPU/display floors, 204 MHz minimum and BPMP-trained 204/1331.2/1600/2500 MHz points |
 | Fan | Independent Console / Handheld / Cool; first-use default Handheld; app restores last confirmed selection |
 | Thermal input | Maximum TMP451 SoC/board temperature; continuous smoothing; retained CPU cooling floor and full PWM on sensor loss / raw80°C emergency |
 | Persistence | Power and fan selections are independently saved after confirmation; normal reboot/logon restores them |
@@ -66,6 +70,7 @@ physical temperature sweep across every threshold has not been performed.
 
 The optional GPU PMIC bridge is maintained only in
 [mesa-switch-woa](https://github.com/ruje0504-2/mesa-switch-woa/tree/tgd3d-vulkan/tegra-x1-wddm/integration/switch-lite/windows/SwitchFan).
-The local `src/t214/gpu_pmic.h` forwards to that implementation. Builds defining
-`SWITCH_LITE_GPU` must add `mesa-switch-woa/tegra-x1-wddm` to the include path;
-GPU driver implementation and test records belong in that main repository.
+The local `src/t214/gpu_pmic.h` adds event delivery around the shared implementation.
+Use `mesa-switch-woa/tegra-x1-wddm` as the include root for GPU-enabled builds
+and host tests. The 1.0.0.37 cross-build and host tests used the Pattern C
+headers from paired revision `b1560299665f21cc030f2d9a96ef441d8462d659`.

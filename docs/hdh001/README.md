@@ -6,15 +6,33 @@ The build script also produces the existing SwitchPowerButton driver for the opt
 
 The companion Windows firmware provides the GPIO interrupt resources, I²C3, touch power initialization and NTFS boot path. Its Hekate entry is **Windows 11 Lite**. [Firmware source](https://github.com/ruje0504-2/winx/tree/hdh001-hekate-sd)
 
-On 2026-11-08, the owner confirmed that **switchpwrbtn 1.0.0.4** restores the display and normal input after repeated short power-button screen-off/wake cycles. Runtime counters recorded **12 Power Down reports and 12 Wake Up reports**; Windows recorded paired Modern Standby entry/exit events and SSH remained reachable after wake. This is the tested **S0 Modern Standby screen-off/wake** path. It is not SC7 deep sleep or S4 hibernation. Long-duration idle and the Windows sleep-menu entry path are not established by this short-button test. The tested [1.0.0.4 source](../../drivers/SwitchPowerButton) is included in this branch. Install the rebuilt 1.0.0.4 package to use the correction.
+On 2026-11-08, the owner confirmed that **switchpwrbtn 1.0.0.4** restores the display and normal input after repeated short power-button screen-off/wake cycles. Runtime counters recorded **12 Power Down reports and 12 Wake Up reports**; Windows recorded paired Modern Standby entry/exit events and SSH remained reachable after wake. This is the tested **S0 Modern Standby screen-off/wake** path. It is not SC7 deep sleep or S4 hibernation. Long-duration idle and the Windows sleep-menu entry path are not established by this short-button test. The board inventory lists 1.0.0.7. [Power-button source](../../drivers/SwitchPowerButton)
 
 A later long screen-off session on battery became unresponsive and required a forced power-off. Windows recorded a Power Button standby exit after about 43 minutes, followed by an unexpected restart. The failing component is not identified; short-button success does not establish reliable long-duration standby.
 
 The WDDM miniport, NVK Windows transport and optional GPU PMIC bridge are maintained with the GPU project. [GPU build and board integration](https://github.com/ruje0504-2/mesa-switch-woa/blob/main/tegra-x1-wddm/docs/PORTING.md)
 
+## Stage 1 v2 platform drivers
+
+On December 4, the installer staged seven signed ARM64 packages and deferred device restart for all nine changed instances. One controlled cold boot from `156394` to `156489` loaded the new images. All 11 monitored instances started with Code 0, including the Q35 GPU and SD controls. The Stage 1 v2 window recorded zero bugchecks, unexpected restarts and WLAN 8003 events.
+
+| Package on Switch Lite | Started instances | Loaded SYS SHA-256 |
+| --- | ---: | --- |
+| Tegra210I2c 1.0.0.11 | 3 | `7e839838e4422daa139051718839248f16c4cfb897e2acb011df13a09ffba625` |
+| SwitchFan 1.0.0.37 | 1 | `2e5b9e0087d7e4bb0d15df38784e3e1900f06706e0f28f409c111beb1b304c1d` |
+| SwitchSio 0.2.6.0 | 1 | `b0f3a9738b22e2e91316f33b0ec8fcd1903a438b8e8cb7f5327b5684331320b3` |
+| SwitchLiteTouch 1.0.2.0 | 1 | `77a0d75ac3bf36ed98d86f44bd1266a0d0d6c7533fed62e70bb6531f26e47e39` |
+| SwitchBattery 1.0.0.16 | 1 | `6f1ce9e12c430f51d9f3c827a6035182cc45a5597f09739ca16e6389269b1399` |
+| SwitchAudio 1.0.0.12 | 1 | `ca9b3352054846c330cf4885b7c6b55e97f24acdc0fa7e00d017416e76e49868` |
+| SwitchWifi 0.5.9.0 | 1 | `ebd0edd510a84133083e1a1788a1f1db123753997090855ec1b901800ff9afa4` |
+
+Stage 2A encountered a startup TDR on the separate GPU candidate. After rollback to Q35 `0.1.0.158`, boot `156847` recorded the same seven loaded hashes and 11/11 Code 0. SD stayed on `0.5.1.11`. The hardware records are `live-stage1-platform-ab-v2/STAGE1_V2_REPORT.md` and `live-stage2-kmd-integrated/STAGE2_REPORT.md`.
+
+The hashes identify the signed packages tested on the device. The source tips merged here are [fan, SIO, touch and battery](https://github.com/ruje0504-2/Windows-for-Switch-Drivers/commit/e56db5820a010e66bac6d95936743e796c349f87), [I²C and audio](https://github.com/ruje0504-2/Windows-for-Switch-Drivers/commit/ac046822030268890a3398591c5f126cd5a22a06) and [Wi-Fi](https://github.com/ruje0504-2/Windows-for-Switch-Drivers/commit/c1bbfbdd61e2e7e958b9e8a82892851aabed5cf1). The default branch also retains its November 29 battery suspend-query, audio DMA retirement and Wi-Fi DMA ownership fixes. Builds combining those fixes with the Stage 1 updates have host regression and ARM64 cross-build coverage only.
+
 ## Compile the Lite driver set
 
-Set WDK_INCLUDE to the WDK Include/version directory, WDK_LIB to Lib/version/km/ARM64, WDF_INCLUDE to Include/wdf/kmdf/1.15, and WDF_LIB to Lib/wdf/kmdf/ARM64/1.15. CLANG_CL and LLD_LINK select the tools. WDK_EXTRA_LIB can select the matching SPB, GPIO, VHF, and battery-class (`battc.lib`) libraries. The script builds GPIO, I²C, Lite touch, power button, fan, battery, RTC, and Bluetooth.
+Set WDK_INCLUDE to the WDK Include/version directory, WDK_LIB to Lib/version/km/ARM64, WDF_INCLUDE to Include/wdf/kmdf/1.15, and WDF_LIB to Lib/wdf/kmdf/ARM64/1.15. CLANG_CL and LLD_LINK select the tools. WDK_EXTRA_LIB can select the matching SPB, GPIO, VHF, and battery-class (`battc.lib`) libraries. The script builds GPIO, I²C, Lite touch, power button, fan, battery, RTC, Bluetooth, SIO and XUSB. SwitchFan 1.0.0.37 also needs the matching Pattern C headers through `MESA_TEGRA`. [Fan build dependency](../../drivers/SwitchFan/README.md)
 
 ```sh
 sh docs/hdh001/build-drivers.sh . /path/to/output
@@ -35,11 +53,11 @@ For the interrupted Home installation tested here, Windows subsequently required
 
 ## Shared fan and T214 clock control
 
-`drivers/SwitchFan` now supports both the original SWOA0401 device and Lite SWOA0402. Its common fan/I2C/backlight code stays in the upstream source file; only the Mariko clock helper and handoff definition are under `src/t214`. The original device retains its backlight interface. Older Lite firmware exposes PWM1 only; the new optional backlight profile adds a separate PWM0 resource and enables the existing brightness interface.
+`drivers/SwitchFan` now supports both the original SWOA0401 device and Lite SWOA0402. The shared fan, I²C and backlight callbacks are in `switchfan.c`. The Mariko clock and GPU power code is under `src/t214`. The original device retains its backlight interface. Older Lite firmware exposes PWM1 only; the new optional backlight profile adds a separate PWM0 resource and enables the existing brightness interface.
 
-On Lite, TMP451 uses the Mariko -12.5 C remote offset. The optional firmware handoff requests CPU 1996.8 MHz with MAX77812 M4 at 1120 mV, independently of whether the firmware completed the requested EMC change. The fan timer owns both cooling and CPU transitions. At 80 C or after repeated sensor-read failures it restores the saved boot CPU frequency; at 70 C it can resume the request. It does not touch MAX77812 M1/GPU registers.
+On Lite, TMP451 uses the Mariko -12.5 C remote offset. The optional firmware handoff requests CPU 1996.8 MHz with MAX77812 M4 at 1120 mV, independently of whether the firmware completed the requested EMC change. In the original Lite profile the fan timer handled cooling and CPU transitions. At 80 C or after repeated sensor-read failures it restores the saved boot CPU frequency; at 70 C it can resume the request. That CPU thermal path uses the M4 rail.
 
-Use the matching firmware's `cpu_oc`/`ram_oc` INI options and its LitePerformanceCheck application. Parameters records include CpuActualKhz, RamActualKhz, TempSoC, TempBoard, Duty, SensorFailures and status. Build with `docs/hdh001/build-drivers.sh`; the shared INF is version 1.0.0.7. The existing Erista CPU-clock driver is not loaded for the Lite profile.
+Use the matching firmware's `cpu_oc`/`ram_oc` INI options and its LitePerformanceCheck application. Parameters records include CpuActualKhz, RamActualKhz, TempSoC, TempBoard, Duty, SensorFailures and status. Build with `docs/hdh001/build-drivers.sh`. The Stage 1 v2 shared INF is version 1.0.0.37. The existing Erista CPU-clock driver is not loaded for the Lite profile.
 
 Version 1.0.0.12 retains Lite screen-off cooling through the existing display-power notification. It restores the saved boot CPU clock before removing the overclock fan floor. The temperature curve stops at 32 C or below, holds the previous duty at 33–34 C, starts its 32% step at 35 C and reaches full PWM at 45 C; the active CPU-overclock cooling floor can keep the fan on below 35 C. Hot screen-off workloads still get cooling. Failed clock restoration retains the fan floor, and a failed temperature read restarts an already stopped fan immediately. On display wake the fan is set before CPU overclock can resume. A cool system sleep/hibernate D0 exit can also stop the fan; final removal, shutdown and device-only idle retain their existing cooling behavior. [Current curve and physical version evidence](../../drivers/SwitchFan/README.md)
 
@@ -78,12 +96,12 @@ and fallback remain unverified. See the [SD candidate status](../../drivers/Tegr
 
 ## Shared battery, RTC, and volume-button support
 
-The selected battery baseline is **1.0.0.15**, accepted on November 29. Its two hardware-reading battery-class callbacks reject stopped self-managed I/O under the existing device lock. Query/rebind, rollback and runtime identity checks passed without changing charging policy. See the [acceptance record](../../drivers/SwitchBattery/tests/suspend-query-acceptance-20261129.json) and [reproducible controls](../../drivers/SwitchBattery/tests/README.md). The older charging, shutdown and standby results below retain their original version scope.
+Stage 1 v2 selected **1.0.0.16**. The previous **1.0.0.15** passed the November 29 suspend-query checks. The November 29 fix makes both hardware-reading battery-class callbacks reject stopped self-managed I/O under the existing device lock. Query/rebind, rollback and runtime identity checks passed without changing charging policy. See the [acceptance record](../../drivers/SwitchBattery/tests/suspend-query-acceptance-20261129.json) and [reproducible controls](../../drivers/SwitchBattery/tests/README.md). The older charging, shutdown and standby results below retain their original version scope.
 
 The companion firmware's `SWITCH_LITE_SYSTEM=1` option exposes the upstream BAT0, RTC0, and BTNS definitions on Lite. It requires the Lite fan/I2C1 and power/I2C5 profiles. Use `drivers/SwitchBattery` and `drivers/SwitchRtc` directly; no Lite-specific source copies are needed.
 
 - `switchbattery` 1.0.0.11 reads MAX17050 (I2C1, 0x36) and configures BQ24193 (I2C1, 0x6B). These two connections suffice for battery reporting and charge termination. The optional third BM92T connection is exposed when the companion firmware successfully prepares the USB-C host; it enables the separate PD/role-switching path. Its absence does not disable the charging policy below.
-- `switchrtc` 1.0.0.2 reads MAX77620 RTC (I2C5, 0x68). It learns a private Windows time offset after manual/NTP time changes and applies it on later starts, preserving the hardware calendar used by Horizon.
+- The RTC inventory lists `switchrtc` 1.0.0.3. The 1.0.0.2 implementation reads MAX77620 RTC (I2C5, 0x68). It learns a private Windows time offset after manual/NTP time changes and applies it on later starts, preserving the hardware calendar used by Horizon.
 - Volume up/down use the Windows inbox ACPI0011 button driver through the existing GPIO driver: PX6/GPIO190 and PX7/GPIO191, with both-edge interrupts. This adds input support, not an audio endpoint.
 
 Sign the final INF/SYS catalogs and use [Install-LiteSystem.cmd](Install-LiteSystem.cmd) beside the `switchfan`, `switchpwrbtn`, `switchbattery`, `switchrtc`, and `switchaudio` package directories. Include LitePerformanceCheck.exe for clock readings and brightness controls. Run it with `online` from an elevated Home prompt, or `offline W:\` from ARM64 maintenance WinPE with WINARM's actual drive letter. Existing GPIO/I²C drivers and the Stage 6 test certificate are prerequisites. Battery capacity, voltage and online/charging state have live Lite results; volume-key acceptance is separate.
@@ -157,6 +175,7 @@ its separate GPIO. Build the firmware with `-D SWITCH_LITE_SIO=1` alongside
 the existing Lite touch/GPIO profile. Install the signed driver package with
 `pnputil /add-driver switchsio\switchsio.inf /install`.
 
+Stage 1 v2 loaded **0.2.6.0** with Code 0 and zero lost RX batches.
 The protocol fixture covers the handshake, split replies, damaged headers,
 stick limits, button mapping and partial motion samples. The ARM64 driver and
 optional firmware build successfully. Physical input and motion are pending.
@@ -195,7 +214,7 @@ The shared long-term scope, including Switchroot-based Wi-Fi and Lite SIO, is tr
 
 ## Wi-Fi and power boundaries
 
-**Wi-Fi works on Switch Lite (HDH-001).** SwitchWifi 0.5.5 connected automatically to a saved WPA2-Personal network on Windows 11 ARM64 23H2. Windows recorded successful authentication, an IPv4 DHCP lease and a default gateway. The owner confirmed Internet access. [Driver and hardware results](../../drivers/SwitchWifi/README.md)
+**SwitchWifi 0.5.9.0** joined a 5 GHz 802.11ac network on boot `156489`. In the earlier connectivity test, SwitchWifi 0.5.5 connected automatically to a saved WPA2-Personal network on Windows 11 ARM64 23H2. Windows recorded successful authentication, an IPv4 DHCP lease and a default gateway. The owner confirmed Internet access. [Driver and hardware results](../../drivers/SwitchWifi/README.md)
 
 Normal Windows shutdown powered off the tested HDH-001 after installing
 SwitchBattery **1.0.0.8**, with Wi-Fi, Bluetooth, audio and the gamepad enabled.

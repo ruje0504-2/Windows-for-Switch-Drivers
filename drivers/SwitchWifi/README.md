@@ -2,8 +2,13 @@
 
 Windows ARM64 driver for the BCM4356A3 PCIe radio on Switch Lite (HDH-001).
 
-**0.5.9.0 offline candidate.** The parent commit `b214806b` contains an INF
-versioned 0.5.7.1. This candidate adds watchdog-aware DPC continuations,
+**0.5.9.0** loaded from `oem27.inf` on Stage 1 v2 boot `156489` with Code 0.
+The 802.11ac link negotiated 585 Mb/s in both directions on 5 GHz channel 44
+at 98% signal. The report recorded `join=1/00000000`, `down=0/0/0/0`,
+`rx_fw_err=0` and `maint_unsupported=0`. The Stage 1 v2 and Stage 2 windows
+each recorded zero WLAN 8003 events. [Hardware identity](../../docs/hdh001/README.md#stage-1-v2-platform-drivers)
+
+This version adds watchdog-aware DPC continuations,
 20 ms isolation of firmware-rejected RX buffers, AFI storm containment and
 root-port link checks. The transport retains DMA ownership through recovery.
 The device report samples changed counters every ten seconds while online.
@@ -30,10 +35,10 @@ one to `0xffffffff` to omit its firmware command during an A/B trial.
 
 `maint_unsupported` records optional commands explicitly rejected by the
 firmware, using bits 0, 1 and 2 in table order. Settings take effect on the
-next join. Device behavior and attribution of the observed watchdog resets
-and WLAN 8003 events await physical validation.
+next join. On the accepted join the values were 8, 0 and 55000 respectively.
 
-**0.5.8.0 selected — DMA ownership after failed removal, November 29.**
+**0.5.8.0 was selected on November 29 for its DMA ownership fix.** The merged
+source retains that fix alongside 0.5.9.0.
 The existing chip-stop, endpoint-reset and ACPI-isolation sequence remains the
 release authority. If all three fail, HAL common buffers now belong to a
 separate nonpaged owner instead of WDF children that parent disposal could free.
@@ -54,7 +59,7 @@ allocation/free. These are host models, not physical failure injection.
 DriverEntry for acceptance diagnostics; it is never read as configuration.
 The signed ARM64 package passed loaded-path/hash/revision checks, bidirectional
 1MiB integrity transfers, device rebind, original0.5.7.1 restoration and same-package
-promotion on boot119813. The current adapter is Code0/oem5.inf. This adds normal
+promotion on boot 119813. At that point the adapter was Code 0 on `oem5.inf`. This adds normal
 function/lifecycle acceptance; it is not physical all-reset-failed injection or
 a throughput improvement claim. [Acceptance](tests/dma-owner-acceptance-20261129.json)
 
@@ -130,8 +135,8 @@ the delivered driver. This establishes package installation and restored
 network/SSH access; it is not sustained-throughput, reconnect-cycle or group-rekey
 acceptance. The owner's qualification is retained: basic recovery, not a claim
 that every Wi-Fi issue is resolved.
-Windows reports the current link as 802.11n, WPA2-Personal/CCMP, 2.4 GHz channel
-11. This observation does not establish 5 GHz behavior or the AP's group cipher.
+On that November 12 run, Windows reported 802.11n, WPA2-Personal/CCMP, 2.4 GHz
+channel 11. The AP's group cipher was not recorded.
 
 **Version 0.5.6** adds WPA2-Personal with CCMP unicast and TKIP multicast for
 mixed WPA/WPA2 access points. Candidate selection, generated association RSN,

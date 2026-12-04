@@ -2,7 +2,7 @@
 
 `switchsio` reads the built-in HDH-001 controls over UART-C. Windows VHF exposes a HID gamepad, mouse and keyboard. The controls below follow Switchroot L4T Ubuntu. [Ubuntu mapping](https://wiki.switchroot.org/wiki/linux/linux-features#joycon-mousekeyboard-mapping) · [Switchroot mapping notes](https://wiki.switchroot.org/wiki/linux/linux-changelog)
 
-The December 4, 2026 ARM64 package carries the reviewed 0.2.3.1 implementation as **0.2.6.0** in the INF and PE version resource. This version is higher than the 0.2.5.0 recorded on the device.
+Stage 1 v2 boot `156489` loaded **0.2.6.0** from `oem20.inf` with Code 0. In the matched five-second A/B windows, ETW recorded a drop in SIO ISRs from 3,261.0 to 1,574.6/s (−51.7%). PDH total Core 0 interrupts fell from 3,650.7 to 2,019.7/s (−44.7%). All 7,873 SIO ISRs in the B window were claimed. Every diagnostic read reported `RxLostBatches=0`. Core 1–3 interrupt rates rose, and four-core idle-thread residency fell from 82.87% to 77.65% in those windows. [Hardware identity](../../docs/hdh001/README.md#stage-1-v2-platform-drivers)
 
 | Desktop input | Windows action |
 | --- | --- |
@@ -26,8 +26,8 @@ Windows enumerated the gamepad and mouse and received SIO input on this Lite. Ve
 
 ## UART-C receive timing
 
-The HDH-001 candidate sets FCR to `0x87` for an eight-byte RX trigger and retains hardware RTS/CTS. The sibling SwitchBluetooth driver uses this setting and records RX timeout delivery for short packets. Its 32-byte observation concerns the transmit FIFO. The local sources reviewed did not establish UART-C's physical receive depth from a Tegra210 TRM register description. [SwitchBluetooth implementation](../SwitchBluetooth/src/switchbt.c)
+The HDH-001 driver sets FCR to `0x87` for an eight-byte RX trigger and retains hardware RTS/CTS. The sibling SwitchBluetooth driver uses this setting and records RX timeout delivery for short packets. Its 32-byte observation concerns the transmit FIFO. The local sources reviewed did not establish UART-C's physical receive depth from a Tegra210 TRM register description. [SwitchBluetooth implementation](../SwitchBluetooth/src/switchbt.c)
 
 At 1 Mbaud, 8N1 takes 10 µs per character. Under the 16-byte 16550 interpretation, a 14-byte trigger leaves 20 µs of space and the selected eight-byte trigger leaves 80 µs. For a 32-byte receive FIFO the eight-byte trigger would leave 240 µs. The host parser receives the same 201-byte frame in 26 eight-byte groups or 51 four-byte groups, including the final partial group. [Frame regression](tests/test_sio.c)
 
-For hardware acceptance, compare the deltas of `HandledInterrupts` and `RxLostBatches` from `IOCTL_SWSIO_GET_RX_STATS` over matched idle, active and D0-cycle captures. Check for zero new lost batches and intact input frames. The 1 ms timer is armed from a driver-visible RX or read-ready indication. A physical control change between input requests can also incur the remaining idle polling interval and Windows scheduling delay. [Status ABI](src/sensor_status.h) · [Poll regression](tests/test-poll-owner.py)
+For longer input and D0-cycle checks, compare the deltas of `HandledInterrupts` and `RxLostBatches` from `IOCTL_SWSIO_GET_RX_STATS` over matched idle, active and D0-cycle captures. Check for zero new lost batches and intact input frames. The 1 ms timer is armed from a driver-visible RX or read-ready indication. A physical control change between input requests can also incur the remaining idle polling interval and Windows scheduling delay. [Status ABI](src/sensor_status.h) · [Poll regression](tests/test-poll-owner.py)

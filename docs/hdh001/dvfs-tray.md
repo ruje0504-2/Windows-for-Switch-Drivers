@@ -39,12 +39,9 @@ The A/B event-log window had no WHEA, display-TDR or unexpected-restart record.
 
 ## Noble alignment — 2026-11-15
 
-Fan33/Core7/Battery14 is installed with the retained `.158` KMD, bit14,
+The November 15 tests used Fan33/Core7/Battery14 with the retained `.158` KMD, bit14,
 UMD/ICD, login+5s activation and bidirectional GPU bridge. After installation
-checks, the owner tested the device and reported success ("完美"). This is the
-accepted working baseline for the next landscape work. The report did not
-specify workload duration or individual frequency coverage; it is not recorded
-as exhaustive stress, landscape or Vulkan WSI acceptance.
+checks, the owner tested the device and reported success ("完美"). The November report did not specify workload duration or individual frequency coverage. The December 4 hardware inventory records the later fan and battery packages. [Stage 1 v2 platform drivers](README.md#stage-1-v2-platform-drivers)
 
 The user canceled temporary RAM locking; automatic scaling remains enabled.
 First-use/reset defaults to Handheld. Power and fan choices are saved separately;
