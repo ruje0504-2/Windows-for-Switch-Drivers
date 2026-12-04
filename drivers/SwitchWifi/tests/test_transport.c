@@ -142,6 +142,19 @@ int main(void)
         dpc(); assert(kicks && !dpcs && t.Yields == 1);
         t.Ready = 0; SwifiKick(t.Kick); assert(!dpcs);
     }
+    for (unsigned mask=1; mask<=3; ++mask) {
+        reset(); arm(); more=1;
+        if (mask&1) watchdog.DpcTimeLimit=watchdog.DpcTimeCount=0;
+        if (mask&2) watchdog.DpcWatchdogLimit=watchdog.DpcWatchdogCount=0;
+        dpc(); assert(dpcs==1 && !kicks && t.Chain==1);
+        if (mask==1) watchdog.DpcWatchdogCount=50;
+        if (mask==2) watchdog.DpcTimeCount=5;
+        if (mask==3) {
+            for (unsigned i=1; i<63; ++i) dpc();
+            assert(t.Chain==63 && !kicks);
+        }
+        dpc(); assert(kicks==1 && !dpcs && !t.Chain && t.Yields==1);
+    }
     puts("PASS: production ISR, W1C, RP link, bounded busy/rearm chains, watchdog and passive kick");
     return 0;
 }

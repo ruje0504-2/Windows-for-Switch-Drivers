@@ -307,8 +307,8 @@ static VOID ContinueDpc(SWIFI_WIN_TRANSPORT *T)
     if (T->Chain > T->ChainMax) T->ChainMax = T->Chain;
     /* Count is the remaining tick budget for this DPC / DPC sequence. */
     if (T->Chain < 64 && NT_SUCCESS(KeQueryDpcWatchdogInformation(&W)) &&
-        W.DpcTimeCount > W.DpcTimeLimit / 2 &&
-        W.DpcWatchdogCount > W.DpcWatchdogLimit / 2) {
+        (W.DpcTimeLimit == 0 || W.DpcTimeCount > W.DpcTimeLimit / 2) &&
+        (W.DpcWatchdogLimit == 0 || W.DpcWatchdogCount > W.DpcWatchdogLimit / 2)) {
         WdfDpcEnqueue(T->Dpc);
     } else {
         T->Chain = 0;
