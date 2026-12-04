@@ -19,6 +19,7 @@ def function(name):
 
 
 code = r'''
+#define T214Stall(s, us) KeStallExecutionProcessor(us)
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>

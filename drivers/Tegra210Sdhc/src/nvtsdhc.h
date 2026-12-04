@@ -1414,6 +1414,12 @@ typedef struct _SDHC_EXTENSION {
     ULONGLONG T214DumpDeadline;
     BOOLEAN T214DumpPioStarted;
     UCHAR T214DumpWriteFailures;
+#if NV_T214_CRASHDUMP
+    ULONGLONG T214DumpWaitedUs, T214DumpLastProgressUs;
+    ULONG T214DumpWaitLimitUs;
+    UCHAR T214DumpLost, T214DumpLastCmd, T214DumpCommandTimeouts;
+    USHORT T214DumpWrites;
+#endif
 #if NV_T214_DDR200
     UCHAR T214Scr[8], T214SwitchStatus[64], T214Cid[16];
     ULONG T214CardInfoValid, T214Rca;
@@ -1441,6 +1447,9 @@ typedef struct _SDHC_EXTENSION {
     LIST_ENTRY ActiveLink;
 
 } SDHC_EXTENSION, *PSDHC_EXTENSION;
+
+/* Leave room for SDPORT's own dump-slot bookkeeping. */
+C_ASSERT(sizeof(SDHC_EXTENSION) <= 60 * 1024);
 
 // ---------------------------------------------------------------------------
 // PCI Config definitions

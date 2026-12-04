@@ -185,7 +185,7 @@ static void SdhcWriteRegisterUchar(PSDHC_EXTENSION s,ULONG off,UCHAR v){
 }
 static void KeStallExecutionProcessor(ULONG us){clock_us+=us;}
 static void SdPortWait(ULONG us){clock_us+=us;}
-static BOOLEAN T214WaitClear(PUCHAR b,ULONG off,ULONG mask,ULONG us){(void)us;return !(raw32(b,off)&mask);}
+static BOOLEAN T214WaitClear(PSDHC_EXTENSION s,PUCHAR b,ULONG off,ULONG mask,ULONG us){(void)s;(void)us;return !(raw32(b,off)&mask);}
 static NTSTATUS SdhcConvertErrorToStatus(USHORT e){(void)e;return STATUS_IO_DEVICE_ERROR;}
 static NTSTATUS T214Power(PSDHC_EXTENSION s,BOOLEAN on){
  assert(on);power_cycles++;if(power_fails)return STATUS_IO_DEVICE_ERROR;

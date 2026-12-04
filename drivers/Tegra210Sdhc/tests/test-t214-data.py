@@ -22,6 +22,10 @@ def function(text, name, result):
     return result + ' ' + text[start:end] + '\n'
 
 prefix = r'''
+#define T214PortWait(s, us) SdPortWait(us)
+#define T214Stall(s, us) KeStallExecutionProcessor(us)
+#define T214DumpResult(s, reason, st) (st)
+#include "t214_pmc.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -255,5 +259,5 @@ int main(void){
 '''
 with tempfile.TemporaryDirectory(prefix='t214-sd-test-') as d:
     path = Path(d); (path/'test.c').write_text(code)
-    subprocess.run(['clang','-std=c11','-Wall','-Werror','-Wno-unused-function','-fsanitize=address,undefined',str(path/'test.c'),'-o',str(path/'test')],check=True)
+    subprocess.run(['clang','-std=c11','-Wall','-Werror','-Wno-unused-function','-I',str(root/'src'),'-fsanitize=address,undefined',str(path/'test.c'),'-o',str(path/'test')],check=True)
     subprocess.run([str(path/'test')],check=True)
