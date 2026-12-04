@@ -490,7 +490,7 @@ static ULONGLONG Now100ns(VOID)
 
 /* Only documented dispatcher types enter the wait array. The ordinary timer
  * has no DPC, and a work/stop wake disarms it before returning to the caller. */
-static NTSTATUS WaitUntil(SIO_DEVICE *d, ULONGLONG due, BOOLEAN listen)
+static NTSTATUS WaitUntil(SIO_DEVICE *d, ULONGLONG due)
 {
     PVOID objects[] = {&d->StopEvent, &d->DeadlineTimer, &d->WorkReady};
     ULONGLONG now = Now100ns();
@@ -499,7 +499,7 @@ static NTSTATUS WaitUntil(SIO_DEVICE *d, ULONGLONG due, BOOLEAN listen)
     LARGE_INTEGER delay;
     delay.QuadPart = -(LONGLONG)(due - now);
     KeSetTimer(&d->DeadlineTimer, delay, NULL);
-    NTSTATUS status = KeWaitForMultipleObjects(listen ? 3 : 2, objects, WaitAny, Executive,
+    NTSTATUS status = KeWaitForMultipleObjects(3, objects, WaitAny, Executive,
                                                KernelMode, FALSE, NULL, NULL);
     if (status != STATUS_WAIT_1) KeCancelTimer(&d->DeadlineTimer);
     return status;
@@ -563,7 +563,7 @@ static BOOLEAN WaitForBurst(SIO_DEVICE *d, ULONGLONG deadline)
         BOOLEAN owned = !d->IrqOn && !d->Stopping;
         WdfInterruptReleaseLock(d->Interrupt);
         if (owned) return TRUE;
-        (VOID)WaitUntil(d, deadline, TRUE);
+        (VOID)WaitUntil(d, deadline);
     }
     return FALSE;
 }
@@ -688,6 +688,33 @@ static ULONGLONG RequestDue(SIO_DEVICE *d)
     return d->NextSend;
 }
 
+/* Only a new, incomplete input frame benefits from the short gather delay.
+ * The tail of a frame the worker has already started is ready to parse. */
+static BOOLEAN NeedsRxGather(SIO_DEVICE *d)
+{
+    if (d->Command != SioInput || d->Stream.used) return FALSE;
+    WdfInterruptAcquireLock(d->Interrupt);
+    ULONG head = d->RxHead, count = d->RxCount;
+    BOOLEAN gather = !d->RxLost && count != 0 && d->Rx[head] == 0x92;
+    if (gather && count >= SioHeaderBytes) {
+        ULONG length = d->Rx[(head + 2) % RxCapacity] | ((ULONG)d->Rx[(head + 3) % RxCapacity] << 8);
+        gather = length <= SioMaxPayload && count < SioHeaderBytes + length;
+    }
+    WdfInterruptReleaseLock(d->Interrupt);
+    return gather;
+}
+
+static VOID WaitForWork(SIO_DEVICE *d, ULONGLONG due)
+{
+    if (WaitUntil(d, due) != STATUS_WAIT_2) return;
+    DrainHid(d);
+    if (NeedsRxGather(d)) {
+        ULONGLONG gather = Now100ns() + GatherUs * 10ULL;
+        /* A credit arriving during the gather gets serviced immediately too. */
+        if (WaitUntil(d, min(due, gather)) == STATUS_WAIT_2) DrainHid(d);
+    }
+}
+
 static VOID Poll(PVOID context)
 {
     SIO_DEVICE *d = context;
@@ -715,12 +742,7 @@ static VOID Poll(PVOID context)
             continue;
         }
         if (d->Command != SioInit) due = min(due, d->LastReply + MS_TO_100NS(ResponseMs));
-        if (WaitUntil(d, due, TRUE) == STATUS_WAIT_2) {
-            /* Coalesce the first IRQ burst with the rest of a normal frame.
-             * Never postpone an earlier command or link deadline. */
-            ULONGLONG gather = Now100ns() + GatherUs * 10ULL;
-            (VOID)WaitUntil(d, min(due, gather), FALSE);
-        }
+        WaitForWork(d, due);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }

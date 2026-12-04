@@ -60,7 +60,8 @@ typedef struct {
     unsigned silentTail, noRxTimeout, badRequest, truncateTo, flipHeaderAt, flipPayloadAt, latePeer, busyPeerRequests, holdDrag;
     unsigned readOnlyHome, failSubmit, inlineCredit, count, txBusy, maxReplies;
     int ignoreRts, corrupt, sendReplies, passive, power, ier, lcr, fcr, mcr, error;
-    uint64_t normalQuantum, longestSlice;
+    uint64_t normalQuantum, longestSlice, creditAt, submitAt;
+    unsigned gathers;
     unsigned priority, normalArms, sliceArms, callbacks, canceledSlices, callbackAtDelete;
     uint8_t passiveAtTx[MaxTx];
     uint8_t tx[8], wire[216], fifo[32], reports[128][12];
@@ -120,6 +121,7 @@ static int KeSetTimer(KTIMER *timer,LARGE_INTEGER delay,void *dpc)
     assert(!irql && timer==&m.d.DeadlineTimer && delay.QuadPart<0 && !dpc);
     assert(!timer->armed && !m.d.SliceTimer->armed);
     timer->due=m.now+(uint64_t)-delay.QuadPart;
+    if ((uint64_t)-delay.QuadPart==GatherUs*10) ++m.gathers;
     if (m.normalQuantum) {
         uint64_t rem=timer->due%m.normalQuantum;
         if (rem) timer->due+=m.normalQuantum-rem;
@@ -314,6 +316,9 @@ static void advance(void)
         }
     }
     dispatch();
+    if (m.creditAt && m.now>=m.creditAt) {
+        m.creditAt=0; irql=2; ReadReady(&m.d); irql=0;
+    }
     if (m.stopAt && m.now>=m.stopAt) {
         /* The real Stop sets these under the IRQ lock before signaling. */
         WdfInterruptAcquireLock(&m.d);
@@ -339,6 +344,7 @@ static int VhfReadReportSubmit(void *p,HID_XFER_PACKET *x)
 {
     assert(p==&m.d && irql<=2);
     if (m.failSubmit) return -1;
+    if (!m.count) m.submitAt=m.now;
     if (m.count<128) memcpy(m.reports[m.count],x->reportBuffer,x->reportBufferLen);
     ++m.count;
     if (m.inlineCredit) ReadReady(p);
@@ -516,6 +522,32 @@ static void adverse(void)
     assert(!m.inputs && !m.inits && m.d.Command==SioInit && m.waits<50);
     stop_sim();
     puts("PASS RTS backpressure, delayed scheduling, peer ignoring RTS, timeout recovery, partial/invalid/late and unsolicited frames");
+}
+
+static void hid_wake(void)
+{
+    for (int alongsideRx=0;alongsideRx<=1;++alongsideRx) {
+        setup(0); m.d.Command=SioInput; m.d.NextSend=m.now+MS_TO_100NS(20);
+        m.d.Vhf=&m.d; m.d.ReadCredit=0; m.inlineCredit=0;
+        UCHAR data[]={1,0}; HID_XFER_PACKET x={data,2,1};
+        assert(!QueueHid(&m.d,&x));
+        if (alongsideRx) packet(SioInput,0);
+        uint64_t credit=m.now+MS_TO_100NS(2);
+        m.creditAt=credit;
+        simulate(7);
+        assert(m.submitAt==credit && !m.inputs && m.complete==(unsigned)alongsideRx);
+        assert(m.gathers==(unsigned)alongsideRx);
+        stop_sim();
+    }
+
+    setup(0); m.d.Command=SioInput; m.d.NextSend=m.now+MS_TO_100NS(20);
+    packet(SioInput,0);
+    for (unsigned n=0;n<WireBytes-7;++n) assert(!SioPush(&m.d.Stream,m.wire[n]));
+    m.offset=WireBytes-7;
+    simulate(7);
+    assert(!m.gathers && m.complete==1 && m.firstValidAt==m.lastChar+4*CharTicks);
+    stop_sim();
+    puts("PASS P2-3 HID-only and mid-gather credits submit on wake; seven-byte PIO suffix parses at timeout IRQ with zero gather");
 }
 
 static void timer_scope(void)
@@ -720,5 +752,5 @@ int main(int argc,char **argv)
     assert(!strcmp(argv[1],"transport"));
     cadence(0); cadence(1);
     for (int p=0;p<=1;++p) for (int a=0;a<=1;++a) rates(p,a);
-    adverse(); timer_scope(); recover_passive(); payload_crc(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
+    adverse(); hid_wake(); timer_scope(); recover_passive(); payload_crc(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
 }
