@@ -28,8 +28,8 @@ one to `0xffffffff` to omit its firmware command during an A/B trial.
 | `PowerMode` | 0 | `WLC_SET_PM`, 0 off, 1 maximum saving, 2 fast saving |
 | `KeepAliveMs` | 55000 | `mkeep_alive` v1 NULL frame, 0 disables slot 0 |
 
-`maint_unsupported` records optional commands rejected as unsupported or
-unknown, using bits 0, 1 and 2 in table order. Settings take effect on the
+`maint_unsupported` records optional commands explicitly rejected by the
+firmware, using bits 0, 1 and 2 in table order. Settings take effect on the
 next join. Device behavior and attribution of the observed watchdog resets
 and WLAN 8003 events await physical validation.
 

@@ -12,9 +12,9 @@ static ULONG Setting(WDFKEY Key, PCWSTR Name, ULONG Default, ULONG Low, ULONG Hi
     return Default;
 }
 
-static NTSTATUS OptionalSetting(NTSTATUS Status, ULONG Bit, PULONG Unsupported)
+static NTSTATUS OptionalSetting(NTSTATUS Status, SHORT FirmwareError, ULONG Bit, PULONG Unsupported)
 {
-    if (Status == STATUS_NOT_SUPPORTED || Status == STATUS_NOT_FOUND) {
+    if (FirmwareError != 0) {
         *Unsupported |= Bit;
         return STATUS_SUCCESS;
     }
@@ -33,11 +33,16 @@ static NTSTATUS MaintainLink(SWIFI_DEVICE *D)
     ULONG Period = Setting(Key, L"KeepAliveMs", 55000, 0, 0x7fffffffu);
     if (Key) WdfRegistryClose(Key);
     ULONG Unsupported = 0;
+    SHORT Error = 0;
     Status = STATUS_SUCCESS;
-    if (Beacon != MAXULONG)
-        Status = OptionalSetting(SwifiFirmwareSetU32(C, 0, "bcn_timeout", Beacon), 1, &Unsupported);
-    if (NT_SUCCESS(Status) && Power != MAXULONG)
-        Status = OptionalSetting(SwifiFirmwareCommand(C, 0, 86, &Power, sizeof(Power), NULL, NULL), 2, &Unsupported);
+    if (Beacon != MAXULONG) {
+        Status = SwifiFirmwareIovarSet(C, 0, "bcn_timeout", &Beacon, sizeof(Beacon), &Error);
+        Status = OptionalSetting(Status, Error, 1, &Unsupported);
+    }
+    if (NT_SUCCESS(Status) && Power != MAXULONG) {
+        Status = SwifiFirmwareCommand(C, 0, 86, &Power, sizeof(Power), NULL, &Error);
+        Status = OptionalSetting(Status, Error, 2, &Unsupported);
+    }
     if (NT_SUCCESS(Status) && Period != MAXULONG) {
         /* wl_mkeep_alive_pkt_t v1, fixed length through keep_alive_id.
          * Slot 0, len_bytes=0 selects a firmware-generated NULL frame. */
@@ -45,8 +50,8 @@ static NTSTATUS MaintainLink(SWIFI_DEVICE *D)
         SwifiScanPut16(Packet, 1);
         SwifiScanPut16(Packet + 2, sizeof(Packet));
         SwifiScanPut32(Packet + 4, Period);
-        Status = OptionalSetting(SwifiFirmwareIovarSet(C, 0, "mkeep_alive", Packet, sizeof(Packet), NULL),
-            4, &Unsupported);
+        Status = SwifiFirmwareIovarSet(C, 0, "mkeep_alive", Packet, sizeof(Packet), &Error);
+        Status = OptionalSetting(Status, Error, 4, &Unsupported);
     }
     SwifiReportTuning(&D->Report, Unsupported);
     return Status;

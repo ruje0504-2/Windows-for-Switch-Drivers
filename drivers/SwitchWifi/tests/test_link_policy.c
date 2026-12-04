@@ -8,6 +8,7 @@
 typedef void VOID;
 typedef uint8_t UCHAR, BOOLEAN;
 typedef uint16_t USHORT;
+typedef int16_t SHORT;
 typedef uint32_t ULONG, *PULONG;
 typedef uint64_t ULONGLONG;
 typedef int NTSTATUS, WDI_PORT_ID;
@@ -33,7 +34,9 @@ enum { DefaultScanMs=30000 };
 typedef struct { BOOLEAN Running; } SWIFI_WIN_CONTROL;
 typedef struct { UCHAR Channels[SwifiScanChannels]; ULONG ChannelCount, IoctlVersion; } SWIFI_FIRMWARE_INFO;
 typedef struct { struct { SWIFI_WIN_CONTROL Control; int Device; } Hw; ULONG Report; } SWIFI_DEVICE;
-static int key, open_key, closes, commands, fail_at, reject_setting;
+static int key, open_key, closes, commands, fail_at;
+static ULONG reject_mask;
+static NTSTATUS transport_error = STATUS_IO_TIMEOUT;
 static ULONG settings[3], beacon, power, period;
 static NTSTATUS WdfDeviceOpenRegistryKey(int d, int k, int a, void *attr, WDFKEY *out)
 { (void)d; assert(!k && a==KEY_QUERY_VALUE && !attr); *out=open_key ? &key : NULL; return open_key ? 0 : -1; }
@@ -44,20 +47,27 @@ static NTSTATUS WdfRegistryQueryULong(WDFKEY k, UNICODE_STRING *s, ULONG *v)
     assert(i!=2 || !wcscmp(*s,L"KeepAliveMs")); *v=settings[i]; return 0;
 }
 static void WdfRegistryClose(WDFKEY k) { assert(k==&key); ++closes; }
-static NTSTATUS setting_status(void)
+static NTSTATUS setting_status(SHORT *error)
 {
     ++commands;
-    return commands==reject_setting ? STATUS_NOT_SUPPORTED : commands==fail_at ? STATUS_IO_TIMEOUT : 0;
+    assert(error && commands <= 3);
+    static const SHORT rejected[] = {-2, -24, -23};
+    *error = (reject_mask & (1u << (commands-1))) ? rejected[commands-1] : 0;
+    if (*error) return *error == -23 ? STATUS_NOT_SUPPORTED : STATUS_UNSUCCESSFUL;
+    return commands == fail_at ? transport_error : STATUS_SUCCESS;
 }
-static NTSTATUS SwifiFirmwareSetU32(SWIFI_WIN_CONTROL *c, int i, const char *name, ULONG v)
-{ assert(c && !i && !strcmp(name,"bcn_timeout")); beacon=v; return setting_status(); }
-static NTSTATUS SwifiFirmwareCommand(SWIFI_WIN_CONTROL *c, int i, ULONG id, ULONG *v, size_t n, void *a, void *b)
-{ assert(c && !i && id==86 && n==4 && !a && !b); power=*v; return setting_status(); }
-static NTSTATUS SwifiFirmwareIovarSet(SWIFI_WIN_CONTROL *c, int i, const char *name, UCHAR *p, size_t n, void *e)
+static NTSTATUS SwifiFirmwareCommand(SWIFI_WIN_CONTROL *c, int i, ULONG id, ULONG *v, size_t n, void *a, SHORT *e)
+{ assert(c && !i && id==86 && n==4 && !a); power=*v; return setting_status(e); }
+static NTSTATUS SwifiFirmwareIovarSet(SWIFI_WIN_CONTROL *c, int i, const char *name, const void *data, size_t n, SHORT *e)
 {
-    assert(c && !i && !strcmp(name,"mkeep_alive") && !e && n==11);
+    const UCHAR *p = data;
+    assert(c && !i);
+    if (!strcmp(name,"bcn_timeout")) {
+        assert(n == sizeof(beacon)); memcpy(&beacon, data, n); return setting_status(e);
+    }
+    assert(!strcmp(name,"mkeep_alive") && n==11);
     assert(SwifiScanLe16(p)==1 && SwifiScanLe16(p+2)==11 && !p[8] && !p[9] && !p[10]);
-    period=SwifiScanLe32(p+4); return setting_status();
+    period=SwifiScanLe32(p+4); return setting_status(e);
 }
 static void SwifiReportTuning(ULONG *r, ULONG mask) { *r=mask; }
 static ULONGLONG now;
@@ -101,10 +111,20 @@ int main(void)
 {
     SWIFI_DEVICE d={0};
     assert(!MaintainLink(&d) && commands==3 && beacon==8 && power==0 && period==55000 && !closes);
-    open_key=1; commands=0; settings[0]=4; settings[1]=2; settings[2]=0; reject_setting=2;
+    open_key=1; commands=0; settings[0]=4; settings[1]=2; settings[2]=0; reject_mask=2;
     assert(!MaintainLink(&d) && commands==3 && beacon==4 && power==2 && !period && d.Report==2 && closes==1);
-    commands=0; reject_setting=0; fail_at=2;
+    for (reject_mask=1; reject_mask<=7; ++reject_mask) {
+        commands=0; assert(!MaintainLink(&d) && commands==3 && d.Report==reject_mask);
+    }
+    commands=0; reject_mask=0; fail_at=2;
     assert(MaintainLink(&d)==STATUS_IO_TIMEOUT && commands==2);
+    for (fail_at=1; fail_at<=3; ++fail_at) {
+        /* Unmatched transport errors must survive even after a prior firmware rejection. */
+        const NTSTATUS errors[] = {STATUS_IO_TIMEOUT, -7, -8}; /* timeout, cancel, device error */
+        transport_error=errors[fail_at-1]; reject_mask=(1u << (fail_at-1))-1u; commands=0;
+        assert(MaintainLink(&d)==transport_error && commands==fail_at && d.Report==reject_mask);
+    }
+    reject_mask=0;
     commands=0; settings[0]=settings[1]=settings[2]=MAXULONG; assert(!MaintainLink(&d) && !commands);
     fail_at=0; settings[0]=0; settings[1]=7; settings[2]=0x80000000u;
     assert(!MaintainLink(&d) && beacon==8 && !power && period==55000);
