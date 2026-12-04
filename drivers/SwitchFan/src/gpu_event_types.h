@@ -7,6 +7,7 @@ typedef struct {
     WDFSPINLOCK Lock;
     ULONG Seq, Reasons, Epoch, TelemetryMs;
     BOOLEAN Enabled, Accepting, TempValid, ConsumerLive;
+    BOOLEAN LevelReported; /* one immediate window completion per temperature publication */
     volatile LONG Parked;
     ULONGLONG LastDeliverTime, HudLastQueryTime, LiveDue;
     ULONG TempSeq, VoteWord;
@@ -16,6 +17,8 @@ typedef struct {
         WDFREQUEST Request;
         int32_t Lo, Hi;
         struct tg_gpu_platform_event *Buffer;
+        struct tg_gpu_platform_event Snapshot;
+        BOOLEAN Ready;
     } Slots[SWFAN_GPU_WAIT_LIMIT];
 } SWFAN_GPU_EVT;
 #endif

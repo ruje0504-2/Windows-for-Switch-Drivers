@@ -42,13 +42,27 @@ static VOID SwFanGpuEvtFillLocked(PSWFAN_DEVICE d, struct tg_gpu_platform_event 
                (fresh ? TG_GPU_EVT_FLAG_TEMP_VALID : 0);
 }
 
-/* Every slot retains its own window, including when another waiter cancels. */
+typedef struct {
+    WDFREQUEST Requests[SWFAN_GPU_WAIT_LIMIT];
+    ULONG Count;
+} SWFAN_GPU_DELIVERY;
+
+/* Slots remain registered across the lock-free forward. Only the current
+ * request owner removes one, including cancellation before Forward returns. */
 static VOID SwFanGpuEvtRemoveLocked(PSWFAN_DEVICE d, WDFREQUEST r, BOOLEAN deliver)
 {
     SWFAN_GPU_EVT *e = &d->GpuEvt;
     for (ULONG i = 0; i < RTL_NUMBER_OF(e->Slots); ++i) {
         if (e->Slots[i].Request == r) {
-            if (deliver) SwFanGpuEvtFillLocked(d, e->Slots[i].Buffer, KeQueryInterruptTime());
+            if (deliver) {
+                const struct tg_gpu_platform_event *p = &e->Slots[i].Snapshot;
+                NT_ASSERT(e->Slots[i].Ready);
+                *e->Slots[i].Buffer = *p;
+                if (p->seq == e->Seq && p->epoch == e->Epoch) e->Reasons = 0;
+                if (e->Accepting && (p->flags & TG_GPU_EVT_FLAG_PROVIDER_D0))
+                    e->LastDeliverTime = KeQueryInterruptTime();
+            }
+            e->Slots[i].Ready = FALSE;
             e->Slots[i].Request = NULL;
             e->Slots[i].Buffer = NULL;
             InterlockedDecrement(&e->Parked);
@@ -56,6 +70,57 @@ static VOID SwFanGpuEvtRemoveLocked(PSWFAN_DEVICE d, WDFREQUEST r, BOOLEAN deliv
         }
     }
     NT_ASSERT(FALSE);
+}
+
+/* During forward catch-up a younger, current-generation (or Dx) waiter
+ * may already be ahead of the late request. Select only marked slots.
+ * FindRequest references its tag; RetrieveFoundRequest arbitrates against
+ * cancellation. At most four tags can disappear while this lock is held. */
+static NTSTATUS SwFanGpuEvtRetrieveLocked(SWFAN_GPU_EVT *e, WDFREQUEST *out)
+{
+    ULONG ready = 0;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(e->Slots); ++i)
+        if (e->Slots[i].Ready) ++ready;
+    if (!ready) return STATUS_NO_MORE_ENTRIES;
+    if (ready == (ULONG)e->Parked) return WdfIoQueueRetrieveNextRequest(e->Queue,out);
+
+    WDFREQUEST prev = NULL;
+    for (;;) {
+        WDFREQUEST tag = NULL;
+        NTSTATUS s = WdfIoQueueFindRequest(e->Queue,prev,NULL,NULL,&tag);
+        BOOLEAN hadTag = prev != NULL;
+        if (prev) WdfObjectDereference(prev);
+        prev = NULL;
+        if (s == STATUS_NOT_FOUND && hadTag) continue; /* previous tag was canceled */
+        if (!NT_SUCCESS(s)) return s;
+        for (ULONG i = 0; i < RTL_NUMBER_OF(e->Slots); ++i) {
+            if (e->Slots[i].Ready && e->Slots[i].Request == tag) {
+                s = WdfIoQueueRetrieveFoundRequest(e->Queue,tag,out);
+                WdfObjectDereference(tag);
+                if (s != STATUS_NOT_FOUND) return s;
+                tag = NULL;
+                break;
+            }
+        }
+        prev = tag;
+    }
+}
+
+static VOID SwFanGpuEvtDrainLocked(PSWFAN_DEVICE d, SWFAN_GPU_DELIVERY *batch)
+{
+    while (batch->Count < RTL_NUMBER_OF(batch->Requests)) {
+        WDFREQUEST request;
+        if (!NT_SUCCESS(SwFanGpuEvtRetrieveLocked(&d->GpuEvt,&request))) break;
+        SwFanGpuEvtRemoveLocked(d,request,TRUE);
+        batch->Requests[batch->Count++] = request;
+    }
+}
+
+static VOID SwFanGpuEvtComplete(PSWFAN_DEVICE d, const SWFAN_GPU_DELIVERY *batch)
+{
+    SwFanCheckGpuLiveness(d);
+    for (ULONG i = 0; i < batch->Count; ++i)
+        WdfRequestCompleteWithInformation(batch->Requests[i],STATUS_SUCCESS,sizeof(struct tg_gpu_platform_event));
 }
 
 static EVT_WDF_IO_QUEUE_IO_CANCELED_ON_QUEUE SwFanGpuEvtCanceled;
@@ -72,8 +137,7 @@ static VOID SwFanGpuEvtCanceled(WDFQUEUE q, WDFREQUEST r)
 static VOID SwFanGpuEvtSignal(PSWFAN_DEVICE d, ULONG reason)
 {
     SWFAN_GPU_EVT *e = &d->GpuEvt;
-    WDFREQUEST requests[SWFAN_GPU_WAIT_LIMIT];
-    ULONG count = 0;
+    SWFAN_GPU_DELIVERY batch = {0};
     if (!e->Enabled || !d->IsLite) return;
     WdfSpinLockAcquire(e->Lock);
     if (e->TelemetryMs && KeQueryInterruptTime() - e->HudLastQueryTime > 50000000ULL) {
@@ -92,6 +156,7 @@ static VOID SwFanGpuEvtSignal(PSWFAN_DEVICE d, ULONG reason)
     }
     if (reason & TG_GPU_EVT_PROVIDER_UP) {
         e->Epoch = SwFanGpuEvtNext(e->Epoch);
+        e->LevelReported = FALSE;
         e->Accepting = TRUE;
     } else if (reason & TG_GPU_EVT_PROVIDER_DOWN) {
         if (!e->Accepting) {
@@ -106,20 +171,17 @@ static VOID SwFanGpuEvtSignal(PSWFAN_DEVICE d, ULONG reason)
     e->Seq = SwFanGpuEvtNext(e->Seq);
     e->Reasons |= reason;
     if (e->Accepting || (reason & TG_GPU_EVT_PROVIDER_DOWN)) {
-        while (count < RTL_NUMBER_OF(requests) &&
-               NT_SUCCESS(WdfIoQueueRetrieveNextRequest(e->Queue, &requests[count]))) {
-            SwFanGpuEvtRemoveLocked(d, requests[count], TRUE);
-            ++count;
+        for (ULONG i = 0; i < RTL_NUMBER_OF(e->Slots); ++i) {
+            if (e->Slots[i].Request && (!e->Slots[i].Ready ||
+                ((reason & TG_GPU_EVT_PROVIDER_DOWN) && (e->Slots[i].Snapshot.flags & TG_GPU_EVT_FLAG_PROVIDER_D0)))) {
+                SwFanGpuEvtFillLocked(d,&e->Slots[i].Snapshot,KeQueryInterruptTime());
+                e->Slots[i].Ready = TRUE;
+            }
         }
-        if (count) {
-            e->Reasons = 0;
-            if (e->Accepting) e->LastDeliverTime = KeQueryInterruptTime();
-        }
+        SwFanGpuEvtDrainLocked(d,&batch);
     }
     WdfSpinLockRelease(e->Lock);
-    SwFanCheckGpuLiveness(d);
-    for (ULONG i = 0; i < count; ++i)
-        WdfRequestCompleteWithInformation(requests[i], STATUS_SUCCESS, sizeof(struct tg_gpu_platform_event));
+    SwFanGpuEvtComplete(d,&batch);
 }
 
 static VOID SwFanGpuEvtWait(PSWFAN_DEVICE d, WDFREQUEST r, size_t inLen, size_t outLen)
@@ -127,7 +189,8 @@ static VOID SwFanGpuEvtWait(PSWFAN_DEVICE d, WDFREQUEST r, size_t inLen, size_t 
     SWFAN_GPU_EVT *e = &d->GpuEvt;
     struct tg_gpu_platform_event *in, *out, input;
     NTSTATUS status;
-    ULONG_PTR info = 0;
+    ULONG seq, epoch;
+    BOOLEAN accepting;
     if (WdfRequestGetRequestorMode(r) != KernelMode) {
         WdfRequestComplete(r, STATUS_ACCESS_DENIED);
         return;
@@ -156,30 +219,55 @@ static VOID SwFanGpuEvtWait(PSWFAN_DEVICE d, WDFREQUEST r, size_t inLen, size_t 
     *out = input;
     WdfSpinLockAcquire(e->Lock);
     ULONGLONG now = KeQueryInterruptTime();
-    if (e->Accepting && (input.seq != e->Seq || input.epoch != e->Epoch ||
-                          SwFanGpuEvtOutside(e, input.temp_lo_c, input.temp_hi_c, now))) {
-        SwFanGpuEvtFillLocked(d, out, now);
+    BOOLEAN stale = input.seq != e->Seq || input.epoch != e->Epoch;
+    BOOLEAN level = !e->LevelReported && SwFanGpuEvtOutside(e,input.temp_lo_c,input.temp_hi_c,now);
+    if (e->Accepting && (stale || level)) {
+        if (!stale && level) e->LevelReported = TRUE;
+        SwFanGpuEvtFillLocked(d,out,now);
         e->Reasons = 0;
-        e->LastDeliverTime = KeQueryInterruptTime();
-        info = sizeof(input);
-    } else {
-        status = STATUS_DEVICE_BUSY;
-        for (ULONG i = 0; i < RTL_NUMBER_OF(e->Slots); ++i) {
-            if (e->Slots[i].Request) continue;
-            status = WdfRequestForwardToIoQueue(r, e->Queue);
-            if (NT_SUCCESS(status)) {
-                e->Slots[i].Request = r;
-                e->Slots[i].Buffer = out;
-                e->Slots[i].Lo = input.temp_lo_c;
-                e->Slots[i].Hi = input.temp_hi_c;
-                InterlockedIncrement(&e->Parked);
-            }
-            break;
-        }
+        e->LastDeliverTime = now;
+        WdfSpinLockRelease(e->Lock);
+        SwFanCheckGpuLiveness(d);
+        WdfRequestCompleteWithInformation(r,STATUS_SUCCESS,sizeof(input));
+        return;
     }
+    ULONG i;
+    for (i = 0; i < RTL_NUMBER_OF(e->Slots); ++i)
+        if (!e->Slots[i].Request) break;
+    if (i == RTL_NUMBER_OF(e->Slots)) {
+        WdfSpinLockRelease(e->Lock);
+        WdfRequestComplete(r,STATUS_DEVICE_BUSY);
+        return;
+    }
+    seq = e->Seq;
+    epoch = e->Epoch;
+    accepting = e->Accepting;
+    e->Slots[i].Request = r;
+    e->Slots[i].Buffer = out;
+    e->Slots[i].Lo = input.temp_lo_c;
+    e->Slots[i].Hi = input.temp_hi_c;
+    e->Slots[i].Snapshot = input;
+    e->Slots[i].Ready = FALSE;
+    InterlockedIncrement(&e->Parked);
     WdfSpinLockRelease(e->Lock);
-    SwFanCheckGpuLiveness(d);
-    if (info || !NT_SUCCESS(status)) WdfRequestCompleteWithInformation(r, status, info);
+
+    /* KMDF may synchronously invoke EvtIoCanceledOnQueue before returning. */
+    status = WdfRequestForwardToIoQueue(r,e->Queue);
+    if (!NT_SUCCESS(status)) {
+        WdfSpinLockAcquire(e->Lock);
+        SwFanGpuEvtRemoveLocked(d,r,FALSE);
+        WdfSpinLockRelease(e->Lock);
+        SwFanCheckGpuLiveness(d);
+        WdfRequestComplete(r,status);
+        return;
+    }
+    /* Framework owns the old handle. Use only queue-retrieved requests. */
+    SWFAN_GPU_DELIVERY batch = {0};
+    WdfSpinLockAcquire(e->Lock);
+    if (seq != e->Seq || epoch != e->Epoch || accepting != e->Accepting)
+        SwFanGpuEvtDrainLocked(d,&batch);
+    WdfSpinLockRelease(e->Lock);
+    SwFanGpuEvtComplete(d,&batch);
 }
 
 /* Called by the temperature publisher under CpuLock. The event leaf
@@ -195,6 +283,7 @@ static VOID SwFanGpuEvtTemperature(PSWFAN_DEVICE d)
         WdfSpinLockRelease(e->Lock);
         return;
     }
+    e->LevelReported = FALSE;
     e->TempC = (int32_t)d->LastTemp;
     e->TempTime = d->TempSampleTime;
     e->TempSeq = d->TempSeq;
