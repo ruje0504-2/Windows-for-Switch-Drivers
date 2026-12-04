@@ -3,6 +3,7 @@
 #define SWIFI_REPORT_H
 #include <ntddk.h>
 #include <wdf.h>
+struct SWIFI_WIN_TRANSPORT;
 
 typedef enum SWIFI_BOOT_STEP {
     SwifiDeviceAdd = 1, SwifiPrepare, SwifiEnterD0, SwifiRadioOnline, SwifiStationStart,
@@ -39,6 +40,7 @@ typedef struct SWIFI_REPORT_DATA {
     NTSTATUS LeaveStatus;
     ULONG Scans, Attempts, KeyInstalls, KeyRemovals, KeyMask;
     ULONG FilterFlags, FilterCount, FilterMode, IrqSeen, RingSeen;
+    ULONG ChainMax, Yields, NoCauseMax, RxFirmwareErrors, SharedFlags;
     NTSTATUS FilterStatus;
     ULONG Count[SwifiRxCases];
 } SWIFI_REPORT_DATA;
@@ -52,7 +54,7 @@ typedef struct SWIFI_REPORT {
 
 VOID SwifiReportOpen(WDFDEVICE Device, SWIFI_REPORT *Report);
 VOID SwifiReportStep(SWIFI_REPORT *R, SWIFI_BOOT_STEP Step, NTSTATUS Status);
-VOID SwifiReportIo(SWIFI_REPORT *R, LONG IrqSeen, LONG RingSeen);
+VOID SwifiReportIo(SWIFI_REPORT *R, const struct SWIFI_WIN_TRANSPORT *T, ULONG SharedFlags);
 VOID SwifiReportHardware(SWIFI_REPORT *R, SWIFI_HW_STEP Step, NTSTATUS Status);
 VOID SwifiReportScan(SWIFI_REPORT *R, NTSTATUS Status);
 VOID SwifiReportPacketPath(SWIFI_REPORT *R, ULONG Mask, ULONG ReceiveCredits);

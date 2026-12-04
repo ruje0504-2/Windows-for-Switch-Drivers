@@ -15,7 +15,7 @@ VOID SwifiPnpFailure(PVOID Context, NTSTATUS Reason)
 {
     SWIFI_DEVICE *D = Context;
     if (!InterlockedExchange(&D->Failing, 1)) {
-        SwifiReportIo(&D->Report, D->Hw.Transport.SawInterrupt, D->Hw.Transport.SawRing);
+        SwifiReportIo(&D->Report, &D->Hw.Transport, D->Hw.Chip.SharedFlags);
         SwifiReportStep(&D->Report, SwifiRuntimeFailure, Reason);
         SwifiDataRequestStop(D);
         WdfDeviceSetFailed(D->Hw.Device, WdfDeviceFailedNoRestart);

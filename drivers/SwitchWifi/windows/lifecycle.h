@@ -25,6 +25,7 @@ typedef struct SWIFI_HARDWARE {
     WDFDEVICE Device;
     KSPIN_LOCK ProtocolLock;
     WDFWORKITEM InitializeWork;
+    WDFTIMER ReportTimer;
     WDFDMAENABLER Dma;
     SWIFI_PCIE_RESOURCES Bus;
     SWIFI_CHIP Chip;

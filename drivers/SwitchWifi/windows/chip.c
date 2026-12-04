@@ -163,7 +163,7 @@ NTSTATUS SwifiChipMapAndDiscover(SWIFI_CHIP *C, SWIFI_PCIE_RESOURCES *Bus)
     C->Bus = Bus;
     C->BackplaneWindow = MAXULONG;
     C->RamBase = SWIFI_RAM_BASE;
-    if (!(READ_REGISTER_ULONG((PULONG)(Bus->Host + SWIFI_ROOT_OFFSET + 0x90)) & 0x20000000))
+    if (!SwifiRootLinkUp(Bus))
         return STATUS_DEVICE_NOT_READY;
     if (SwifiConfigRead(Bus, 0) != SWIFI_BCM_ID)
         return STATUS_DEVICE_DOES_NOT_EXIST;

@@ -53,7 +53,7 @@ static REPORT_WORK *ReportWork(void *p) {
 static unsigned writes, closes, failures;
 static bool update_during_write;
 static SWIFI_REPORT report;
-static WCHAR saved[512];
+static WCHAR saved[1024];
 static void KeAcquireSpinLock(KSPIN_LOCK *l, KIRQL *k) {
     assert(!*l);
     *l = 1;

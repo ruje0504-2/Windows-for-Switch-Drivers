@@ -30,38 +30,44 @@ if not args.build_only:
         subprocess.run([str(test)], check=True)
     # Compile the production Windows receive/join/indication bodies with a host
     # platform shim. SDK layout and the complete driver are cross-compiled below.
+    def bodies(source, signatures):
+        functions = []
+        for signature in signatures:
+            start = source.index(signature)
+            brace = source.index("{", start)
+            end, depth = brace + 1, 1
+            while depth:
+                depth += (source[end] == "{") - (source[end] == "}")
+                end += 1
+            functions.append(source[start:end])
+        return "\n\n".join(functions) + "\n"
+
+    def host_control(name, include, source):
+        (args.out / include).write_text(source)
+        exe = args.out / ("test-" + name)
+        subprocess.run(common + ["-g", "-O1", "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all", "-I" + str(args.out), *map(str, sources),
+            str(root / ("tests/test_" + name + ".c")), "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+
     station = (root / "windows/station_data.c").read_text()
-    receive_functions = []
-    for name in ("RecycleRx", "DropReady", "RxComplete", "SwifiDataBeginJoin", "SwifiDataLink", "AdvanceRx"):
-        start = station.index("VOID " + name + "(")
-        brace = station.index("{", start)
-        end, depth = brace + 1, 1
-        while depth:
-            depth += (station[end] == "{") - (station[end] == "}")
-            end += 1
-        receive_functions.append(station[start:end])
-    (args.out / "receive-path-under-test.inc").write_text("\n\n".join(receive_functions) + "\n")
-    receive_test = args.out / "test-receive-reconnect"
-    subprocess.run(common + ["-g", "-O1", "-fsanitize=address,undefined",
-        "-fno-sanitize-recover=all", "-I" + str(args.out), *map(str, sources),
-        str(root / "tests/test_receive_reconnect.c"), "-o", str(receive_test)], check=True)
-    subprocess.run([str(receive_test)], check=True)
+    rx = station[station.index("enum { RxRetryMs"):station.index("static EVT_WDF_TIMER RetryRx;")]
+    rx += bodies(station, ["VOID RecycleRx(", "VOID QuarantineRx(", "VOID RetryRx(",
+        "VOID DropReady(", "VOID RxComplete(", "swifi_result SwifiDataDispatch(",
+        "VOID SwifiDataBeginJoin(", "VOID SwifiDataLink(", "VOID AdvanceRx("])
+    host_control("receive_reconnect", "receive-path-under-test.inc", rx)
     join = (root / "windows/join.c").read_text()
-    join_functions = []
-    for signature in ("static NTSTATUS LinkIsDown(", "static VOID ConfirmLinkDown(", "static VOID JoinTimeout("):
-        start = join.index(signature)
-        brace = join.index("{", start)
-        end, depth = brace + 1, 1
-        while depth:
-            depth += (join[end] == "{") - (join[end] == "}")
-            end += 1
-        join_functions.append(join[start:end])
-    (args.out / "join-timeout-under-test.inc").write_text("\n\n".join(join_functions) + "\n")
-    join_test = args.out / "test-join-timeout"
-    subprocess.run(common + ["-g", "-O1", "-fsanitize=address,undefined",
-        "-fno-sanitize-recover=all", "-I" + str(args.out),
-        str(root / "tests/test_join_timeout.c"), "-o", str(join_test)], check=True)
-    subprocess.run([str(join_test)], check=True)
+    host_control("join_timeout", "join-timeout-under-test.inc", bodies(join, [
+        "static NTSTATUS LinkIsDown(", "static VOID ConfirmLinkDown(", "static VOID JoinTimeout("]))
+    transport = (root / "windows/transport.c").read_text()
+    resources = (root / "windows/resources.c").read_text()
+    irq = transport[transport.index("#define SWIFI_MAILBOX_STATUS"):transport.index("typedef struct")]
+    header = (root / "windows/transport.h").read_text()
+    irq_types = header[header.index("typedef struct SWIFI_WIN_TRANSPORT"):header.index("_IRQL_requires_")]
+    (args.out / "transport-types.inc").write_text(irq_types)
+    irq += resources[resources.index("ULONG SwifiAfiAcknowledge("):resources.index("NTSTATUS SwifiHoldEndpointReset(")]
+    irq += transport[transport.index("typedef enum { IrqNone"):transport.index("static NTSTATUS SwifiEnable(")]
+    host_control("transport", "transport-under-test.inc", irq)
     subprocess.run([sys.executable, root / "tests/test-report.py", "--cc", args.cc], check=True)
 kmdf = args.kmdf_include or args.wdk_include.parent / "wdf/kmdf/1.33"
 kernel_cc = Path(args.cc).with_name("clang-cl" + Path(args.cc).suffix)

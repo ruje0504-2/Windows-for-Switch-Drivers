@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "report.h"
+#include "transport.h"
 #include <ntstrsafe.h>
 
 typedef struct REPORT_WORK { WDFDEVICE Device; SWIFI_REPORT *Report; } REPORT_WORK;
@@ -33,11 +34,12 @@ static VOID WriteReport(WDFWORKITEM Work)
         R->Dirty = FALSE;
         SWIFI_REPORT_DATA D = R->Data;
         KeReleaseSpinLock(&R->Lock,Irql);
-        WCHAR Text[512];
+        WCHAR Text[1024];
         NTSTATUS Status = RtlStringCchPrintfW(Text, RTL_NUMBER_OF(Text),
             L"v=5 session=%u step=%u/%08X failure=%u/%08X scan=%u/%08X join=%u/%08X "
             L"keys=%u add=%u del=%u eth_pre=%u eth_unknown=%u native_clear=%u "
-            L"native_protected=%u meta=%u rssi=%u malformed=%u filter=%X/%u/%u/%08X hw=%u/%08X irq=%u ring=%u select=%X/%X/%u/%u/%u/%X path=%X credits=%u leave=%u/%08X",
+            L"native_protected=%u meta=%u rssi=%u malformed=%u filter=%X/%u/%u/%08X hw=%u/%08X irq=%u ring=%u select=%X/%X/%u/%u/%u/%X path=%X credits=%u leave=%u/%08X "
+            L"dpc_chain_max=%u dpc_yields=%u isr_nocause_max=%u rx_fw_err=%u SharedFlags=%08X",
             D.Session,D.Step,(ULONG)D.StepStatus,D.FailedStep,(ULONG)D.FailureStatus,
             D.Scans,(ULONG)D.ScanStatus,D.Attempts,(ULONG)D.JoinStatus,D.KeyMask,
             D.KeyInstalls,D.KeyRemovals,D.Count[SwifiRxEtherBeforeKey],D.Count[SwifiRxEtherUncertain],
@@ -46,7 +48,7 @@ static VOID WriteReport(WDFWORKITEM Work)
             D.FilterFlags,D.FilterCount,D.FilterMode,(ULONG)D.FilterStatus,D.HardwareStep,(ULONG)D.HardwareStatus,
             D.IrqSeen,D.RingSeen,D.Selection.Policy,D.Selection.Auth,D.Selection.Names,
             D.Selection.Offered,D.Selection.Accepted,D.Selection.Rejected,D.PacketPath,D.ReceiveCredits,
-            D.LeavePhase,(ULONG)D.LeaveStatus);
+            D.LeavePhase,(ULONG)D.LeaveStatus,D.ChainMax,D.Yields,D.NoCauseMax,D.RxFirmwareErrors,D.SharedFlags);
         if (NT_SUCCESS(Status)) {
             UNICODE_STRING Value;
             RtlInitUnicodeString(&Value, Text);
@@ -109,13 +111,21 @@ VOID SwifiReportStep(SWIFI_REPORT *R, SWIFI_BOOT_STEP Step, NTSTATUS Status)
     KeReleaseSpinLock(&R->Lock,Irql);
 }
 
-VOID SwifiReportIo(SWIFI_REPORT *R, LONG IrqSeen, LONG RingSeen)
+VOID SwifiReportIo(SWIFI_REPORT *R, const SWIFI_WIN_TRANSPORT *T, ULONG SharedFlags)
 {
     KIRQL Irql;
     KeAcquireSpinLock(&R->Lock, &Irql);
-    if (R->Data.IrqSeen != (ULONG)IrqSeen || R->Data.RingSeen != (ULONG)RingSeen) {
-        R->Data.IrqSeen = (ULONG)IrqSeen;
-        R->Data.RingSeen = (ULONG)RingSeen;
+    SWIFI_REPORT_DATA *D = &R->Data;
+    if (D->IrqSeen != (ULONG)T->SawInterrupt || D->RingSeen != (ULONG)T->SawRing ||
+        D->ChainMax != T->ChainMax || D->Yields != T->Yields || D->NoCauseMax != T->NoCauseMax ||
+        D->RxFirmwareErrors != T->RxFirmwareErrors || D->SharedFlags != SharedFlags) {
+        D->IrqSeen = (ULONG)T->SawInterrupt;
+        D->RingSeen = (ULONG)T->SawRing;
+        D->ChainMax = T->ChainMax;
+        D->Yields = T->Yields;
+        D->NoCauseMax = T->NoCauseMax;
+        D->RxFirmwareErrors = T->RxFirmwareErrors;
+        D->SharedFlags = SharedFlags;
         ScheduleLocked(R);
     }
     KeReleaseSpinLock(&R->Lock, Irql);

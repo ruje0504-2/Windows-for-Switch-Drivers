@@ -41,6 +41,7 @@ NTSTATUS SwifiMapBar(SWIFI_PCIE_RESOURCES *Bus, ULONG Address, ULONG Length,
  * Return the AFI reason code (0=no host reason, 6=legacy, 10=presence). */
 ULONG SwifiAfiAcknowledge(SWIFI_PCIE_RESOURCES *Bus, ULONG *Signature);
 VOID SwifiAfiInterruptMask(SWIFI_PCIE_RESOURCES *Bus, BOOLEAN Enable);
+BOOLEAN SwifiRootLinkUp(const SWIFI_PCIE_RESOURCES *Bus);
 
 /* Stop fallback after quiescing IRQs/callers: assert the Wi-Fi port's PERST
  * and confirm link-down before freeing DMA. Does not touch GPIO, Bluetooth,

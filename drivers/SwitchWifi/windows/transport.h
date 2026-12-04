@@ -10,7 +10,7 @@
 typedef struct SWIFI_WIN_INDEX {
     PVOID Address;
     UCHAR Width; /* 2/4-byte stride; the actual v5 counter is always 16-bit. */
-    BOOLEAN Mmio;
+    SWIFI_PCIE_RESOURCES *MmioBus; /* Non-NULL only for an endpoint TCM index. */
 } SWIFI_WIN_INDEX;
 
 typedef struct SWIFI_WIN_RING {
@@ -39,6 +39,7 @@ typedef struct SWIFI_WIN_CALLBACKS {
 struct SWIFI_WIN_TRANSPORT {
     WDFINTERRUPT Interrupt;
     WDFDPC Dpc;
+    WDFWORKITEM Kick;
     PKSPIN_LOCK DataLock; /* Device-lifetime lock shared with packet queues. */
     /* BAR0 pinned to the PCIe core before enabling interrupts. No window
      * changes until quiescence. Covers offsets 0x48, 0x4c, 0x140 and 0x144. */
@@ -55,6 +56,9 @@ struct SWIFI_WIN_TRANSPORT {
     volatile LONG Faulted;
     volatile LONG HostFault;
     volatile LONG SawInterrupt, SawRing; /* Per D0; software rearm probes are excluded. */
+    volatile ULONG ChainMax, Yields, NoCauseMax, RxFirmwareErrors;
+    ULONG Chain, NoCause;
+    BOOLEAN Servicing; /* Interrupt lock: one owner from mask through final rearm. */
     ULONG LastAfiCode;
     ULONG LastAfiSignature;
     UCHAR NextD2h;

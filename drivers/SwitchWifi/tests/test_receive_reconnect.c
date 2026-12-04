@@ -18,6 +18,9 @@ typedef uint8_t UCHAR, BOOLEAN, *PUCHAR;
 typedef uint16_t USHORT;
 typedef uint32_t ULONG;
 typedef size_t SIZE_T;
+typedef uint64_t ULONGLONG;
+typedef int64_t LONGLONG;
+typedef void *WDFTIMER, *WDFDEVICE;
 typedef unsigned KIRQL;
 #define TRUE 1
 #define FALSE 0
@@ -47,10 +50,11 @@ typedef struct SWIFI_RX_BUFFER {
     BOOLEAN KeyInFlight;
     USHORT Offset, Length;
     BOOLEAN Protected, DerivedClear;
-    enum { SwifiRxFree, SwifiRxPosted, SwifiRxReady } State;
+    ULONGLONG RetryAt;
+    enum { SwifiRxFree, SwifiRxPosted, SwifiRxReady, SwifiRxQuarantined } State;
 } SWIFI_RX_BUFFER;
 typedef struct { ULONG Counts[4]; } SWIFI_REPORT;
-typedef struct { int ProtocolLock; } SWIFI_HARDWARE;
+typedef struct { int ProtocolLock; struct { ULONG Ready, RxFirmwareErrors; } Transport; } SWIFI_HARDWARE;
 typedef struct { SIZE_T Offset, ValidLength, Capacity; } NET_FRAGMENT;
 typedef struct {
     int Ignore; ULONG FragmentIndex, FragmentCount;
@@ -70,7 +74,9 @@ typedef struct SWIFI_STATION_DATA {
     swifi_eapol_tx KeyTx;
     struct { UCHAR *Memory; } RxMemory;
     SWIFI_RX_BUFFER Rx[POOL];
-    LIST_ENTRY FreeRx, ReadyRx;
+    LIST_ENTRY FreeRx, ReadyRx, RetryRx;
+    WDFTIMER RetryTimer;
+    ULONG RxErrorRun;
     ULONG Epoch, KeyEpoch, TxProgress, RxDrops, PacketPath;
     uint64_t NextLinkCheck;
     USHORT Sequence;
@@ -109,6 +115,14 @@ static NET_FRAGMENT *NetRingGetFragmentAtIndex(NET_RING *r, ULONG i) { assert(i<
 static FRAGMENT_VA *NetExtensionGetFragmentVirtualAddress(NET_EXTENSION *e, ULONG i) { assert(i<2); return &e->Slots[i]; }
 static ULONG NetRingIncrementIndex(NET_RING *r, ULONG i) { (void)r; return (i+1)%2; }
 
+static ULONGLONG now;
+static LONGLONG due;
+static ULONGLONG KeQueryInterruptTime(void) { return now; }
+#define WDF_REL_TIMEOUT_IN_MS(ms) (-(LONGLONG)(ms) * 10000)
+#define WdfTimerGetParentObject(t) (t)
+#define SwifiDeviceContext(d) ((SWIFI_DEVICE *)(d))
+static void WdfTimerStart(WDFTIMER t, LONGLONG n) { assert(t && n < 0); due = n; }
+
 #include "receive-path-under-test.inc"
 
 static SWIFI_DEVICE device;
@@ -145,6 +159,45 @@ static void join(void)
 {
     SwifiDataBeginJoin(&device,peer,TRUE,TRUE);
     SwifiDataLink(&device,peer,TRUE,FALSE,FALSE);
+}
+
+static uint8_t posted_id[4];
+static swifi_result post(void *c, uint16_t ring, const uint8_t *item, size_t bytes)
+{
+    (void)c; assert(ring == SWIFI_RXPOST_RING && bytes == SWIFI_RXPOST_ITEM_SIZE);
+    memcpy(posted_id, item + 4, 4); return SWIFI_OK;
+}
+static void unused_tx(void *c, const swifi_packet_completion *p) { (void)c; (void)p; assert(0); }
+static void unused_flow(void *c, uint16_t r, swifi_flow_state s, int16_t e)
+{ (void)c; (void)r; (void)s; (void)e; assert(0); }
+static void quarantine(void)
+{
+    SWIFI_STATION_DATA *d = &device.Data;
+    const swifi_data_ops ops = {post, unused_tx, RxComplete, unused_flow};
+    swifi_packet_slot tx, rx; swifi_flow flow;
+    SWIFI_RX_BUFFER *s = &d->Rx[0];
+    assert(swifi_data_init(&d->Core, &ops, d, &flow, 1, &tx, 1, &rx, 1, 0) == SWIFI_OK);
+    InitializeListHead(&d->FreeRx); InitializeListHead(&d->RetryRx);
+    d->RetryTimer = &device; device.Hw.Transport.Ready = 1;
+    d->Joining = d->Associated = FALSE;
+    RecycleRx(d, s);
+    for (unsigned i = 0; i < 258; ++i) {
+        uint8_t wire[32] = {0x12};
+        assert(RemoveHeadList(&d->FreeRx) == &s->Link);
+        assert(swifi_data_post_rx(&d->Core, 0x80000000u, SWIFI_PACKET_SIZE, s) == SWIFI_OK);
+        s->State = SwifiRxPosted;
+        memcpy(wire+4, posted_id, 4);
+        wire[8] = i == 1 ? 0 : 1;
+        wire[14] = 14;
+        swifi_result result = SwifiDataDispatch(&device, wire, sizeof(wire));
+        assert(result == (i == 257 ? SWIFI_PROTOCOL_ERROR : SWIFI_OK));
+        if (i == 1) { assert(!d->RxErrorRun); continue; }
+        assert(IsListEmpty(&d->FreeRx) && s->State == SwifiRxQuarantined && due == -200000);
+        now += 199999; RetryRx(&device); assert(IsListEmpty(&d->FreeRx));
+        ++now; RetryRx(&device);
+        assert(IsListEmpty(&d->FreeRx) == (i == 257));
+    }
+    assert(d->RxErrorRun == 256 && device.Hw.Transport.RxFirmwareErrors == 257);
 }
 
 int main(void)
@@ -193,6 +246,7 @@ int main(void)
         d->Pairwise=d->Group=TRUE; ++d->KeyEpoch;
     }
     assert(!device.Report.Counts[SwifiRxEtherUncertain]);
+    quarantine();
     puts("PASS: actual RX/join/indication source, retained RXPOST buffers across reconnects, bridged EAPOL and queued-key boundaries; host only");
     return 0;
 }
