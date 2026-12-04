@@ -3,6 +3,9 @@
 #define SWITCH_SENSOR_STATUS_H
 
 #define IOCTL_SWSENS_GET  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x820, METHOD_BUFFERED, FILE_READ_ACCESS)   /* 0x00226080 */
+/* SIO UART only. Read through the existing SwitchSensor device handle. */
+#define IOCTL_SWSIO_GET_RX_STATS CTL_CODE(FILE_DEVICE_UNKNOWN,0x821,METHOD_BUFFERED,FILE_READ_ACCESS)
+typedef struct { ULONG Version, HandledInterrupts, RxLostBatches; } SWSIO_RX_STATS;
 #define SENS_ALS_VALID    1u
 #define SENS_IMU_VALID    2u
 

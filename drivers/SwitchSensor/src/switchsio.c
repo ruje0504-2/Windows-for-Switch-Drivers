@@ -9,7 +9,7 @@
 #include "sio_protocol.h"
 
 enum { Data = 0, Ier, Fifo, Lcr, Mcr, Lsr, Msr, Scratch, Irda };
-enum { RxCapacity = 1024, PollMs = 8, ResponseMs = 300 };
+enum { RxCapacity = 1024, ResponseMs = 300, HidDepth = 64 };
 #define MS_TO_100NS(ms) ((ULONGLONG)(ms) * 10000)
 
 static UCHAR InputDescriptor[] = {
@@ -68,6 +68,14 @@ typedef struct {
     SIO_POINTER_STATE Pointer;
     UCHAR MouseButtons;  /* last state accepted by VHF */
     ULONG ReportedState;
+    volatile LONG RxLosses, IrqCount;
+    volatile LONG ReadCredit, IdleArmed;
+    /* PASSIVE timer owns the submission FIFO; Stop joins it before Neutral. */
+    struct { UCHAR size, data[sizeof(PAD_REPORT)]; } HidReports[HidDepth];
+    ULONG HidHead, HidCount;
+    SIO_PAD Observed;
+    BOOLEAN ObservedHome, HaveInput;
+    ULONGLONG LastInputChange;
 } SIO_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SIO_DEVICE, SioDevice)
 
@@ -153,10 +161,56 @@ static VOID SampleHome(SIO_DEVICE *D)
         D->HomeDown = !(Pins & 1);
 }
 
+/* In driver-buffered VHF mode each callback grants exactly one submission.
+ * An outstanding credit counts conservatively as HID read demand, also when
+ * HIDClass or a system HID client owns the read. No process enumeration. */
+static EVT_VHF_READY_FOR_NEXT_READ_REPORT ReadReady;
+static VOID ReadReady(PVOID context)
+{
+    SIO_DEVICE *d = context;
+    KIRQL irql;
+    InterlockedExchange(&d->ReadCredit,1);
+    KeAcquireSpinLock(&d->TimerLock,&irql);
+    if (d->Running && d->IdleArmed) WdfTimerStart(d->Timer,WDF_REL_TIMEOUT_IN_MS(1));
+    KeReleaseSpinLock(&d->TimerLock,irql);
+}
+
+static VOID DrainHid(SIO_DEVICE *d)
+{
+    while (d->HidCount && d->Vhf && InterlockedCompareExchange(&d->ReadCredit,0,1)) {
+        ULONG i = d->HidHead;
+        HID_XFER_PACKET x = {0};
+        x.reportBuffer = d->HidReports[i].data;
+        x.reportBufferLen = d->HidReports[i].size;
+        x.reportId = x.reportBuffer[0];
+        if (!NT_SUCCESS(VhfReadReportSubmit(d->Vhf,&x))) {
+            /* Keep the current report until VHF grants its next credit. */
+            break;
+        }
+        d->HidHead = (i+1) % HidDepth;
+        --d->HidCount;
+    }
+}
+
+static NTSTATUS QueueHid(SIO_DEVICE *d, const HID_XFER_PACKET *x)
+{
+    DrainHid(d);
+    if (d->HidCount == HidDepth) return STATUS_DEVICE_BUSY;
+    ULONG i = (d->HidHead + d->HidCount) % HidDepth;
+    if (x->reportBufferLen > sizeof(d->HidReports[i].data)) return STATUS_INVALID_BUFFER_SIZE;
+    d->HidReports[i].size = (UCHAR)x->reportBufferLen;
+    RtlCopyMemory(d->HidReports[i].data,x->reportBuffer,x->reportBufferLen);
+    ++d->HidCount;
+    DrainHid(d);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS StartHid(SIO_DEVICE *D)
 {
     VHF_CONFIG C;
     VHF_CONFIG_INIT(&C, WdfDeviceWdmGetDeviceObject(D->Device), sizeof(InputDescriptor), InputDescriptor);
+    C.VhfClientContext = D;
+    C.EvtVhfReadyForNextReadReport = ReadReady;
     NTSTATUS Status = VhfCreate(&C, &D->Vhf);
     if (NT_SUCCESS(Status)) {
         Status = VhfStart(D->Vhf);
@@ -181,7 +235,7 @@ static VOID SubmitPad(SIO_DEVICE *D, const SIO_PAD *Pad)
     Xfer.reportId = Report.Id;
     Xfer.reportBuffer = (PUCHAR)&Report;
     Xfer.reportBufferLen = sizeof(Report);
-    if (NT_SUCCESS(VhfReadReportSubmit(D->Vhf, &Xfer))) {
+    if (NT_SUCCESS(QueueHid(D, &Xfer))) {
         D->LastPad = Report;
         D->Delivered = TRUE;
     }
@@ -195,7 +249,7 @@ static VOID SendMouseReport(SIO_DEVICE *D, SIO_MOUSE_REPORT *Report)
     xfer.reportId = Report->id;
     xfer.reportBuffer = (PUCHAR)Report;
     xfer.reportBufferLen = sizeof(*Report);
-    if (NT_SUCCESS(VhfReadReportSubmit(D->Vhf, &xfer)))
+    if (NT_SUCCESS(QueueHid(D, &xfer)))
         D->MouseButtons = Report->buttons;
 }
 
@@ -207,7 +261,7 @@ static VOID SubmitKeyboard(SIO_DEVICE *D)
         xfer.reportId = report.id;
         xfer.reportBuffer = (PUCHAR)&report;
         xfer.reportBufferLen = sizeof(report);
-        if (!NT_SUCCESS(VhfReadReportSubmit(D->Vhf, &xfer))) return;
+        if (!NT_SUCCESS(QueueHid(D, &xfer))) return;
         SioKeyboardReportAccepted(&D->Pointer);
     }
 }
@@ -233,6 +287,7 @@ static VOID SubmitDesktop(SIO_DEVICE *D, const SIO_PAD *Pad, ULONGLONG Now)
 static VOID Neutral(SIO_DEVICE *D)
 {
     const SIO_PAD Pad = {0, SioNeutralHat, 0, {0,0,0,0}};
+    D->HaveInput = FALSE;
     D->HomeDown = FALSE;
     SIO_MOUSE_REPORT mouse = {2, 0, 0, 0, 0, 0};
     D->LastMouseTime = 0;
@@ -271,6 +326,13 @@ static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
         SampleHome(D);
         SubmitPad(D, &Pad);
     }
+    if (!D->HaveInput || !RtlEqualMemory(&Pad,&D->Observed,sizeof(Pad)) ||
+        D->ObservedHome != D->HomeDown) {
+        D->LastInputChange = Now;
+        D->Observed = Pad;
+        D->ObservedHome = D->HomeDown;
+        D->HaveInput = TRUE;
+    }
     if (Motion.count) {
         WdfSpinLockAcquire(D->SnapshotLock);
         D->Sensor.Flags = SENS_IMU_VALID;
@@ -286,22 +348,47 @@ static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
     }
 }
 
+/* The ISR owns RxLost until the passive parser discards the damaged batch. */
+static VOID MarkRxLost(SIO_DEVICE *d)
+{
+    if (!d->RxLost) {
+        d->RxLost = TRUE;
+        InterlockedIncrement(&d->RxLosses);
+    }
+}
+
 static BOOLEAN Receive(WDFINTERRUPT Interrupt, ULONG Message)
 {
     SIO_DEVICE *D = SioDevice(WdfInterruptGetDevice(Interrupt));
     UNREFERENCED_PARAMETER(Message);
     if (!D->Powered || (ReadReg(D, Fifo) & 1)) return FALSE;
+    InterlockedIncrement(&D->IrqCount);
     for (ULONG i = 0; i < 128; ++i) {
         ULONG Status = ReadReg(D, Lsr);
-        if (Status & 0x1E) D->RxLost = TRUE;
+        if (Status & 0x1E) MarkRxLost(D);
         if (!(Status & 1)) break;
         UCHAR Byte = (UCHAR)ReadReg(D, Data);
         if (D->RxCount < RxCapacity) {
             D->Rx[(D->RxHead + D->RxCount) % RxCapacity] = Byte;
             ++D->RxCount;
-        } else D->RxLost = TRUE;
+        } else MarkRxLost(D);
     }
+    /* An idle command reply can carry the first new input. Wake the passive
+     * parser once for that burst instead of waiting out the 40 ms period. */
+    if (D->RxCount >= SioHeaderBytes && InterlockedExchange(&D->IdleArmed,0))
+        (VOID)WdfInterruptQueueDpcForIsr(Interrupt);
     return TRUE;
+}
+
+static EVT_WDF_INTERRUPT_DPC WakePoll;
+static VOID WakePoll(WDFINTERRUPT interrupt,WDFOBJECT device)
+{
+    SIO_DEVICE *d=SioDevice((WDFDEVICE)device);
+    KIRQL irql;
+    UNREFERENCED_PARAMETER(interrupt);
+    KeAcquireSpinLock(&d->TimerLock,&irql);
+    if (d->Running) WdfTimerStart(d->Timer,WDF_REL_TIMEOUT_IN_MS(1));
+    KeReleaseSpinLock(&d->TimerLock,irql);
 }
 
 static NTSTATUS Enable(WDFINTERRUPT Interrupt, WDFDEVICE Device)
@@ -328,6 +415,7 @@ static VOID Poll(WDFTIMER Timer)
     for (ULONG Batch = 0; Batch < RxCapacity / sizeof(Bytes); ++Batch) {
         WdfInterruptAcquireLock(D->Interrupt);
         if (D->RxLost) {
+            D->LastInputChange = Now;
             D->RxLost = FALSE;
             D->RxCount = D->RxHead = 0;
             D->Stream.used = 0;
@@ -353,15 +441,25 @@ static VOID Poll(WDFTIMER Timer)
                (D->MouseButtons || D->Pointer.sentArrows || D->Pointer.osk == SioOskRelease)) {
         Neutral(D); /* Retry a release that VHF could not accept before the link went down. */
     }
+    DrainHid(D);
+    ULONG interval = D->HaveInput ? SioPollInterval(&D->Observed,D->HomeDown,
+        D->ReadCredit != 0, (Now-D->LastInputChange)/10000ULL) : SioFastMs;
+    if (D->Stream.used) interval = SioFastMs;
+    if (D->Command == SioInput && D->NextSend > Now + MS_TO_100NS(interval))
+        D->NextSend = Now + MS_TO_100NS(interval);
     if (Now >= D->NextSend && (ReadReg(D, Lsr) & 0x20)) {
         UCHAR Command[SioHeaderBytes];
         SioCommand(D->Command, Command);
         for (ULONG i = 0; i < sizeof(Command); ++i) WriteReg(D, Data, Command[i]);
-        D->NextSend = Now + MS_TO_100NS(D->Command == SioInput ? PollMs : 100);
+        D->NextSend = Now + MS_TO_100NS(D->Command == SioInput ? interval : 100);
     }
     KIRQL Irql;
     KeAcquireSpinLock(&D->TimerLock, &Irql);
-    if (D->Running) WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(D->Command == SioInput ? PollMs : 25));
+    if (D->Running) {
+        InterlockedExchange(&D->IdleArmed,D->Command == SioInput && interval == SioIdleMs);
+        if (D->ReadCredit && D->IdleArmed) { InterlockedExchange(&D->IdleArmed,0); interval = SioFastMs; }
+        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(D->Command == SioInput ? interval : 25));
+    }
     KeReleaseSpinLock(&D->TimerLock, Irql);
 }
 
@@ -381,10 +479,11 @@ static NTSTATUS EnterD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     WriteReg(D, Ier, 0);
     WriteReg(D, Lcr, 3); /* 16 MHz / 16, 8N1 */
     WriteReg(D, Irda, 0);
-    WriteReg(D, Fifo, 0x47); /* clear both FIFOs, four-byte RX trigger */
+    WriteReg(D, Fifo, SioRxFcr); /* 0xC7: clear both FIFOs, 16-byte RX trigger */
     WriteReg(D, Mcr, 0x62); /* RTS, hardware CTS/RTS */
     D->Stream.used = 0;
     D->RxHead = D->RxCount = 0;
+    D->HaveInput = FALSE;
     D->RxLost = D->Delivered = D->HomeDown = FALSE;
     D->Command = SioInit;
     D->LastReply = D->NextSend = D->NextVhf = D->LastMouseTime = 0;
@@ -416,6 +515,8 @@ static NTSTATUS Stop(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     D->Running = FALSE;
     KeReleaseSpinLock(&D->TimerLock, Irql);
     WdfTimerStop(D->Timer, TRUE);
+    /* Pending releases precede the neutral reports even when VHF has not
+     * supplied its next read yet. Never drop a queued key/button release. */
     Neutral(D);
     return STATUS_SUCCESS;
 }
@@ -433,6 +534,8 @@ static NTSTATUS Release(WDFDEVICE Device, WDFCMRESLIST Translated)
     SIO_DEVICE *D = SioDevice(Device);
     UNREFERENCED_PARAMETER(Translated);
     if (D->Vhf) { VhfDelete(D->Vhf, TRUE); D->Vhf = NULL; }
+    D->HidHead = D->HidCount = 0;
+    InterlockedExchange(&D->ReadCredit,0);
     if (D->Home) { WdfObjectDelete(D->Home); D->Home = NULL; }
     if (D->Uart) { MmUnmapIoSpace((PVOID)D->Uart, 0x40); D->Uart = NULL; }
     return STATUS_SUCCESS;
@@ -472,6 +575,18 @@ static VOID ReadSensor(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, siz
     SIO_DEVICE *D = SioDevice(WdfIoQueueGetDevice(Queue));
     UNREFERENCED_PARAMETER(OutLength);
     UNREFERENCED_PARAMETER(InLength);
+    if (Code == IOCTL_SWSIO_GET_RX_STATS) {
+        /* Version, handled UART IRQs, discarded RX batches. Read-only, no UART I/O. */
+        SWSIO_RX_STATS *out;
+        NTSTATUS status = WdfRequestRetrieveOutputBuffer(Request,sizeof(*out),(PVOID *)&out,NULL);
+        if (NT_SUCCESS(status)) {
+            out->Version = 1;
+            out->HandledInterrupts = (ULONG)InterlockedCompareExchange(&D->IrqCount,0,0);
+            out->RxLostBatches = (ULONG)InterlockedCompareExchange(&D->RxLosses,0,0);
+        }
+        WdfRequestCompleteWithInformation(Request,status,NT_SUCCESS(status) ? sizeof(*out) : 0);
+        return;
+    }
     SwSensReturnStatus(Request, Code, D->SnapshotLock, &D->Sensor);
 }
 
@@ -506,7 +621,7 @@ static NTSTATUS Add(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     A.ParentObject = Device;
     Status = WdfSpinLockCreate(&A, &D->SnapshotLock);
     if (!NT_SUCCESS(Status)) return Status;
-    WDF_INTERRUPT_CONFIG_INIT(&Irq, Receive, NULL);
+    WDF_INTERRUPT_CONFIG_INIT(&Irq, Receive, WakePoll);
     Irq.EvtInterruptEnable = Enable;
     Irq.EvtInterruptDisable = Disable;
     Status = WdfInterruptCreate(Device, &Irq, WDF_NO_OBJECT_ATTRIBUTES, &D->Interrupt);

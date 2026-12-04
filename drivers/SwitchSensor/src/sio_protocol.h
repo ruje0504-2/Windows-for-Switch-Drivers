@@ -112,6 +112,18 @@ static inline int16_t SioAxis(int raw)
     return (int16_t)(delta * 32767 / 1024);
 }
 
+enum { SioFastMs = 8, SioIdleMs = 40, SioRxFcr = 0xC7 };
+static inline unsigned SioPollInterval(const SIO_PAD *pad, int home, int reader, uint64_t idle_ms)
+{
+    if (reader || home || pad->buttons || pad->dpad || pad->hat != SioNeutralHat || idle_ms < 500)
+        return SioFastMs;
+    /* Allow a stable offset inside the existing pointer dead zone. Any
+     * raw HID change resets idle_ms in Frame, including a one-count move. */
+    for (unsigned i=0; i<4; ++i)
+        if (pad->axis[i] < -3500 || pad->axis[i] > 3500) return SioFastMs;
+    return SioIdleMs;
+}
+
 static inline int SioSigned16(const uint8_t *p)
 {
     int word = p[0] | ((int)p[1] << 8);

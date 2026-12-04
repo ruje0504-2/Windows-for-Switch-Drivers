@@ -26,6 +26,8 @@ typedef bool BOOLEAN;
 typedef uint8_t UCHAR, *PUCHAR;
 typedef uint16_t USHORT;
 typedef uint32_t ULONG, *PULONG;
+typedef uint64_t ULONGLONG;
+#include "transaction_stats.h"
 typedef int32_t LONG;
 typedef int32_t NTSTATUS;
 typedef size_t SIZE_T;
@@ -94,6 +96,8 @@ typedef struct {
 
 typedef struct _TEGRA_I2C_DEVICE {
     volatile UCHAR *Base;
+    UCHAR Bounce[I2C_MAX_TRANSFER];
+    TEGRA_I2C_STATS Stats;
     ULONG Length;
     PVOID SdGate;
     PVOID SdGateHandle;
@@ -169,6 +173,12 @@ static void KeStallExecutionProcessor(ULONG us) {
         bus.stalls[bus.stall_count++] = us;
     }
     bus.total_stall_us += us;
+}
+
+static ULONG arbitration_delays(ULONG values[4]) {
+    ULONG n=0;
+    for(ULONG i=0;i<bus.stall_count;i++) if(bus.stalls[i]>=50 && n<4) values[n++]=bus.stalls[i];
+    return n;
 }
 
 static ULONG RdReg(PTEGRA_I2C_DEVICE Dev, ULONG Off) {
@@ -252,10 +262,6 @@ static VOID TegraI2cTraceErrors(PTEGRA_I2C_DEVICE Dev) {
 
 static NTSTATUS TegraI2c5Acquire(PVOID gate) { (void)gate; ++bus.gate_acqs; return STATUS_SUCCESS; }
 static VOID TegraI2c5Release(PVOID gate) { (void)gate; ++bus.gate_rels; }
-static PVOID ExAllocatePool2(ULONG flags, SIZE_T len, ULONG tag) {
-    (void)flags; (void)tag; return calloc(1, len);
-}
-static VOID ExFreePoolWithTag(PVOID p, ULONG tag) { (void)tag; free(p); }
 static VOID SpbRequestGetTransferParameters(SPBREQUEST req, ULONG idx, SPB_TRANSFER_DESCRIPTOR *desc, PMDL *mdl) {
     assert(idx < req->count);
     desc->Direction = req->xfers[idx].dir;
@@ -269,6 +275,8 @@ static VOID SpbRequestComplete(SPBREQUEST req, NTSTATUS status) { req->status = 
 
 tests = r'''
 int main(void) {
+    assert(TegraI2cInitialDelay(1,400000)==18 && TegraI2cInitialDelay(1,100000)==50);
+    assert(TegraI2cInitialDelay(4096,100000)==50 && !TegraI2cInitialDelay(10,0));
     TEGRA_I2C_DEVICE dev;
     TEGRA_I2C_TARGET tgt = {.Address = 0x33, .Speed = 400000};
     UCHAR reg = 0x23, val = 0;
@@ -291,7 +299,10 @@ int main(void) {
     assert(val == 0x6Eu); /* Proves full sequence replayed reg 0x23 instead of reading DFLL's 0x26! */
     assert(bus.bus_clears == 0);
     assert(dev.Errors == 0 && dev.ArbLostRetries == 2 && bus.traced_arb_retries == 2);
-    assert(bus.stall_count == 2 && bus.stalls[0] == 50u && bus.stalls[1] == 100u);
+    ULONG arb[4]={0};
+    assert(arbitration_delays(arb)==2 && arb[0]==50 && arb[1]==100);
+    assert(dev.Stats.Requests==1 && dev.Stats.Packets==5 && dev.Stats.ReadBytes==1 && dev.Stats.WriteBytes==2);
+    assert(bus.stalls[bus.stall_count-1]==18);
     assert(bus.gate_acqs == 1 && bus.gate_rels == 1);
 
     /* 2. Exhausting all 1 + I2C5_ARB_MAX_RETRIES attempts on I2C5 returns
@@ -310,8 +321,7 @@ int main(void) {
     assert(bus.bus_clears == 0);
     assert(dev.Errors == 1 && dev.ArbLostRetries == 4 &&
            dev.LastError == (INT_ARB_LOST | INT_PACKET_DONE) && dev.LastAddress == 0x33);
-    assert(bus.stall_count == 4 && bus.stalls[0] == 50u && bus.stalls[1] == 100u &&
-           bus.stalls[2] == 150u && bus.stalls[3] == 200u);
+    assert(arbitration_delays(arb)==4 && arb[0]==50 && arb[1]==100 && arb[2]==150 && arb[3]==200);
 
     /* 3. Single-master bus (I2C1 0x7000c000): INT_ARB_LOST means stuck slave,
      *    so it does NOT retry and immediately performs BusClear recovery. */
@@ -479,6 +489,7 @@ extracted = '\n\n'.join([
     definition('static BOOLEAN TegraI2cLoadConfig('),
     definition('static BOOLEAN TegraI2cResetFifos('),
     definition('static VOID TegraI2cBusClear('),
+    definition('static ULONG TegraI2cInitialDelay('),
     definition('static NTSTATUS TegraI2cTransfer('),
     definition('static NTSTATUS TegraI2cMdlCopy('),
     definition('static BOOLEAN TegraI2cIsSafeI2c5Retry('),
@@ -493,6 +504,6 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = root / 'arb_lost'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-O1', '-g',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
-                    '-Wall', '-Wextra', '-Werror', str(case), '-o', str(exe)], check=True)
+                    '-Wall', '-Wextra', '-Werror', '-I', str(Path(__file__).resolve().parents[1]/'src'), str(case), '-o', str(exe)], check=True)
     subprocess.run([exe], check=True)
 print('PASS: Tegra210I2c I2C5 DFLL multi-master INT_ARB_LOST FIFO flush, backoff, full-sequence replay and 0-BusClear verification')
