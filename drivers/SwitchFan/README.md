@@ -2,12 +2,13 @@
 
 ## SwitchFan 1.0.0.38 on Switch Lite
 
-On December 4, 2026, boot `158238` loaded `oem29.inf` with Code 0. The
-owner retained 1.0.0.38. The loaded SYS, DriverStore copy and System32 copy
+On December 4, 2026, Windows bound `oem29.inf` and the fan controller
+started with Code 0 on boot `158238`. The owner retained 1.0.0.38.
+The loaded SYS, DriverStore copy and System32 copy
 matched SHA-256 `12395373b694b984d6fdd48a8e6768132e583ed7fb6cdc2f86005a402a772763`.
 The read-only EMC query returned flags `0x36F` and a valid 1600 MHz reading.
-The driver diagnostics also recorded 2500 MHz. Pacecar's snapshot read
-1600 MHz with `ramSampleAgeMs = 0`. [Desktop measurements](../../docs/hdh001/dvfs-tray.md#pacecar-on-boot-158238)
+The registry diagnostic `RamActualKhz` also recorded 2500000 (2500 MHz).
+Pacecar's snapshot read 1600 MHz with `ramSampleAgeMs = 0`. [Desktop measurements](../../docs/hdh001/dvfs-tray.md#pacecar-on-boot-158238)
 
 `IOCTL_SWFAN_GET_EMC_STATUS` reports `SampleAgeMs = 0` for a valid
 event-driven EMC rate so older HUDs can display RAM during steady clocks.
@@ -16,11 +17,19 @@ An invalid cache clears the runtime rate and its validity flags. The driver
 keeps the hardware timestamp and the existing on-demand refresh cadence.
 The steady-state one-shot timer stays disarmed. The change adds no polling.
 
+The driver provides GPU Pattern C notifications and drains outstanding work on shutdown. Thermal sampling remains active.
+
+| Function | Current behavior |
+|---|---|
+| CPU/GPU modes | Seven captured Noble profiles; real DFLL/GPCCLK readbacks, thermal bounds and failed-transition handling |
+| RAM | ACTMON demand and CPU/display floors select among the trained 204/1331.2/1600/2500 MHz points. The EMC IOCTL reports age 0 ms while the event-driven rate is valid. |
+| Fan | Independent Console / Handheld / Cool; first-use default Handheld; app restores last confirmed selection |
+| Thermal input | Maximum TMP451 SoC/board temperature; continuous smoothing; retained CPU cooling floor and full PWM on sensor loss / raw80°C emergency |
+| Persistence | Power and fan selections are independently saved after confirmation; normal reboot/logon restores them |
+
 ## Earlier hardware results
 
 **SwitchFan 1.0.0.37** loaded with Code 0 on Stage 1 v2 boot `156489`. The reported EMC target and actual rate matched at 2500 MHz around the capture and 1600 MHz at handoff. Handheld mode was active, with no reported EMC or ACTMON errors. The owner later observed that Pacecar's RAM readout could go stale at steady clocks. Stage 2A ended before the paired GPU WAIT and idle-poll measurements. [Stage 1 hardware identity](../../docs/hdh001/README.md#stage-1-v2-platform-drivers)
-
-The driver provides GPU Pattern C notifications and drains outstanding work on shutdown. Thermal sampling remains active.
 
 The November 15 owner test used Fan33/Core7/Battery14.
 Fan33 adds Noble ACTMON watermark interrupts and the actual Lite CPU→EMC
@@ -28,14 +37,6 @@ bandwidth-floor table. Native readiness confirmed handled IRQs, completed EMC
 transitions and zero EMC/ACTMON/QoS errors. Workload duration and exhaustive
 frequency coverage were not reported; no such stress acceptance is claimed.
 [Current profiles, tool behavior and acceptance table](../../docs/hdh001/dvfs-tray.md).
-
-| Function | Current behavior |
-|---|---|
-| CPU/GPU modes | Seven captured Noble profiles; real DFLL/GPCCLK readbacks, thermal bounds and failed-transition handling |
-| RAM | ACTMON interrupt demand, CPU/display floors, 204 MHz minimum and BPMP-trained 204/1331.2/1600/2500 MHz points |
-| Fan | Independent Console / Handheld / Cool; first-use default Handheld; app restores last confirmed selection |
-| Thermal input | Maximum TMP451 SoC/board temperature; continuous smoothing; retained CPU cooling floor and full PWM on sensor loss / raw80°C emergency |
-| Persistence | Power and fan selections are independently saved after confirmation; normal reboot/logon restores them |
 
 The new curve data is from the same-machine Noble DT, with Linux continuous
 thermal-governor math adapted under its original GPL notices. Linux's skin
@@ -90,5 +91,5 @@ The optional GPU PMIC bridge is maintained only in
 [mesa-switch-woa](https://github.com/ruje0504-2/mesa-switch-woa/tree/tgd3d-vulkan/tegra-x1-wddm/integration/switch-lite/windows/SwitchFan).
 The local `src/t214/gpu_pmic.h` adds event delivery around the shared implementation.
 Use `mesa-switch-woa/tegra-x1-wddm` as the include root for GPU-enabled builds
-and host tests. The 1.0.0.37 cross-build and host tests used the Pattern C
+and host tests. The 1.0.0.37 and 1.0.0.38 cross-builds and host tests used the Pattern C
 headers from paired revision `b1560299665f21cc030f2d9a96ef441d8462d659`.

@@ -53,29 +53,28 @@ Copy-Item "$sd/winarm/generated/winarm-target.h" "$sd/src/"
 
 For WinPE deployment, use the matching R3 BL33, generated startnet.cmd and the signed test package. Verify the final SYS and INF against their catalog using a test certificate valid at the firmware's cold-start clock. The hardware build and test steps are in the [R3 source tree](https://github.com/ruje0504-2/winx/tree/b44da7475fb281d6e4390d976f8f8e0098154d87/docs/hdh001-winarm-r3). One HDH-001 verified the 4 KiB receipt file after shutdown and a second boot. [Hardware report](https://github.com/steck0714/winx/issues/5)
 
-### Switch Lite 0.5.1.12 hardware and promotion candidate
-
-The December 4, 2026 bounded WINARM package is the candidate for the
-independent nvtsdhc hardware window after Stage 1 and Stage 2. Its Lite INF,
-PE FileVersion and ProductVersion are 0.5.1.12. Both v2 dump receipts carry
-DriverVer 0x0005010C. The development package keeps PMC stage scratch disabled.
-
-The installed, selected normal-storage baseline is 0.5.1.11. Before changing
-the boot driver, export the actual bound baseline package, match its full
-hashes to the November 27 board receipt, and retain an offline recovery path.
-Test 0.5.1.12 on its own full boot with hibernation disabled. Record the boot
-ID, SD controller Code 0, bound INF/version, both SYS hashes and the current
-Runtime/LastPrepare receipts. Exercise ordinary WINARM file write, flush,
-readback and hash comparison before the controlled crash-dump test.
-
-For the dump trial, record elapsed time, reboot evidence and any new dump
-from that boot. Open the new dump with a debugger and check its bugcheck
-before recording capture success. Record a bounded failure separately, and
-retain any unexplained reboot or missing dump as an open fault. Submit the
-hardware receipts for the formal baseline decision. Use the accepted
-0.5.1.11 package and verify the restored SYS hash if recovery is required.
-
 ### Switch Lite runtime baseline
+
+On December 4, 2026, the owner retained **nvtsdhc Lite 0.5.1.12** for SD boot
+and normal WINARM I/O on HDH-001. Windows bound `oem30.inf` and the SD
+controller started with Code 0 on boot `158238`. The loaded DriverStore SYS
+and the final System32 copy both had
+SHA-256 `0b2103caacf9275cd36a2ee59da15152ba10cc3bdb5eed7a41c1bf749f733663`.
+The INF and PE version are 0.5.1.12. The signed package keeps PMC stage scratch disabled.
+
+| Check on boot `158238` | Result |
+| --- | --- |
+| SD runtime | Tuned SDR104, 199.68 MHz, 4-bit, 1.8 V. At closeout ADMA had completed 71,796 requests / 3,229,223 blocks with zero ADMA errors. The command-error count stayed at one (CMD5) across the I/O test. |
+| Shared I²C5 | Timeouts / errors / NACKs were 0/0/0 before and after I/O, around the Pacecar captures and at closeout. |
+| Deployment verifier | `verify-deployment.py --manifest` from `04522484` exited 0 on native ARM64 Python. Runtime, LastPrepare and LastRelease were all v2, with `BuildId=a07b0989ca97`, `DriverVer=0x0005010C`, status 0 and timestamps in this boot. LastPrepare had `Ready=1` and `Refs=1`. |
+| WINARM file integrity | Wrote 128 MiB of seeded random data with `NO_BUFFERING` and `WRITE_THROUGH`, called `FlushFileBuffers`, closed the file and reopened it for unbuffered reads. Every byte matched. Write, read and independent host reconstruction all produced SHA-256 `f12f8348ca12042b8bf12427fa2cceb6135fabf863a86d1e5aa2f45d39b54d39`. |
+
+**A real `0xE2` crash dump still requires independent verification.** Boot
+`158238` exercised deployment, dump preparation and normal I/O. Acceptance
+of crash capture requires a new dump from a controlled crash and a debugger
+check of its bugcheck code. [Board and package identities](../../docs/hdh001/README.md#wave2a-on-boot-158238)
+
+### Previous runtime baseline (0.5.1.11)
 
 On November 27, 2026, the owner selected the bounded WINARM driver **0.5.1.11** for SD boot and normal storage on HDH-001. Windows bound `oem47.inf` to the SD controller and reported Code 0 on boot records 105469 and 105542. The installed SYS had the same SHA-256 on both boots. The signed 0.5.1.10 package remains available to the owner for rollback. [Board results and package hashes](tests/physical-board-20261127.json)
 

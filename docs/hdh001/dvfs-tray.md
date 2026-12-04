@@ -1,5 +1,36 @@
 # T210B01 CPU/GPU DVFS and desktop tools
 
+## Pacecar on boot 158238
+
+On December 4, 2026, the owner retained SwitchFan 1.0.0.38 (`oem29.inf`)
+and native ARM64 Pacecar `c79fbf1b`. The installed executable had SHA-256
+`7ac79f696ef31145f30615238cef5fca54e696c158701a2b89e8249f19dba191`.
+Pacecar reads the event-driven SwitchFan EMC cache and the GPU hardware
+counter sample. The driver reported EMC flags `0x36F` with a measured rate
+of 1600 MHz. Its registry diagnostics also recorded 2500 MHz.
+
+| Observation | Result |
+| --- | --- |
+| Installed `--switch-snapshot` | Exit 0 in Session 0, `native_bridge=true`, `valid=0xFF` including `SwitchRam`. RAM 1600 MHz, `ramSampleAgeMs=0`. CPU 815.8 MHz and GPU 76.8 MHz, GPU sample age 0 ms. |
+| Temperature and power | SoC 37 °C, board 35 °C, battery net power +1.230 W. |
+| Interactive overlay | The desktop instance responded in Session 1 and was running and responsive again after the off-window measurement. |
+
+The two 5-second windows below were captured on the same boot. Interrupts/s
+are four-core PDH totals. Idle is the four-core mean of ETW idle-thread time.
+The kernel and VSync ETW sessions reported zero lost events and buffers.
+
+| Metric | Pacecar running | Pacecar closed | Running minus closed |
+| --- | ---: | ---: | ---: |
+| Processor interrupts/s | 2,246.71 | 2,036.71 | +210/s (rounded) |
+| Idle-thread time | 87.14% | 89.84% | −2.71 percentage points (from unrounded values) |
+| SwitchSio 0.2.6.0 ISR calls/s (WDF, GSIV 78) | 1,505.4 | 1,436.6 | +68.8 |
+| Other WDF ISR calls/s | 7.2 | 4.4 | +2.8 |
+| `dxgkrnl` display ISR calls/s | 60.0 | 60.0 | 0.0 |
+| `sdport` ISR calls/s | 51.6 | 51.6 | 0.0 |
+
+Pacecar makes no `timeBeginPeriod` call. Valid steady-state EMC readings
+require no additional driver polling. [Retained component identities](README.md#wave2a-on-boot-158238) · [SwitchFan EMC diagnostics](../../drivers/SwitchFan/README.md)
+
 ## CPU hint response — 2026-11-29 accepted baseline
 
 The native ARM64 tray samples busiest-core utilization every 100 ms, previously
@@ -76,7 +107,7 @@ ACPI adds only FAN0's GSIV77 resource; the other device bodies, including GPU0,
 are retained. The54 source identities in the Fan33 build manifest matched the
 publication worktree before documentation updates.
 
-| Installed component | SHA256 |
+| Installed component on November 15 | SHA256 |
 |---|---|
 | Fan33 SYS | `639a28de7c9d2da157e8b47e88a8ddd7400651c352d3c4ca3c403bae52af7437` |
 | Display/platform ACPI | `0502bd0aed0aa3e236d24b0977d389bf04c64d777ba94cad4c5c27a188b9e438` |

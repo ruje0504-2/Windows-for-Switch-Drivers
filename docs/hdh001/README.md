@@ -12,11 +12,23 @@ A later long screen-off session on battery became unresponsive and required a fo
 
 The WDDM miniport, NVK Windows transport and optional GPU PMIC bridge are maintained with the GPU project. [GPU build and board integration](https://github.com/ruje0504-2/mesa-switch-woa/blob/main/tegra-x1-wddm/docs/PORTING.md)
 
+## Wave2A on boot 158238
+
+On December 4, 2026, one controlled cold boot from `158145` to `158238` loaded both signed driver packages. The owner retained them and the native ARM64 Pacecar executable. All 11 monitored instances ended at Code 0. System and WLAN logs recorded zero bugchecks (including `0x116`, `0x133` and `0x7E`), unexpected restarts and WLAN 8003 events. SwitchSio ran 0.2.6.0 (`oem20.inf`) throughout.
+
+| Component retained | Source and installed identity | SHA-256 on boot `158238` |
+| --- | --- | --- |
+| nvtsdhc Lite 0.5.1.12 | `a07b0989ca97`, `oem30.inf` | `0b2103caacf9275cd36a2ee59da15152ba10cc3bdb5eed7a41c1bf749f733663` |
+| SwitchFan 1.0.0.38 | `87aa2d08`, `oem29.inf` | `12395373b694b984d6fdd48a8e6768132e583ed7fb6cdc2f86005a402a772763` |
+| Pacecar.Switch.exe (ARM64) | `c79fbf1b`, per-user logon task | `7ac79f696ef31145f30615238cef5fca54e696c158701a2b89e8249f19dba191` |
+
+For each driver, the loaded DriverStore file and the System32 copy matched the recorded hash. The final readback confirmed the persistent OEM bindings and System32 service paths. The corrected SD verifier (`04522484`) accepted all three v2 receipts. A 128 MiB unbuffered write, flush and readback passed, and I²C5 timeouts, errors and NACKs stayed at 0/0/0. A real `0xE2` dump still requires independent verification. Pacecar reported RAM at 1600 MHz with age 0 ms. The archived `WAVE2A_PROMOTION_REPORT.md` has SHA-256 `580231fb2a0adc2905b427fceaab9993f2d122a74c717460e13cf625ce867df7`. [Storage and receipt results](../../drivers/Tegra210Sdhc/README.md#switch-lite-runtime-baseline) · [Pacecar snapshot and interrupt comparison](dvfs-tray.md#pacecar-on-boot-158238)
+
 ## Stage 1 v2 platform drivers
 
 On December 4, the installer staged seven signed ARM64 packages and deferred device restart for all nine changed instances. One controlled cold boot from `156394` to `156489` loaded the new images. All 11 monitored instances started with Code 0, including the Q35 GPU and SD controls. The Stage 1 v2 window recorded zero bugchecks, unexpected restarts and WLAN 8003 events.
 
-| Package on Switch Lite | Started instances | Loaded SYS SHA-256 |
+| Package on boot `156489` | Started instances | Loaded SYS SHA-256 |
 | --- | ---: | --- |
 | Tegra210I2c 1.0.0.11 | 3 | `7e839838e4422daa139051718839248f16c4cfb897e2acb011df13a09ffba625` |
 | SwitchFan 1.0.0.37 | 1 | `2e5b9e0087d7e4bb0d15df38784e3e1900f06706e0f28f409c111beb1b304c1d` |
@@ -32,7 +44,7 @@ The hashes identify the signed packages tested on the device. The source tips me
 
 ## Compile the Lite driver set
 
-Set WDK_INCLUDE to the WDK Include/version directory, WDK_LIB to Lib/version/km/ARM64, WDF_INCLUDE to Include/wdf/kmdf/1.15, and WDF_LIB to Lib/wdf/kmdf/ARM64/1.15. CLANG_CL and LLD_LINK select the tools. WDK_EXTRA_LIB can select the matching SPB, GPIO, VHF, and battery-class (`battc.lib`) libraries. The script builds GPIO, I²C, Lite touch, power button, fan, battery, RTC, Bluetooth, SIO and XUSB. SwitchFan 1.0.0.37 also needs the matching Pattern C headers through `MESA_TEGRA`. [Fan build dependency](../../drivers/SwitchFan/README.md)
+Set WDK_INCLUDE to the WDK Include/version directory, WDK_LIB to Lib/version/km/ARM64, WDF_INCLUDE to Include/wdf/kmdf/1.15, and WDF_LIB to Lib/wdf/kmdf/ARM64/1.15. CLANG_CL and LLD_LINK select the tools. WDK_EXTRA_LIB can select the matching SPB, GPIO, VHF, and battery-class (`battc.lib`) libraries. The script builds GPIO, I²C, Lite touch, power button, fan, battery, RTC, Bluetooth, SIO and XUSB. SwitchFan 1.0.0.38 also needs the matching Pattern C headers through `MESA_TEGRA`. [Fan build dependency](../../drivers/SwitchFan/README.md)
 
 ```sh
 sh docs/hdh001/build-drivers.sh . /path/to/output
@@ -43,7 +55,7 @@ The existing `tools/Build-Driver.ps1` also accepts the Lite source via its Sourc
 
 ## SD system partition
 
-The bounded-write profile is in `drivers/Tegra210Sdhc/winarm`. Use the existing target generator with a saved image to produce the private header, and build the optional WINARM profile as described in the SD README. The current SD runtime baseline is **0.5.1.11**. [Boot and crash-dump results](../../drivers/Tegra210Sdhc/README.md#switch-lite-runtime-baseline)
+The bounded-write profile is in `drivers/Tegra210Sdhc/winarm`. Use the existing target generator with a saved image to produce the private header, and build the optional WINARM profile as described in the SD README. The current SD boot and runtime baseline is **0.5.1.12**. [Boot, I/O and crash-dump status](../../drivers/Tegra210Sdhc/README.md#switch-lite-runtime-baseline)
 
 In the earlier 0.5.0.3 test, the owner confirmed desktop boot with FAT32 visible and Bluetooth 1.0.0.19. That test did not measure DDR200 mode or throughput.
 
@@ -57,7 +69,7 @@ For the interrupted Home installation tested here, Windows subsequently required
 
 On Lite, TMP451 uses the Mariko -12.5 C remote offset. The optional firmware handoff requests CPU 1996.8 MHz with MAX77812 M4 at 1120 mV, independently of whether the firmware completed the requested EMC change. In the original Lite profile the fan timer handled cooling and CPU transitions. At 80 C or after repeated sensor-read failures it restores the saved boot CPU frequency; at 70 C it can resume the request. That CPU thermal path uses the M4 rail.
 
-Use the matching firmware's `cpu_oc`/`ram_oc` INI options and its LitePerformanceCheck application. Parameters records include CpuActualKhz, RamActualKhz, TempSoC, TempBoard, Duty, SensorFailures and status. Build with `docs/hdh001/build-drivers.sh`. The Stage 1 v2 shared INF is version 1.0.0.37. The existing Erista CPU-clock driver is not loaded for the Lite profile.
+Use the matching firmware's `cpu_oc`/`ram_oc` INI options and its LitePerformanceCheck application. Parameters records include CpuActualKhz, RamActualKhz, TempSoC, TempBoard, Duty, SensorFailures and status. Build with `docs/hdh001/build-drivers.sh`. Boot `158238` used shared INF version 1.0.0.38. The existing Erista CPU-clock driver is not loaded for the Lite profile.
 
 Version 1.0.0.12 retains Lite screen-off cooling through the existing display-power notification. It restores the saved boot CPU clock before removing the overclock fan floor. The temperature curve stops at 32 C or below, holds the previous duty at 33–34 C, starts its 32% step at 35 C and reaches full PWM at 45 C; the active CPU-overclock cooling floor can keep the fan on below 35 C. Hot screen-off workloads still get cooling. Failed clock restoration retains the fan floor, and a failed temperature read restarts an already stopped fan immediately. On display wake the fan is set before CPU overclock can resume. A cool system sleep/hibernate D0 exit can also stop the fan; final removal, shutdown and device-only idle retain their existing cooling behavior. [Current curve and physical version evidence](../../drivers/SwitchFan/README.md)
 
