@@ -90,6 +90,7 @@
 #define BQ_SAFETY_TIMER_8H 0x02u
 #define BQ_FORCE_20_PERCENT 0x01u
 #define USBC_POLL_MS     500
+#define TELEMETRY_RETRY_MS 1000u
 #define USBC_STREAK      3
 #define BQ_FAULT         0x09
 #define BQ_BOOST_FAULT   0x40u
@@ -129,7 +130,7 @@ typedef struct _SWBAT_DEVICE {
     BOOLEAN SuspendChargeDisabled;
     NTSTATUS LastLimitStatus, LastGaugeError;
     SWBAT_TELEMETRY_STATUS Telemetry;
-    ULONGLONG TelemetryTime;
+    ULONGLONG TelemetryTime, TelemetryAttemptTime;
 } SWBAT_DEVICE, *PSWBAT_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SWBAT_DEVICE, SwBatGetDevice)
 
@@ -652,6 +653,15 @@ VOID SwBatEvtUsbcTimer(WDFTIMER Timer)
     WdfWaitLockRelease(Dev->Lock);
 }
 
+/* A slow failed transfer also leaves a full second for other lock users. */
+static VOID SwBatFinishTelemetry(PSWBAT_DEVICE d, NTSTATUS status)
+{
+    d->TelemetryAttemptTime = KeQueryInterruptTime();
+    d->Telemetry.LastStatus = (ULONG)status;
+    if (NT_SUCCESS(status)) d->TelemetryTime = d->TelemetryAttemptTime;
+    else d->Telemetry.Flags = 0;
+}
+
 /* Read-only telemetry piggybacks on the existing battery poll. A failure
  * invalidates power measurements without breaking charge/status management.
  * Caller holds Dev->Lock. HUD refreshes and battery polls share this conversion. */
@@ -666,8 +676,7 @@ static VOID SwBatSampleTelemetry(PSWBAT_DEVICE Dev, USHORT Vcell)
     if (NT_SUCCESS(Status) &&
         !sw_bat_convert_telemetry(Gauge,Gain,Vcell,Current,&Dev->Telemetry))
         Status=STATUS_NOT_SUPPORTED;
-    Dev->Telemetry.LastStatus=(ULONG)Status;
-    if (NT_SUCCESS(Status)) Dev->TelemetryTime=KeQueryInterruptTime();
+    SwBatFinishTelemetry(Dev,Status);
 }
 
 /* HUD reads refresh only the gauge. Leave charge policy, battc notification
@@ -675,15 +684,14 @@ static VOID SwBatSampleTelemetry(PSWBAT_DEVICE Dev, USHORT Vcell)
 static VOID SwBatGetTelemetryLocked(PSWBAT_DEVICE d, SWBAT_TELEMETRY_STATUS *out)
 {
     ULONGLONG now = KeQueryInterruptTime();
-    if (!d->Stopping && (!d->TelemetryTime || !(d->Telemetry.Flags & SWBAT_TELEMETRY_VALID) ||
+    BOOLEAN mayRetry = d->TelemetryAttemptTime == MAXULONGLONG ||
+        now - d->TelemetryAttemptTime >= TELEMETRY_RETRY_MS*10000ULL;
+    if (!d->Stopping && mayRetry && (!d->TelemetryTime || !(d->Telemetry.Flags & SWBAT_TELEMETRY_VALID) ||
         now - d->TelemetryTime > SWBAT_TELEMETRY_MAX_AGE_MS*10000ULL)) {
         USHORT vcell = 0;
         NTSTATUS status = SwBatRead16(d->Gauge,GAUGE_VCELL,&vcell);
         if (NT_SUCCESS(status)) SwBatSampleTelemetry(d,vcell);
-        else {
-            d->Telemetry.Flags = 0;
-            d->Telemetry.LastStatus = (ULONG)status;
-        }
+        else SwBatFinishTelemetry(d,status);
     }
     *out = d->Telemetry;
     ULONGLONG age = d->TelemetryTime ? (KeQueryInterruptTime()-d->TelemetryTime)/10000ULL : MAXULONG;
@@ -709,8 +717,7 @@ static NTSTATUS SwBatReadStatus(PSWBAT_DEVICE Dev, PBATTERY_STATUS Out)
         SwBatTrace(L"LastGaugeError", (ULONG)Status);
     }
     if (!NT_SUCCESS(Status)) {
-        Dev->Telemetry.Flags=0;
-        Dev->Telemetry.LastStatus=(ULONG)Status;
+        SwBatFinishTelemetry(Dev,Status);
         return Status;
     }
     SwBatSampleTelemetry(Dev,Vcell);
@@ -966,6 +973,7 @@ NTSTATUS SwBatEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIS
     Dev->Telemetry.Version=SWBAT_TELEMETRY_VERSION;
     Dev->Telemetry.LastStatus=(ULONG)STATUS_DEVICE_NOT_READY;
     Dev->TelemetryTime=0;
+    Dev->TelemetryAttemptTime=MAXULONGLONG; /* no gauge attempt since prepare */
     if (!SwBatChargeLimitValid(Dev->ChargeLimit)) {
         Dev->ChargeLimit = SWBAT_CHARGE_LIMIT_HIGH;
     }
