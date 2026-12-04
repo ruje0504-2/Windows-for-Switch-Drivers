@@ -26,7 +26,7 @@ Windows enumerated the gamepad and mouse and received SIO input on this Lite. Ve
 
 ## UART-C receive timing
 
-An input request is eight bytes at 1 Mbaud, 8N1. A report with fifteen IMU samples has an eight-byte header and a 193-byte payload. The receiver follows the length in the CRC-checked header. Home comes from an active-low GPIO. [Wire protocol](src/sio_protocol.h)
+An input request is eight bytes at 1 Mbaud, 8N1. A report with fifteen IMU samples has an eight-byte header and a 193-byte payload. The receiver follows the length in the CRC-checked header. On a full input report the PASSIVE parser checks the CRC-8 of all 193 payload bytes against header byte 6 before updating link, HID or motion state. Home comes from an active-low GPIO. [Wire protocol](src/sio_protocol.h)
 
 The driver schedules input requests eight milliseconds apart while a button, D-pad direction or Home is held, or a stick is outside its dead zone (left ±3500, right ±5000). After 500 ms of neutral reports it uses 20 ms. A new active sample selects the eight-millisecond deadline measured from the last transmission. Each valid report still reaches the usual HID and motion paths. A dedicated PASSIVE system thread owns the parser, transmitter and high-resolution timer. [Transport and power callbacks](src/switchsio.c)
 

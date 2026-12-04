@@ -6,7 +6,7 @@
 
 enum {
     SioInit = 0x01, SioVersion = 0x03, SioInput = 0x41, SioAck = 0x80,
-    SioHeaderBytes = 8, SioMaxPayload = 208, SioNeutralHat = 8
+    SioHeaderBytes = 8, SioMaxPayload = 208, SioFullInputPayload = 13 + 15 * 12, SioNeutralHat = 8
 };
 
 typedef struct {

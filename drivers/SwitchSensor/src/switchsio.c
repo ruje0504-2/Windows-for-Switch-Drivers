@@ -349,7 +349,10 @@ static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
     }
     SIO_PAD Pad;
     SIO_MOTION Motion;
-    if (!SioInputReport(P + SioHeaderBytes, D->Stream.total - SioHeaderBytes, &Pad, &Motion)) return;
+    ULONG length = D->Stream.total - SioHeaderBytes;
+    const UCHAR *payload = P + SioHeaderBytes;
+    if (length == SioFullInputPayload && SioCrc8(payload, length) != P[6]) return;
+    if (!SioInputReport(payload, length, &Pad, &Motion)) return;
     D->LastReply = Now;
     D->Awaiting = FALSE;
     InterlockedIncrement(&D->InputFrames);

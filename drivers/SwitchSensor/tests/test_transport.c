@@ -47,12 +47,12 @@ typedef struct {
     pthread_cond_t changed;
     pthread_t thread;
     uint64_t now, stopAt, nextChar, lastChar, late, timerFloor, activityAt, releaseAt;
-    uint64_t inputAt[MaxTx], initAt[MaxTx], spinTicks, firstValidAt;
+    uint64_t inputAt[MaxTx], initAt[MaxTx], spinTicks, firstValidAt, lastReplyAtTx[MaxTx];
     unsigned inputs, inits, versions, irqCount, dpcs, waits, expiries, blocked, maxFifo;
     unsigned txUsed, length, offset, fifoDepth, fifoCount, head, rtsAt, mtu;
     unsigned pendingDpc, overruns, complete, liveTimer, failTimer, failThread;
     unsigned replyDelay, stopInWait, atWait, joined;
-    unsigned silentTail, noRxTimeout, badRequest, truncateTo, flipHeaderAt, latePeer, busyPeerRequests, holdDrag;
+    unsigned silentTail, noRxTimeout, badRequest, truncateTo, flipHeaderAt, flipPayloadAt, latePeer, busyPeerRequests, holdDrag;
     unsigned readOnlyHome, failSubmit, inlineCredit, count, txBusy, maxReplies;
     int ignoreRts, corrupt, sendReplies, passive, power, ier, lcr, fcr, mcr, error;
     uint8_t tx[8], wire[216], fifo[32], reports[128][12];
@@ -173,6 +173,8 @@ static void packet(unsigned cmd,int active)
         m.wire[6]=SioCrc8(p,193);
     }
     m.wire[7]=SioCrc8(m.wire,7);
+    if (cmd==SioInput && m.flipPayloadAt && m.inputs==m.flipPayloadAt)
+        m.wire[SioHeaderBytes+3]^=0x80; /* phantom trigger press with a valid header */
     if (cmd==SioInput && (m.corrupt || (m.flipHeaderAt && m.inputs==m.flipHeaderAt))) m.wire[7]^=0x80;
     if (cmd==SioInput && m.inputs==m.badRequest && m.truncateTo) m.length=m.truncateTo;
     if (cmd==SioInput && m.mtu && m.length>m.mtu) m.length=m.mtu;
@@ -184,6 +186,7 @@ static void on_command(void)
     assert(!memcmp(expect,m.tx,8));
     if (cmd==SioInput) {
         assert(m.inputs<MaxTx);
+        m.lastReplyAtTx[m.inputs]=m.d.LastReply;
         m.inputAt[m.inputs++]=m.now;
         if (m.offset<m.length && m.latePeer) { ++m.busyPeerRequests; return; }
         if (m.inputs==m.badRequest && !m.truncateTo) return;
@@ -454,6 +457,34 @@ static void adverse(void)
     puts("PASS RTS backpressure, delayed scheduling, peer ignoring RTS, timeout recovery, partial/invalid/late and unsolicited frames");
 }
 
+static void payload_crc(void)
+{
+    for (int passive=0;passive<=1;++passive) {
+        setup(passive); m.d.Command=SioInput; m.d.Cadence.neutral=1;
+        m.now+=MS_TO_100NS(600); m.flipPayloadAt=2;
+        simulate(80);
+        assert(m.inputs==4 && m.complete==3 && m.d.InputFrames==3 && m.d.Sensor.Samples==45);
+        assert(m.lastReplyAtTx[2]==m.lastReplyAtTx[1] && m.lastReplyAtTx[1]==m.firstValidAt);
+        for (unsigned n=1;n<m.inputs;++n) assert(m.inputAt[n]-m.inputAt[n-1]==MS_TO_100NS(20));
+        for (unsigned n=0;n<m.count;++n) assert(m.reports[n][1]==0);
+        assert(!m.d.RxLosses && !m.inits && !m.d.LastPad.Buttons);
+        stop_sim();
+    }
+    setup(1); m.d.Command=SioInput; m.d.Awaiting=1;
+    packet(SioInput,1); memcpy(m.d.Stream.bytes,m.wire,WireBytes); m.d.Stream.total=WireBytes;
+    for (unsigned pos=8;pos<WireBytes;++pos) {
+        for (unsigned bit=0;bit<8;++bit) {
+            m.d.Stream.bytes[pos]^=(UCHAR)(1u<<bit);
+            Frame(&m.d,m.now);
+            assert(!m.d.InputFrames && !m.d.LastReply && m.d.Awaiting);
+            m.d.Stream.bytes[pos]^=(UCHAR)(1u<<bit);
+        }
+    }
+    Frame(&m.d,m.now); assert(m.d.InputFrames==1 && m.d.LastReply==m.now && !m.d.Awaiting);
+    stop_sim();
+    puts("PASS P2-4 all 1544 payload bits rejected, valid frame accepted; no HID, IMU, deadline or heartbeat change in either RX mode");
+}
+
 static void single_lost_input(void)
 {
     const unsigned lengths[] = {0,1,29,194,WireBytes};
@@ -578,5 +609,5 @@ int main(int argc,char **argv)
     assert(!strcmp(argv[1],"transport"));
     cadence(0); cadence(1);
     for (int p=0;p<=1;++p) for (int a=0;a<=1;++a) rates(p,a);
-    adverse(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
+    adverse(); payload_crc(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
 }
