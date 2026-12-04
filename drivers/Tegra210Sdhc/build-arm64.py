@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Cross-build the SDPORT miniport with locally staged Windows ARM64 WDK libraries."""
 import argparse
 import hashlib

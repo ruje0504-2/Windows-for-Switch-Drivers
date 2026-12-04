@@ -57,7 +57,7 @@ typedef char CHAR;
 #define C_ASSERT(x) _Static_assert(x, #x)
 #define NV_T214_BUILD_ID 12345678abcd_dirty
 #define NV_T214_BUILD_TIME_UTC 123456789ULL
-static void DriverEntry(void) {}
+static void T214RuntimeReady(void) {}
 #include <stdbool.h>
 #include <string.h>
 #include <wchar.h>
@@ -526,6 +526,8 @@ body += r'''
 static void T214HostDumpPrepReceipt(const void *raw){
  const NV_DUMP_PREP_RECEIPT *r=(const NV_DUMP_PREP_RECEIPT *)raw;
  receipt_calls++;
+ assert(r->Routine==(r->Action==0?(ULONG_PTR)&T214RuntimeReady:
+                    r->Action==1?(ULONG_PTR)&DumpPreInitialize:(ULONG_PTR)&DumpUninitialize));
  assert(r->Version==2 && !strcmp(r->BuildId,"12345678abcd_dirty"));
  assert(r->ExtensionSize==sizeof(SDHC_EXTENSION) && r->BuildTimeUtc==123456789ULL);
  last_receipt_ver=r->DriverVer;last_receipt_action=r->Action;

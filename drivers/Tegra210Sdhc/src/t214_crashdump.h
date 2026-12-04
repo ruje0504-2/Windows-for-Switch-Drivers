@@ -265,7 +265,8 @@ static VOID T214RecordDumpPrepReceipt(ULONG Action, NTSTATUS Status, ULONG Seq)
     receipt.Status = Status;
     receipt.Refs = (ULONG)state;
     receipt.Ready = (state & (LONG64)NV_T214_DUMP_READY_BIT) ? 1u : 0u;
-    receipt.Routine = Action == 0 ? (ULONG_PTR)&DriverEntry : Action == 1 ? (ULONG_PTR)&DumpPreInitialize : (ULONG_PTR)&DumpUninitialize;
+    receipt.Routine = Action == 0 ? (ULONG_PTR)&T214RuntimeReady :
+                      Action == 1 ? (ULONG_PTR)&DumpPreInitialize : (ULONG_PTR)&DumpUninitialize;
 #ifdef _NTDDK_
     LARGE_INTEGER sysTime, perfFreq;
     KeQuerySystemTime(&sysTime);

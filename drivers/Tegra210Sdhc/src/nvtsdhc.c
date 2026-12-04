@@ -357,6 +357,7 @@ static NV_DIAG NvDiag = { .LastErrorCommand = 0xFF };
 #include "t214_sdmmc.h"
 #endif
 #if NV_T214_CRASHDUMP
+static VOID T214RuntimeReady(PDRIVER_OBJECT Driver, PVOID Context, ULONG Count);
 #include "t214_crashdump.h"
 #endif
 #if NV_T214_DDR200

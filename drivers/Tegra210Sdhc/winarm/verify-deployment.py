@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Verify the active Windows SDHOST package and dump preparation after a full boot."""
 import argparse
 import ctypes
