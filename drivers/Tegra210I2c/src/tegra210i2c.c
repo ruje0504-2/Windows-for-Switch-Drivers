@@ -85,6 +85,7 @@ typedef struct _TEGRA_I2C_DEVICE {
     KSPIN_LOCK QueueLock;
     LIST_ENTRY Pending;
     WDFWORKITEM Worker;
+    PEX_TIMER PollTimer;        /* One waiter: PnP setup/self-test or the current FIFO head. */
     KEVENT Idle;                /* Signaled after the last SpbRequestComplete returns. */
     BOOLEAN Online, Busy;
     /* Only the current executor uses Bounce. */
@@ -182,8 +183,7 @@ static VOID WrReg(PTEGRA_I2C_DEVICE Dev, ULONG Off, ULONG Value)
     WRITE_REGISTER_ULONG((PULONG)(Dev->Base + Off), Value);
 }
 
-/* Interrupt time is in 100 ns units. A late scheduler wake consumes the
- * same packet budget as FIFO service, the initial stall and short polls. */
+/* Interrupt time is in 100 ns units. Only FIFO progress restarts the packet watchdog. */
 typedef struct {
     ULONGLONG SpinUntil, Deadline;
 } TEGRA_I2C_POLL;
@@ -211,40 +211,43 @@ static VOID TegraI2cStallBefore(ULONGLONG Now, ULONGLONG Limit, ULONG Microsecon
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
-static VOID TegraI2cSleep(LONGLONG Ticks)
+static VOID TegraI2cSleep(PTEGRA_I2C_DEVICE Dev, LONGLONG Ticks)
 {
-    LARGE_INTEGER Interval;
-    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
-    Interval.QuadPart = -Ticks;
-    KeDelayExecutionThread(KernelMode, FALSE, &Interval);
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && Ticks > 0);
+    (VOID)ExSetTimer(Dev->PollTimer, -Ticks, 0, NULL);
+    (VOID)KeWaitForSingleObject(Dev->PollTimer, Executive, KernelMode, FALSE, NULL);
 }
 
 /* SPB pre-transfer delay and DFLL backoff, both in microseconds. */
-static VOID TegraI2cDelay(ULONG Us)
+static VOID TegraI2cDelay(PTEGRA_I2C_DEVICE Dev, ULONG Us)
 {
-    if (Us > 50u) TegraI2cSleep((LONGLONG)Us * 10);
+    if (Us > 50u) TegraI2cSleep(Dev, (LONGLONG)Us * 10);
     else if (Us != 0) KeStallExecutionProcessor(Us);
 }
 
-static BOOLEAN TegraI2cPollDelay(const TEGRA_I2C_POLL *Poll, ULONG ShortUs)
+/* SampleTime precedes the unsuccessful MMIO sample. If preempted after
+ * sampling, skip the delay and sample again before declaring a timeout. */
+static BOOLEAN TegraI2cPollDelay(PTEGRA_I2C_DEVICE Dev, const TEGRA_I2C_POLL *Poll,
+                                 ULONGLONG SampleTime, ULONG ShortUs)
 {
+    if (SampleTime >= Poll->Deadline) return FALSE;
     ULONGLONG Now = TegraI2cNow();
-    if (Now >= Poll->Deadline) return FALSE;
     if (Now < Poll->SpinUntil) {
         TegraI2cStallBefore(Now, min(Poll->SpinUntil, Poll->Deadline), ShortUs);
-    } else {
-        /* Request at most 100 us and never extend the deadline after a wake. */
-        TegraI2cSleep((LONGLONG)min(Poll->Deadline - Now, 100u * 10u));
+    } else if (Now < Poll->Deadline) {
+        TegraI2cSleep(Dev, (LONGLONG)min(Poll->Deadline - Now, 100u * 10u));
     }
-    return TegraI2cNow() < Poll->Deadline;
+    return TRUE;
 }
 
 static BOOLEAN TegraI2cWaitRegister(PTEGRA_I2C_DEVICE Dev, ULONG Off, ULONG Mask, ULONG Expected)
 {
     TEGRA_I2C_POLL Poll = TegraI2cStartPoll(10000);
+    ULONGLONG SampleTime;
     do {
+        SampleTime = TegraI2cNow();
         if ((RdReg(Dev, Off) & Mask) == Expected) return TRUE;
-    } while (TegraI2cPollDelay(&Poll, 5));
+    } while (TegraI2cPollDelay(Dev, &Poll, SampleTime, 5));
     return FALSE;
 }
 
@@ -302,7 +305,8 @@ static NTSTATUS TegraI2cTransfer(PTEGRA_I2C_DEVICE Dev, USHORT Address, BOOLEAN 
         goto RecoverBusTimeout;
     }
 
-    Poll = TegraI2cStartPoll(20000 + Length * 200);
+    ULONG NoProgressUs = 20000 + Length * 200;
+    Poll = TegraI2cStartPoll(NoProgressUs);
     ++Dev->Stats.Packets;
     WrReg(Dev, I2C_TX_FIFO, HDR0_I2C_PACKET1);
     WrReg(Dev, I2C_TX_FIFO, Length - 1);
@@ -312,34 +316,31 @@ static NTSTATUS TegraI2cTransfer(PTEGRA_I2C_DEVICE Dev, USHORT Address, BOOLEAN 
         TegraI2cStallBefore(TegraI2cNow(), Poll.Deadline, TegraI2cInitialDelay(min(Length, 4u), Speed));
     }
     while (Done < Length) {
-        if (TegraI2cNow() >= Poll.Deadline) goto Timeout;
+        ULONGLONG SampleTime = TegraI2cNow();
         Status = RdReg(Dev, I2C_INT_STATUS);
         if ((Status & INT_ERR_MASK) != 0) {
             goto Error;
         }
-        if (Read) {
-            ULONG Full = RdReg(Dev, I2C_FIFO_STATUS) & 0x0F;          /* RX words available */
-            if (Full != 0) {
+        ULONG Fifo = RdReg(Dev, I2C_FIFO_STATUS);
+        ULONG Slots = Read ? (Fifo & 0x0F) : ((Fifo >> 4) & 0x0F);
+        if (Slots != 0) {
+            if (Read) {
                 Word = RdReg(Dev, I2C_RX_FIFO);
                 for (Index = 0; Index < 4 && Done < Length; ++Index) {
                     Buffer[Done++] = (UCHAR)(Word >> (8 * Index));
                 }
-                pause = 5;
-                continue;
-            }
-        } else {
-            ULONG Empty = (RdReg(Dev, I2C_FIFO_STATUS) >> 4) & 0x0F;  /* TX words free */
-            if (Empty != 0) {
+            } else {
                 Word = 0;
                 for (Index = 0; Index < 4 && Done < Length; ++Index) {
                     Word |= (ULONG)Buffer[Done++] << (8 * Index);
                 }
                 WrReg(Dev, I2C_TX_FIFO, Word);
-                pause = 5;
-                continue;
             }
+            Poll = TegraI2cStartPoll(NoProgressUs);
+            pause = 5;
+            continue;
         }
-        if (!TegraI2cPollDelay(&Poll, pause)) goto Timeout;
+        if (!TegraI2cPollDelay(Dev, &Poll, SampleTime, pause)) goto Timeout;
         if (pause < 20) pause *= 2;
     }
 
@@ -347,7 +348,7 @@ static NTSTATUS TegraI2cTransfer(PTEGRA_I2C_DEVICE Dev, USHORT Address, BOOLEAN 
         TegraI2cStallBefore(TegraI2cNow(), Poll.Deadline, TegraI2cInitialDelay(Length, Speed));
     }
     for (;;) {
-        if (TegraI2cNow() >= Poll.Deadline) goto Timeout;
+        ULONGLONG SampleTime = TegraI2cNow();
         Status = RdReg(Dev, I2C_INT_STATUS);
         if ((Status & INT_ERR_MASK) != 0) {
             goto Error;
@@ -358,7 +359,7 @@ static NTSTATUS TegraI2cTransfer(PTEGRA_I2C_DEVICE Dev, USHORT Address, BOOLEAN 
             else Dev->Stats.WriteBytes += Length;
             return STATUS_SUCCESS;
         }
-        if (!TegraI2cPollDelay(&Poll, pause)) goto Timeout;
+        if (!TegraI2cPollDelay(Dev, &Poll, SampleTime, pause)) goto Timeout;
         if (pause < 20) pause *= 2;
     }
 
@@ -554,7 +555,7 @@ static NTSTATUS TegraI2cExecuteRequest(PTEGRA_I2C_DEVICE Dev, const TEGRA_I2C_TA
                 break;
             }
             if (Desc.DelayInUs != 0) {
-                TegraI2cDelay(min(Desc.DelayInUs, 1000u));
+                TegraI2cDelay(Dev, min(Desc.DelayInUs, 1000u));
             }
             if (!Read) {
                 Status = TegraI2cMdlCopy(Mdl, Bounce, Desc.TransferLength, TRUE);
@@ -581,7 +582,7 @@ static NTSTATUS TegraI2cExecuteRequest(PTEGRA_I2C_DEVICE Dev, const TEGRA_I2C_TA
             break;
         }
         ULONG backoff = I2C5_ARB_BACKOFF_US * (Attempt + 1u);
-        TegraI2cDelay(min(backoff, 200u));
+        TegraI2cDelay(Dev, min(backoff, 200u));
     }
     TegraI2c5Release(Dev->SdGate);
     *Information = Total;
@@ -804,6 +805,41 @@ static VOID TegraI2cIoOther(WDFDEVICE controller, SPBTARGET target, SPBREQUEST r
 
 /* ------------------------------------------------------------------- PnP */
 
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID TegraI2cDeleteTimer(PTEGRA_I2C_DEVICE Dev)
+{
+    if (Dev->PollTimer != NULL) {
+        (VOID)ExDeleteTimer(Dev->PollTimer, TRUE, TRUE, NULL);
+        Dev->PollTimer = NULL;
+    }
+}
+
+static NTSTATUS TegraI2cConfigureController(PTEGRA_I2C_DEVICE Dev, ULONG Count)
+{
+    NTSTATUS GateStatus = TegraI2c5Acquire(Dev->SdGate);
+    if (!NT_SUCCESS(GateStatus)) return GateStatus;
+    Dev->PollTimer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
+    if (Dev->PollTimer == NULL) {
+        TegraI2c5Release(Dev->SdGate);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    TegraI2cTrace(Dev, L"ResourceCount", Count);
+    TegraI2cTrace(Dev, L"CnfgBefore", RdReg(Dev, I2C_CNFG));
+    TegraI2cTrace(Dev, L"ClkDivisor", RdReg(Dev, I2C_CLK_DIVISOR));
+
+    /* Packet mode, interrupts masked (version 1 polls). */
+    WrReg(Dev, I2C_INT_MASK, 0);
+    WrReg(Dev, I2C_CNFG, RdReg(Dev, I2C_CNFG) | CNFG_PACKET_MODE);
+    if (!TegraI2cLoadConfig(Dev) || !TegraI2cResetFifos(Dev)) {
+        GateStatus = STATUS_IO_TIMEOUT;
+    }
+    TegraI2cTrace(Dev, L"CnfgAfter", RdReg(Dev, I2C_CNFG));
+    TegraI2c5Release(Dev->SdGate);
+
+    if (!NT_SUCCESS(GateStatus)) TegraI2cDeleteTimer(Dev);
+    return GateStatus;
+}
+
 NTSTATUS TegraI2cEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
     PTEGRA_I2C_DEVICE Dev = TegraI2cGetDevice(Device);
@@ -836,22 +872,7 @@ NTSTATUS TegraI2cEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRES
         /* Publish the current counters before this device's first I2C5 probe. */
         TegraI2cTraceErrors(Dev);
     }
-    NTSTATUS GateStatus = TegraI2c5Acquire(Dev->SdGate);
-    if (!NT_SUCCESS(GateStatus)) return GateStatus;
-    TegraI2cTrace(Dev, L"ResourceCount", Count);
-    TegraI2cTrace(Dev, L"CnfgBefore", RdReg(Dev, I2C_CNFG));
-    TegraI2cTrace(Dev, L"ClkDivisor", RdReg(Dev, I2C_CLK_DIVISOR));
-
-    /* Packet mode, interrupts masked (version 1 polls). */
-    WrReg(Dev, I2C_INT_MASK, 0);
-    WrReg(Dev, I2C_CNFG, RdReg(Dev, I2C_CNFG) | CNFG_PACKET_MODE);
-    if (!TegraI2cLoadConfig(Dev) || !TegraI2cResetFifos(Dev)) {
-        GateStatus = STATUS_IO_TIMEOUT;
-    }
-    TegraI2cTrace(Dev, L"CnfgAfter", RdReg(Dev, I2C_CNFG));
-    TegraI2c5Release(Dev->SdGate);
-
-    return GateStatus;
+    return TegraI2cConfigureController(Dev, Count);
 }
 
 NTSTATUS TegraI2cEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
@@ -859,6 +880,7 @@ NTSTATUS TegraI2cEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     PTEGRA_I2C_DEVICE Dev = TegraI2cGetDevice(Device);
     UNREFERENCED_PARAMETER(Translated);
     TegraI2cStop(Dev);
+    TegraI2cDeleteTimer(Dev);
     if (Dev->SdGateHandle != NULL) {
         ZwClose(Dev->SdGateHandle); Dev->SdGateHandle = NULL; Dev->SdGate = NULL;
     }
@@ -892,7 +914,7 @@ static VOID TegraI2cSelfTest(PTEGRA_I2C_DEVICE Dev, USHORT Address, UCHAR Regist
             break;
         }
         ULONG backoff = I2C5_ARB_BACKOFF_US * (Attempt + 1u);
-        TegraI2cDelay(min(backoff, 200u));
+        TegraI2cDelay(Dev, min(backoff, 200u));
     }
     TegraI2cTrace(Dev, Name, NT_SUCCESS(Status) ? (0x100u | Value) : (ULONG)Status);
 }
@@ -933,7 +955,9 @@ NTSTATUS TegraI2cEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 /* PnP cleanup runs before destruction of the device's child work item. */
 VOID TegraI2cEvtIoCleanup(WDFDEVICE Device)
 {
-    TegraI2cStop(TegraI2cGetDevice(Device));
+    PTEGRA_I2C_DEVICE Dev = TegraI2cGetDevice(Device);
+    TegraI2cStop(Dev);
+    TegraI2cDeleteTimer(Dev);
 }
 
 NTSTATUS TegraI2cEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)

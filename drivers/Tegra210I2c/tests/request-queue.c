@@ -22,6 +22,7 @@ typedef int WDF_POWER_DEVICE_STATE;
 typedef pthread_mutex_t KSPIN_LOCK;
 typedef struct { pthread_mutex_t lock; pthread_cond_t changed; bool set; } KEVENT, *PKEVENT;
 typedef struct node { struct node *Flink, *Blink; } LIST_ENTRY, *PLIST_ENTRY;
+typedef void *PEX_TIMER;
 typedef struct worker *WDFWORKITEM;
 typedef struct request *SPBREQUEST, *WDFREQUEST;
 
@@ -172,6 +173,12 @@ static NTSTATUS TegraI2cExecuteRequest(PTEGRA_I2C_DEVICE d, const TEGRA_I2C_TARG
     }
     --record.active; pthread_mutex_unlock(&record.lock);
     *total = count; return STATUS_SUCCESS;
+}
+static BOOLEAN ExDeleteTimer(PEX_TIMER t, bool cancel, bool wait, void *args) {
+    assert(t && cancel && wait && !args && worker.flushes && !dev.Busy && !dev.Online);
+    assert(irql == PASSIVE_LEVEL && !locked);
+    free(t);
+    return false;
 }
 static void ZwClose(HANDLE h) {
     assert(h && !dev.Online && !dev.Busy && worker.flushes && !record.active); ++closed;
@@ -339,10 +346,11 @@ int main(void) {
     assert(worker.running && !dev.Busy);
     worker.hold_return = false; pthread_cond_broadcast(&worker.changed); pthread_mutex_unlock(&worker.lock);
     assert(!pthread_join(stop, NULL));
+    dev.PollTimer = calloc(1, 1); assert(dev.PollTimer);
     dev.Base = (UCHAR *)&dev; dev.Length = 256; dev.SdGateHandle = &dev;
     assert(TegraI2cEvtReleaseHardware(&dev, NULL) == STATUS_SUCCESS);
     TegraI2cEvtIoCleanup(&dev);
-    assert(closed == 1 && unmapped == 1 && !dev.Base && !dev.SdGateHandle);
+    assert(closed == 1 && unmapped == 1 && !dev.Base && !dev.SdGateHandle && !dev.PollTimer);
     assert(record.allocations == record.completions && !dev.Busy && IsListEmpty(&dev.Pending));
     pthread_mutex_lock(&worker.lock); worker.finish = true; pthread_cond_signal(&worker.changed);
     pthread_mutex_unlock(&worker.lock); assert(!pthread_join(worker.thread, NULL));

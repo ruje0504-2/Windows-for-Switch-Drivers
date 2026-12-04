@@ -16,6 +16,7 @@ stubs = r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +30,11 @@ typedef uint32_t ULONG, *PULONG;
 typedef uint64_t ULONGLONG;
 typedef int64_t LONGLONG;
 typedef struct { LONGLONG QuadPart; } LARGE_INTEGER;
+typedef struct { LONGLONG due; } EX_TIMER, *PEX_TIMER;
+static EX_TIMER default_timer;
+#define EX_TIMER_HIGH_RESOLUTION 4
+#define Executive 0
+#define CNFG_PACKET_MODE (1u << 10)
 #define PASSIVE_LEVEL 0
 #define KeGetCurrentIrql() PASSIVE_LEVEL
 #define KernelMode 0
@@ -107,6 +113,7 @@ typedef struct _TEGRA_I2C_DEVICE {
     UCHAR Bounce[I2C_MAX_TRANSFER];
     TEGRA_I2C_STATS Stats;
     ULONG Length;
+    PEX_TIMER PollTimer;
     PVOID SdGate;
     PVOID SdGateHandle;
     ULONG PhysLow;
@@ -158,7 +165,14 @@ static struct {
     ULONG delay_count;
     ULONG total_stall_us;
     ULONG sleeps, max_sleep_us, wake_late_us;
-    ULONGLONG elapsed_ticks, fifo_ready_ticks, packet_done_ticks;
+    ULONGLONG elapsed_ticks, fifo_ready_ticks, packet_done_ticks, register_clear_ticks;
+    ULONG wake_quantum_us, allocated, deleted;
+    BOOLEAN fail_alloc, preempt_after_sample;
+    /* Deliver at most eight FIFO words per service interval, including SCL
+     * stretching between batches. The mock checks every transmitted byte. */
+    ULONG batch_words, batch_used, payload_words, batch_us, freeze_after;
+    ULONGLONG last_progress;
+    UCHAR wire[I2C_MAX_TRANSFER];
     BOOLEAN cancel_at_gate, gate_timeout;
     ULONG packet_index;
     ULONG arb_lost_mask;     /* bitmask of packet_index values that lose arbitration */
@@ -192,13 +206,36 @@ static ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG *counter) {
     *counter = bus.elapsed_ticks;
     return bus.elapsed_ticks;
 }
-static void KeDelayExecutionThread(int mode, BOOLEAN alertable, LARGE_INTEGER *interval) {
-    assert(mode == KernelMode && !alertable && interval->QuadPart < 0);
-    ULONG us = (ULONG)(-interval->QuadPart / 10);
+static PEX_TIMER ExAllocateTimer(void *cb, void *ctx, ULONG flags) {
+    assert(!cb && !ctx && flags == EX_TIMER_HIGH_RESOLUTION);
+    if (bus.fail_alloc) return NULL;
+    ++bus.allocated;
+    return calloc(1, sizeof(EX_TIMER));
+}
+static BOOLEAN ExDeleteTimer(PEX_TIMER timer, BOOLEAN cancel, BOOLEAN wait, void *args) {
+    assert(timer && !timer->due && cancel && wait && !args && bus.deleted < bus.allocated);
+    free(timer);
+    ++bus.deleted;
+    return FALSE;
+}
+static BOOLEAN ExSetTimer(PEX_TIMER timer, LONGLONG due, LONGLONG period, void *args) {
+    assert(timer && !timer->due && due < 0 && !period && !args);
+    timer->due = due;
+    return FALSE;
+}
+static NTSTATUS KeWaitForSingleObject(PEX_TIMER timer, int reason, int mode, BOOLEAN alertable, void *timeout) {
+    assert(timer && timer->due < 0 && reason == Executive && mode == KernelMode && !alertable && !timeout);
+    ULONG us = (ULONG)(-timer->due / 10);
     if (bus.delay_count < 64) bus.delays[bus.delay_count++] = us;
     ++bus.sleeps;
     if (bus.max_sleep_us < us) bus.max_sleep_us = us;
-    bus.elapsed_ticks += (ULONGLONG)(-interval->QuadPart) + bus.wake_late_us * 10u;
+    bus.elapsed_ticks += (ULONGLONG)(-timer->due) + bus.wake_late_us * 10u;
+    if (bus.wake_quantum_us) {
+        ULONGLONG q = bus.wake_quantum_us * 10u;
+        bus.elapsed_ticks = ((bus.elapsed_ticks + q - 1) / q) * q;
+    }
+    timer->due = 0;
+    return STATUS_SUCCESS;
 }
 
 static ULONG arbitration_delays(ULONG values[4]) {
@@ -207,19 +244,49 @@ static ULONG arbitration_delays(ULONG values[4]) {
     return n;
 }
 
+static void fifo_word(void) {
+    assert(bus.elapsed_ticks >= bus.fifo_ready_ticks && bus.batch_used < bus.batch_words);
+    ++bus.payload_words;
+    bus.last_progress = bus.elapsed_ticks;
+    if (++bus.batch_used == bus.batch_words) {
+        bus.batch_used = 0;
+        bus.fifo_ready_ticks = bus.elapsed_ticks + bus.batch_us * 10u;
+    }
+    if (bus.payload_words * 4u == I2C_MAX_TRANSFER) bus.int_status |= INT_PACKET_DONE;
+}
+
 static ULONG RdReg(PTEGRA_I2C_DEVICE Dev, ULONG Off) {
     (void)Dev;
     if (Off == I2C_INT_STATUS) {
         if (bus.elapsed_ticks < bus.packet_done_ticks) return bus.int_status & ~(INT_PACKET_DONE | INT_ALL_PACKETS);
         return bus.int_status;
     }
-    if (Off == I2C_FIFO_CONTROL) return bus.fifo_control;
+    if (Off == I2C_FIFO_CONTROL) {
+        if (bus.preempt_after_sample) {
+            bus.preempt_after_sample = FALSE;
+            bus.elapsed_ticks += 16000u * 10;
+            return FIFO_FLUSH_TX_RX; /* The sample preceded preemption. */
+        }
+        if (bus.elapsed_ticks < bus.register_clear_ticks) return FIFO_FLUSH_TX_RX;
+        return bus.fifo_control;
+    }
     if (Off == I2C_CONFIG_LOAD) return bus.config_load;
     if (Off == I2C_FIFO_STATUS) {
         if (bus.timeout_packet || bus.elapsed_ticks < bus.fifo_ready_ticks) return 0;
+        if (bus.freeze_after && bus.payload_words >= bus.freeze_after) return 0;
+        if (bus.batch_words) {
+            ULONG slots = bus.batch_words - bus.batch_used;
+            return (slots << 4) | slots;
+        }
         return (8u << 4) | 1u; /* TX empty slots + RX word ready */
     }
     if (Off == I2C_RX_FIFO) {
+        if (bus.batch_words) {
+            ULONG word;
+            memcpy(&word, &bus.wire[4u * bus.payload_words], sizeof(word));
+            fifo_word();
+            return word;
+        }
         bus.int_status |= INT_PACKET_DONE | INT_ALL_PACKETS;
         return bus.pmic_regs[bus.pmic_ptr];
     }
@@ -266,6 +333,9 @@ static VOID WrReg(PTEGRA_I2C_DEVICE Dev, ULONG Off, ULONG Value) {
                     bus.int_status = INT_NO_ACK | INT_PACKET_DONE;
                 }
             }
+        } else if (bus.batch_words) {
+            memcpy(&bus.wire[4u * bus.payload_words], &Value, sizeof(Value));
+            fifo_word();
         } else {
             ULONG len = bus.tx_hdr[1] + 1u;
             bus.pmic_ptr = (UCHAR)(Value & 0xFFu);
@@ -307,11 +377,17 @@ tests = r'''
 /* Run the real PASSIVE transfer body. Queue and completion ownership are
  * exercised with concurrent WDF substitutes in test-request-queue.py. */
 static void execute(PTEGRA_I2C_DEVICE dev, SPBTARGET tgt, SPBREQUEST req, ULONG count) {
+    dev->PollTimer = &default_timer;
     req->info = 0;
     req->status = TegraI2cExecuteRequest(dev, tgt, req, count, &req->info);
     req->completed = TRUE;
 }
+#include "tick-fifo.h"
+
 int main(void) {
+    test_tick_fifo();
+    test_late_samples();
+    test_timer_lifetime();
     assert(TegraI2cInitialDelay(1,400000)==18 && TegraI2cInitialDelay(1,100000)==50);
     assert(TegraI2cInitialDelay(4096,100000)==50 && !TegraI2cInitialDelay(10,0));
     TEGRA_I2C_DEVICE dev;
@@ -446,8 +522,7 @@ int main(void) {
     assert(req.status == STATUS_IO_TIMEOUT && bus.sleeps == 2 && bus.total_stall_us == 200);
     assert(bus.max_sleep_us == 100 && bus.bus_clears == 0 && bus.elapsed_ticks == 31600u * 10);
 
-    /* The 4096-byte cap has an 839,200 us budget, shared by FIFO/data and
-     * packet completion. Keep the sub-100 us remainder for the last sleep. */
+    /* The 4096-byte cap allows 839,200 us without progress. */
     reset_bus();
     bus.timeout_packet = TRUE;
     UCHAR page[I2C_MAX_TRANSFER] = {0};
@@ -457,11 +532,11 @@ int main(void) {
     assert(bus.elapsed_ticks == 839200u * 10 && bus.max_sleep_us == 100 && bus.sleeps == 8390);
     reset_bus();
     TEGRA_I2C_POLL partial = TegraI2cStartPoll(237);
-    while (TegraI2cPollDelay(&partial, 5)) {}
+    while (TegraI2cPollDelay(&dev, &partial, TegraI2cNow(), 5)) {}
     assert(bus.elapsed_ticks == 237u * 10 && bus.sleeps == 1 && bus.max_sleep_us == 37);
 
     /* Both a late FIFO and a late packet-done can succeed after sleeping.
-     * Moving only packet-done past the same deadline must time out. */
+     * The last FIFO word starts a new bounded wait for packet-done. */
     reset_bus();
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionFromDevice, {NULL, &val, 1}, 0};
     bus.fifo_ready_ticks = 12000u * 10;
@@ -469,13 +544,18 @@ int main(void) {
     bus.pmic_ptr = 0x23;
     execute(&dev, &tgt, &req, 1);
     assert(req.status == STATUS_SUCCESS && req.info == 1 && val == 0x6E);
-    assert(bus.total_stall_us == 200 && bus.sleeps == 148 && bus.elapsed_ticks == 15000u * 10);
+    assert(bus.total_stall_us == 400 && bus.sleeps == 146 && bus.elapsed_ticks == 15000u * 10);
     reset_bus();
     bus.fifo_ready_ticks = 12000u * 10;
     bus.packet_done_ticks = 21000u * 10;
     execute(&dev, &tgt, &req, 1);
-    assert(req.status == STATUS_IO_TIMEOUT && !req.info && bus.elapsed_ticks == 20200u * 10);
-    assert(bus.sleeps == 200 && bus.bus_clears == 0);
+    assert(req.status == STATUS_SUCCESS && req.info == 1 && bus.elapsed_ticks == 21000u * 10);
+    reset_bus();
+    bus.fifo_ready_ticks = 12000u * 10;
+    bus.packet_done_ticks = 34000u * 10;
+    execute(&dev, &tgt, &req, 1);
+    assert(req.status == STATUS_IO_TIMEOUT && !req.info && bus.elapsed_ticks == 32200u * 10);
+    assert(bus.bus_clears == 0);
 
     /* A cancel arriving during the shared LDO2 gate wait releases the gate
      * without starting a packet. Failure to acquire must not signal the gate. */
@@ -592,6 +672,8 @@ extracted = '\n\n'.join([
     definition('static BOOLEAN TegraI2cIsSafeI2c5Retry('),
     definition('static NTSTATUS TegraI2cExecuteRequest('),
     definition('static VOID TegraI2cSelfTest('),
+    definition('static VOID TegraI2cDeleteTimer('),
+    definition('static NTSTATUS TegraI2cConfigureController('),
 ])
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -600,8 +682,8 @@ with tempfile.TemporaryDirectory() as tmp:
     case.write_text(stubs + '\n' + extracted + '\n' + tests)
     exe = root / 'arb_lost'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-O1', '-g',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer',
-                    '-Wall', '-Wextra', '-Werror', '-I', str(Path(__file__).resolve().parents[1]/'src'), str(case), '-o', str(exe)], check=True)
+                    '-fsanitize='+os.environ.get('SANITIZERS','address,undefined'), '-fno-sanitize-recover=all', '-fno-omit-frame-pointer',
+                    '-Wall', '-Wextra', '-Werror', '-I', str(Path(__file__).resolve().parent), '-I', str(Path(__file__).resolve().parents[1]/'src'), str(case), '-o', str(exe)], check=True)
     subprocess.run([exe], check=True)
-print('PASS: 200 us spin, <=100 us sleeps, late FIFO/done success, shared deadline and gate cancellation')
+print('PASS: progress refresh, <=100 us timer polls, late MMIO samples, timer lifecycle and gate cancellation')
 print('PASS: Tegra210I2c I2C5 DFLL multi-master INT_ARB_LOST FIFO flush, backoff, full-sequence replay and 0-BusClear verification')
