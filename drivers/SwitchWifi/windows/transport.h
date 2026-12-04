@@ -58,6 +58,7 @@ struct SWIFI_WIN_TRANSPORT {
     volatile LONG SawInterrupt, SawRing; /* Per D0; software rearm probes are excluded. */
     volatile ULONG ChainMax, Yields, NoCauseMax, RxFirmwareErrors;
     ULONG Chain, NoCause;
+    ULONGLONG NoCauseStart; /* Unbiased by software rearm probes; interrupt lock. */
     BOOLEAN Servicing; /* Interrupt lock: one owner from mask through final rearm. */
     ULONG LastAfiCode;
     ULONG LastAfiSignature;

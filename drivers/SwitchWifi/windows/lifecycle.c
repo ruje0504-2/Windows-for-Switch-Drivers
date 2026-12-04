@@ -188,6 +188,7 @@ NTSTATUS SwifiHardwareEnterD0(SWIFI_HARDWARE *H)
     }
     T->Pending = T->Faulted = T->HostFault = 0;
     T->Servicing = FALSE;
+    T->NoCauseStart = 0;
     T->Chain = T->NoCause = T->ChainMax = T->Yields = T->NoCauseMax = T->RxFirmwareErrors = 0;
     T->LastAfiCode = T->LastAfiSignature = 0;
     T->SawInterrupt = T->SawRing = 0;

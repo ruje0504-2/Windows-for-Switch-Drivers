@@ -10,6 +10,7 @@
 #define SWIFI_MAIL_CAUSES   0x00000300u
 #define SWIFI_IRQ_MASK      (SWIFI_RING_CAUSES | SWIFI_MAIL_CAUSES)
 #define SWIFI_DPC_PER_RING  32u
+#define SWIFI_NO_CAUSE_WINDOW (50ULL * 10000) /* KeQueryInterruptTime units. */
 
 typedef struct SWIFI_INTERRUPT_CONTEXT {
     SWIFI_WIN_TRANSPORT *Transport;
@@ -250,6 +251,11 @@ static SWIFI_IRQ_RESULT ServiceInterrupt(SWIFI_WIN_TRANSPORT *T, BOOLEAN Hardwar
     if (Status == MAXULONG) return HostFault(T);
     if (!(Status & SWIFI_IRQ_MASK)) {
         if (HardwareIsr) {
+            ULONGLONG Now = KeQueryInterruptTime();
+            if (!T->NoCause || Now - T->NoCauseStart > SWIFI_NO_CAUSE_WINDOW) {
+                T->NoCauseStart = Now;
+                T->NoCause = 0;
+            }
             ++T->NoCause;
             if (T->NoCause > T->NoCauseMax) T->NoCauseMax = T->NoCause;
             if (T->NoCause >= 256) return HostFault(T);

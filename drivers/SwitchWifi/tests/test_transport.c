@@ -8,6 +8,7 @@
 
 typedef void VOID, *PVOID, *WDFINTERRUPT, *WDFDPC, *WDFWORKITEM;
 typedef uint32_t ULONG, *PULONG;
+typedef uint64_t ULONGLONG;
 typedef int32_t LONG;
 typedef uint16_t USHORT;
 typedef uint8_t UCHAR, BOOLEAN, *PUCHAR;
@@ -28,6 +29,8 @@ static ULONG host[SWIFI_HOST_LENGTH/4], endpoint[0x150/4];
 static SWIFI_PCIE_RESOURCES bus = {(PUCHAR)host};
 static int data_lock, irq_lock, dpcs, kicks, faults, reads, w1c_writes, notify_count;
 static int more, watchdog_status;
+static ULONGLONG now;
+static ULONGLONG KeQueryInterruptTime(void) { return now; }
 typedef struct { ULONG DpcTimeLimit, DpcTimeCount, DpcWatchdogLimit, DpcWatchdogCount; } KDPC_WATCHDOG_INFORMATION;
 static KDPC_WATCHDOG_INFORMATION watchdog;
 #define SwifiInterruptContext(h) ((void)(h), &context)
@@ -78,6 +81,7 @@ static void reset(void)
     memset(&t, 0, sizeof(t)); memset(host, 0, sizeof(host)); memset(endpoint, 0, sizeof(endpoint));
     assert(!irq_lock && !data_lock);
     dpcs = kicks = faults = reads = w1c_writes = notify_count = more = watchdog_status = 0;
+    now = 0;
     watchdog = (KDPC_WATCHDOG_INFORMATION){10,10,100,100};
     context.Transport = &t; t.Kick = &kicks; t.Dpc = &dpcs; t.D2h = rings;
     t.DataLock = &data_lock; t.Registers = (PUCHAR)endpoint; t.Bus = &bus;
@@ -100,6 +104,16 @@ static void storm(unsigned code)
 int main(void)
 {
     storm(0); storm(6); storm(10);
+    reset();
+    for (unsigned n=0; n<300; ++n) {
+        REG(0xb8)=10; assert(SwifiIsr(NULL,0)); now+=500001;
+    }
+    assert(t.NoCauseMax==1 && !t.Faulted && !dpcs);
+    reset();
+    for (unsigned n=0; n<255; ++n) assert(!SwifiIsr(NULL,0));
+    now=500001; assert(!SwifiIsr(NULL,0) && t.NoCause==1 && t.NoCauseMax==255);
+    for (unsigned n=1; n<255; ++n) assert(!SwifiIsr(NULL,0));
+    now+=500000; assert(SwifiIsr(NULL,0) && t.HostFault && t.NoCauseMax==256);
     reset(); assert(!SwifiIsr(NULL,0)); assert(RearmInterrupt(&t) == IrqNone && t.NoCause == 1);
     arm(); assert(!t.NoCause && t.NoCauseMax == 1); dpc(); assert(!t.Servicing && REG(0xb4));
     reset(); REG(0xb8) = 6; REG(0x190) = 0x00100111;
