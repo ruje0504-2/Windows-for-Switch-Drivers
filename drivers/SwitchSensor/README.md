@@ -2,6 +2,8 @@
 
 `switchsio` reads the built-in HDH-001 controls over UART-C. Windows VHF exposes a HID gamepad, mouse and keyboard. The controls below follow Switchroot L4T Ubuntu. [Ubuntu mapping](https://wiki.switchroot.org/wiki/linux/linux-features#joycon-mousekeyboard-mapping) · [Switchroot mapping notes](https://wiki.switchroot.org/wiki/linux/linux-changelog)
 
+The December 4, 2026 ARM64 package carries the reviewed 0.2.3.1 implementation as **0.2.6.0** in the INF and PE version resource. This version is higher than the 0.2.5.0 recorded on the device.
+
 | Desktop input | Windows action |
 | --- | --- |
 | Left stick | Move the pointer. |
