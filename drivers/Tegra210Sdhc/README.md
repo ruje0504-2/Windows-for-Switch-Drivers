@@ -475,3 +475,25 @@ Earlier boots repeatedly logged volmgr 46. The absence of a new initialization
 error is progress, but **no forced crash or actual dump capture was performed**.
 The retained postboot JSON is 14,769 bytes, SHA256
 `80a13bbce2f0d8e70915ac0463dfd7b449a144915c7198ae5b7f6603d1a2f407`.
+
+### Offline dump identity and deployment
+
+The per-card build records the first 12 Git hex digits, a `_dirty` suffix for
+local changes, and a UTC FILETIME in the v2 dump receipts. The original 64
+bytes are the v1 registry ABI. Bytes 64–87 hold BuildId, 88–95 BuildTimeUtc,
+and 96–99 ExtensionSize. The v2 record is 104 bytes. The dump slot extension
+is capped at 60 KiB. Runtime, LastPrepare and LastRelease are separate values
+under the nvtsdhc service's Parameters\\DumpPreparation key.
+
+For the local WDK build, run `python3 build-arm64.py ddr200 OUT --target PATH/winarm-target.h`
+from this directory, or choose `generic OUT` for the non-Lite sample. Use the
+target header generated for the physical card. The Windows WDM build entry
+also supplies the identity for the bounded SDR104 and DDR200 variants.
+
+On the target, disable hibernation with `powercfg /h off` and perform a full
+boot. Run `python winarm/verify-deployment.py --manifest packages.json` with
+native Windows Python. It resolves the bound INF through SetupAPI and checks
+the active and DriverStore SYS hashes, both loaded identities and preparation
+state against the signed Lite package. The optional `--disable-hibernation`
+switch runs powercfg before checking. Use `--read-receipt FILE` to read a
+saved v1 or v2 receipt.

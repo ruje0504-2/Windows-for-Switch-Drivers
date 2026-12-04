@@ -1442,6 +1442,9 @@ typedef struct _SDHC_EXTENSION {
 
 } SDHC_EXTENSION, *PSDHC_EXTENSION;
 
+/* Leave room for SDPORT's own dump-slot bookkeeping. */
+C_ASSERT(sizeof(SDHC_EXTENSION) <= 60 * 1024);
+
 // ---------------------------------------------------------------------------
 // PCI Config definitions
 // ---------------------------------------------------------------------------

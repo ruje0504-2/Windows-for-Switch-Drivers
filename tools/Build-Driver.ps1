@@ -50,6 +50,17 @@ $cflags = @(
   "/imsvc$Inc\km\crt", "/imsvc$Inc\km", "/imsvc$Inc\shared", "/imsvc$KmdfInc"
 ) + ($ExtraIncludes | ForEach-Object { "/imsvc$($_ -replace '^\$Kits', $Kits)" }) + ($Defines | ForEach-Object { "/D$_" })
 
+if ($Wdm -and $Name -eq 'nvtsdhc' -and $Defines -contains 'NV_T214_SDR104=1') {
+  $repo = Split-Path $PSScriptRoot -Parent
+  $commit = (git -C $repo rev-parse HEAD)
+  if ($LASTEXITCODE -ne 0) { throw 'Cannot identify nvtsdhc source commit' }
+  $changes = git -C $repo status --porcelain --untracked-files=normal
+  if ($LASTEXITCODE -ne 0) { throw 'Cannot determine nvtsdhc worktree state' }
+  $id = $commit.Substring(0, 12)
+  if ($changes) { $id += '_dirty' }
+  $cflags += "/DNV_T214_BUILD_ID=$id", "/DNV_T214_BUILD_TIME_UTC=$([DateTime]::UtcNow.ToFileTimeUtc())ULL"
+}
+
 $objs = @()
 foreach ($s in @($Sources) + (Join-Path $PSScriptRoot 'kmdf_support.c')) {
   $src = (Resolve-Path $s).Path

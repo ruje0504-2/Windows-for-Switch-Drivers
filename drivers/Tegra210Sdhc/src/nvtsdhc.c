@@ -732,6 +732,19 @@ NvDiagThread(
 }
 #endif
 
+#if NV_T214_CRASHDUMP
+/* This is the boot storage miniport. Persist to the hive after the stack
+ * has initialized, never while DriverEntry or slot initialization owns it. */
+static VOID T214RuntimeReady(PDRIVER_OBJECT Driver, PVOID Context, ULONG Count)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Count);
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    T214RecordDumpPrepReceipt(0, STATUS_SUCCESS, 0);
+}
+#endif
+
 #ifdef ALLOC_PRAGMA
     #pragma alloc_text(INIT, DriverEntry)
 #endif
@@ -837,7 +850,14 @@ Return Value:
     UNREFERENCED_PARAMETER(RegistryPath);
 #endif
 
+#if NV_T214_CRASHDUMP
+    NTSTATUS status = SdPortInitialize(DriverObject, RegistryPath, &InitializationData);
+    if (DriverObject != NULL && NT_SUCCESS(status))
+        IoRegisterDriverReinitialization(DriverObject, T214RuntimeReady, NULL);
+    return status;
+#else
     return SdPortInitialize(DriverObject, RegistryPath, &InitializationData);
+#endif
 }
 
 NTSTATUS

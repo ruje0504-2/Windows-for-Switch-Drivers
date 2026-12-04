@@ -46,6 +46,13 @@ static USHORT T214DumpTimeoutError(PSDHC_EXTENSION s, PSDPORT_REQUEST request, U
 #define NV_DUMP_EXPORT
 #endif
 
+/* Preserve the ARM64 v1 prefix for existing registry readers. BuildTimeUtc
+ * is a Windows FILETIME (100 ns since 1601-01-01 UTC), supplied at build. */
+#ifndef NV_T214_BUILD_ID
+#error "Use the nvtsdhc build script to supply build identity"
+#endif
+#define NV_DUMP_STRING1(x) #x
+#define NV_DUMP_STRING(x) NV_DUMP_STRING1(x)
 typedef struct _NV_DUMP_PREP_RECEIPT {
     ULONG Version;
     ULONG DriverVer;
@@ -59,11 +66,19 @@ typedef struct _NV_DUMP_PREP_RECEIPT {
     ULONGLONG PerfCounter;
     ULONGLONG PerfFreq;
     ULONG_PTR Routine;
+    CHAR BuildId[24];
+    ULONGLONG BuildTimeUtc;
+    ULONG ExtensionSize;
+    ULONG Reserved;
 } NV_DUMP_PREP_RECEIPT;
 
-#ifdef _NTDDK_
-C_ASSERT(sizeof(NV_DUMP_PREP_RECEIPT) == 64);
-#endif
+C_ASSERT(FIELD_OFFSET(NV_DUMP_PREP_RECEIPT, BuildId) == 64);
+C_ASSERT(FIELD_OFFSET(NV_DUMP_PREP_RECEIPT, BuildTimeUtc) == 88);
+C_ASSERT(FIELD_OFFSET(NV_DUMP_PREP_RECEIPT, ExtensionSize) == 96);
+C_ASSERT(TYPE_ALIGNMENT(NV_DUMP_PREP_RECEIPT) == 8);
+C_ASSERT(sizeof(NV_DUMP_PREP_RECEIPT) == 104);
+C_ASSERT(sizeof(NV_DUMP_STRING(NV_T214_BUILD_ID)) <= 24);
+C_ASSERT(NV_T214_BUILD_TIME_UTC > 0);
 
 static volatile LONG g_DumpPrepSeq;
 static volatile LONG64 g_DumpPrepState;
@@ -89,7 +104,11 @@ static VOID T214RecordDumpPrepReceipt(ULONG Action, NTSTATUS Status, ULONG Seq)
     LONG64 state = InterlockedCompareExchange64(&g_DumpPrepState, 0, 0);
     NV_DUMP_PREP_RECEIPT receipt;
     RtlZeroMemory(&receipt, sizeof(receipt));
-    receipt.Version = 1;
+    receipt.Version = 2;
+    RtlCopyMemory(receipt.BuildId, NV_DUMP_STRING(NV_T214_BUILD_ID),
+                  sizeof(NV_DUMP_STRING(NV_T214_BUILD_ID)));
+    receipt.BuildTimeUtc = NV_T214_BUILD_TIME_UTC;
+    receipt.ExtensionSize = sizeof(SDHC_EXTENSION);
     receipt.DriverVer = NV_T214_DUMP_DRIVER_VER;
     receipt.Action = Action;
     receipt.Seq = Seq;
@@ -97,7 +116,7 @@ static VOID T214RecordDumpPrepReceipt(ULONG Action, NTSTATUS Status, ULONG Seq)
     receipt.Status = Status;
     receipt.Refs = (ULONG)state;
     receipt.Ready = (state & (LONG64)NV_T214_DUMP_READY_BIT) ? 1u : 0u;
-    receipt.Routine = Action == 1 ? (ULONG_PTR)&DumpPreInitialize : (ULONG_PTR)&DumpUninitialize;
+    receipt.Routine = Action == 0 ? (ULONG_PTR)&DriverEntry : Action == 1 ? (ULONG_PTR)&DumpPreInitialize : (ULONG_PTR)&DumpUninitialize;
 #ifdef _NTDDK_
     LARGE_INTEGER sysTime, perfFreq;
     KeQuerySystemTime(&sysTime);
@@ -119,7 +138,7 @@ static VOID T214RecordDumpPrepReceipt(ULONG Action, NTSTATUS Status, ULONG Seq)
             InitializeObjectAttributes(&attr, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, paramKey, NULL);
             if (NT_SUCCESS(ZwCreateKey(&prepKey, KEY_SET_VALUE, &attr, 0, NULL,
                                        REG_OPTION_NON_VOLATILE, NULL))) {
-                RtlInitUnicodeString(&name, Action == 1 ? L"LastPrepare" : L"LastRelease");
+                RtlInitUnicodeString(&name, Action == 0 ? L"Runtime" : Action == 1 ? L"LastPrepare" : L"LastRelease");
                 if (NT_SUCCESS(ZwSetValueKey(prepKey, &name, 0, REG_BINARY, &receipt, sizeof(receipt)))) {
                     ZwFlushKey(prepKey);
                 }

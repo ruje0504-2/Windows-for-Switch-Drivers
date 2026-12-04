@@ -50,6 +50,14 @@ def target_header(visible):
 prefix = r'''
 #include <assert.h>
 #include <stdint.h>
+#include <stddef.h>
+typedef char CHAR;
+#define FIELD_OFFSET(t, f) offsetof(t, f)
+#define TYPE_ALIGNMENT(t) _Alignof(t)
+#define C_ASSERT(x) _Static_assert(x, #x)
+#define NV_T214_BUILD_ID 12345678abcd_dirty
+#define NV_T214_BUILD_TIME_UTC 123456789ULL
+static void DriverEntry(void) {}
 #include <stdbool.h>
 #include <string.h>
 #include <stdio.h>
@@ -472,6 +480,8 @@ body += r'''
 static void T214HostDumpPrepReceipt(const void *raw){
  const NV_DUMP_PREP_RECEIPT *r=(const NV_DUMP_PREP_RECEIPT *)raw;
  receipt_calls++;
+ assert(r->Version==2 && !strcmp(r->BuildId,"12345678abcd_dirty"));
+ assert(r->ExtensionSize==sizeof(SDHC_EXTENSION) && r->BuildTimeUtc==123456789ULL);
  last_receipt_ver=r->DriverVer;last_receipt_action=r->Action;
  last_receipt_status=r->Status;last_receipt_refs=r->Refs;last_receipt_ready=r->Ready;
 }
@@ -1013,6 +1023,8 @@ int main(void){
  puts("PASS: DumpPreInitialize/HIGH_LEVEL takeover, Dump_Open ACMD41 S18R=0 & inhibit poll, 239 ms 1.8V physical-card model, pad restore on failure, I2C5 CAR/bus-clear recovery, 128-block CMD25 PIO, level-ready synthesis, 1.8V SDR25, identity and WINARM bounds");
 }
 '''
+
+subprocess.run(['python3', str(root / 'tests/test-deployment.py')], check=True)
 
 with tempfile.TemporaryDirectory(prefix='lite-crashdump-') as temp:
     path = Path(temp)
