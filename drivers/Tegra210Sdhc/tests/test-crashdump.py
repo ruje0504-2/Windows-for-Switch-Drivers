@@ -1198,8 +1198,22 @@ subprocess.run(['python3', str(root / 'tests/test-deployment.py')], check=True)
 
 with tempfile.TemporaryDirectory(prefix='lite-crashdump-') as temp:
     path = Path(temp)
+    # Use the production preprocessor guard even with a claimed board allocation.
+    probe = '#define C_ASSERT(x) _Static_assert(x, #x)\n#include "t214_pmc.h"\n'
+    for number, board_slot, error in [
+            (0, 0, 'reserved'), (1, 1, 'reserved'), (20, 20, 'reserved'), (41, 41, 'reserved'),
+            (49, 49, 'reserved'), (63, 63, 'reserved'), (188, 188, 'reserved'), (190, 190, 'reserved'),
+            (191, 191, 'reserved'), (200, 200, 'reserved'), (299, 299, 'reserved'),
+            (0x444, 0x444, 'Invalid'), (199, None, 'board profile'), (199, 198, 'board profile')]:
+        flags = [f'-DNV_T214_DUMP_STAGE_SCRATCH={number}']
+        if board_slot is not None:
+            flags.append(f'-DNV_T214_BOARD_DUMP_SCRATCH={board_slot}')
+        result = subprocess.run(['clang', '-std=c11', '-fsyntax-only', '-x', 'c', '-I', str(root / 'src'),
+                                 *flags, '-'], input=probe, text=True, capture_output=True)
+        assert result.returncode and error in result.stderr, (flags, result.stderr)
+    print('PASS absolute PMC offsets 0x450/0x4fc/0x62c/0xa00, reserved SCRATCH0 and firmware negative compiles')
     for scratch in (['-DNV_T214_CRASHDUMP=0'], ['-DNV_T214_CRASHDUMP=1'],
-                    ['-DNV_T214_CRASHDUMP=1', '-DNV_T214_DUMP_STAGE_SCRATCH=63']):
+                    ['-DNV_T214_CRASHDUMP=1', '-DNV_T214_DUMP_STAGE_SCRATCH=199', '-DNV_T214_BOARD_DUMP_SCRATCH=199']):
         subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                         *scratch, '-I', str(root / 'src'), str(root / 'tests/test-dump-logic.c'),
                         '-o', str(path / 'logic')], check=True)
@@ -1213,7 +1227,7 @@ with tempfile.TemporaryDirectory(prefix='lite-crashdump-') as temp:
                             '-Wno-unused-but-set-variable', '-Wno-unknown-pragmas',
                             '-fsanitize=address,undefined', '-g', '-I', str(root / 'src'), f'-DNV_T214_CRASHDUMP={enabled}',
                             f'-DNV_T214_DDR200={ddr}', f'-DNV_PIO_BUFFERED={buffered}',
-                            *(['-DNV_T214_DUMP_STAGE_SCRATCH=63'] if buffered else []),
+                            *(['-DNV_T214_DUMP_STAGE_SCRATCH=199', '-DNV_T214_BOARD_DUMP_SCRATCH=199'] if buffered else []),
                             str(path / 'test.c'), '-o', str(path / 'test')], check=True)
             subprocess.run([str(path / 'test')], check=True)
         # Existing DMA/filter/power tests also run against both partition views.

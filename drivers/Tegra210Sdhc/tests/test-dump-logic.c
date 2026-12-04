@@ -9,6 +9,7 @@ typedef uint8_t UCHAR, *PUCHAR;
 typedef uint16_t USHORT;
 typedef uint64_t ULONGLONG;
 typedef int NTSTATUS;
+#define C_ASSERT(x) _Static_assert(x, #x)
 #define NT_SUCCESS(st) ((st) >= 0)
 enum { STATUS_DEVICE_BUSY = -1, STATUS_IO_DEVICE_ERROR = -2 };
 enum { SDHC_IS_CMD_COMPLETE = 1, SDHC_ES_CMD_TIMEOUT = 1, SDHC_ES_DATA_TIMEOUT = 16,
@@ -59,6 +60,12 @@ static void T214Write(PUCHAR base, ULONG offset, ULONG value)
 int main(void)
 {
 #if NV_T214_CRASHDUMP
+    C_ASSERT(T214_PMC_SCRATCH_REG(0) == 0x450);
+    C_ASSERT(T214_PMC_SCRATCH_REG(24) == 0x4fc);
+    C_ASSERT(T214_PMC_SCRATCH_REG(43) == 0x62c);
+    C_ASSERT(T214_PMC_SCRATCH_REG(56) == 0xa00);
+    C_ASSERT(T214_PMC_SCRATCH_REG(299) == 0xdcc);
+    C_ASSERT(T214_PMC_NO_IOPOWER == 0x444 && T214_PMC_PWR_DET_VAL == 0x4e4);
     SDHC_EXTENSION s = {.CrashdumpMode = 1, .T214DumpLastCmd = T214_STAGE_NO_CMD};
     T214ArmDumpWait(&s, SDHC_IS_CMD_COMPLETE);
     while (!T214ChargeDumpPoll(&s)) {}
@@ -101,7 +108,7 @@ int main(void)
     assert(writes == 0);
     irql = 15;
     T214StageMark(&s, T214StageSlot, 0);
-    assert(writes == 1 && lastOffset == T214_SCRATCH_OFFSET);
+    assert(writes == 1 && lastOffset == 0xc3c); /* simulated SCRATCH199 in the RTC mapping */
 #endif
     T214StageCommand(&s, &cmd);
     assert(g_T214DumpStageLog.Words[g_T214DumpStageLog.Next - 1] == T214StageWord(T214StageAcmd41, 41, 0));

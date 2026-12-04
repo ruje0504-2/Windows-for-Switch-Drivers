@@ -28,21 +28,8 @@ static ULONG T214StageWord(ULONG stage, ULONG cmd, ULONG detail)
            ((cmd & 0xffu) << 12) | (detail & 0xfffu);
 }
 
-/* The macro takes a regular PMC_SCRATCH register NUMBER, never an MMIO
- * offset. The disjoint banks skip all power, secure and reserved registers.
- * The owner must confirm use of the chosen register across the boot chain. */
+#include "t214_pmc.h"
 #ifdef NV_T214_DUMP_STAGE_SCRATCH
-#if NV_T214_DUMP_STAGE_SCRATCH < 0 || NV_T214_DUMP_STAGE_SCRATCH > 299
-#error "Expected a Tegra210 PMC_SCRATCH number in 0..299"
-#elif NV_T214_DUMP_STAGE_SCRATCH <= 23
-#define T214_SCRATCH_OFFSET (0x50u + 4u * NV_T214_DUMP_STAGE_SCRATCH)
-#elif NV_T214_DUMP_STAGE_SCRATCH <= 42
-#define T214_SCRATCH_OFFSET (0xfcu + 4u * (NV_T214_DUMP_STAGE_SCRATCH - 24))
-#elif NV_T214_DUMP_STAGE_SCRATCH <= 55
-#define T214_SCRATCH_OFFSET (0x22cu + 4u * (NV_T214_DUMP_STAGE_SCRATCH - 43))
-#else
-#define T214_SCRATCH_OFFSET (0x600u + 4u * (NV_T214_DUMP_STAGE_SCRATCH - 56))
-#endif
 static PUCHAR T214PreparedDumpPmc(VOID);
 static VOID T214Write(PUCHAR base, ULONG offset, ULONG value);
 #endif

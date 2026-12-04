@@ -4,6 +4,7 @@
  * This file is included only by the HDH-001 SDR104 build of nvtsdhc.c.
  */
 #include "../../common/tegra_i2c5_gate.h"
+#include "t214_pmc.h"
 #define T214_DMA_BYTES (1024u * 512u)
 #define T214_DMA_ALLOC (T214_DMA_BYTES + PAGE_SIZE)
 #define T214_IO_BIT (1u << 12)
@@ -346,12 +347,12 @@ static NTSTATUS T214Power(PSDHC_EXTENSION s, BOOLEAN On)
         goto power_failed;
     }
     T214PortWait(s, 10000);
-    T214Write(s->T214Pmc, 0x444, T214Read(s->T214Pmc, 0x444) | T214_IO_BIT);
-    T214Write(s->T214Pmc, 0x4e4, T214Read(s->T214Pmc, 0x4e4) | T214_IO_BIT);
+    T214Write(s->T214Pmc, T214_PMC_NO_IOPOWER, T214Read(s->T214Pmc, T214_PMC_NO_IOPOWER) | T214_IO_BIT);
+    T214Write(s->T214Pmc, T214_PMC_PWR_DET_VAL, T214Read(s->T214Pmc, T214_PMC_PWR_DET_VAL) | T214_IO_BIT);
     s->T214CardOn = FALSE;
     s->T214Voltage18 = FALSE; s->T214Tuned = FALSE;
-    if (s->CrashdumpMode && (!(T214Read(s->T214Pmc, 0x444) & T214_IO_BIT) ||
-                             !(T214Read(s->T214Pmc, 0x4e4) & T214_IO_BIT))) {
+    if (s->CrashdumpMode && (!(T214Read(s->T214Pmc, T214_PMC_NO_IOPOWER) & T214_IO_BIT) ||
+                             !(T214Read(s->T214Pmc, T214_PMC_PWR_DET_VAL) & T214_IO_BIT))) {
         st = STATUS_DEVICE_POWER_FAILURE;
         goto power_failed;
     }
@@ -375,8 +376,8 @@ static NTSTATUS T214Power(PSDHC_EXTENSION s, BOOLEAN On)
         restorePads = FALSE;
     }
     if (!On) return STATUS_SUCCESS;
-    T214Write(s->T214Pmc, 0x444, T214Read(s->T214Pmc, 0x444) & ~T214_IO_BIT);
-    if (s->CrashdumpMode && (T214Read(s->T214Pmc, 0x444) & T214_IO_BIT)) {
+    T214Write(s->T214Pmc, T214_PMC_NO_IOPOWER, T214Read(s->T214Pmc, T214_PMC_NO_IOPOWER) & ~T214_IO_BIT);
+    if (s->CrashdumpMode && (T214Read(s->T214Pmc, T214_PMC_NO_IOPOWER) & T214_IO_BIT)) {
         st = STATUS_DEVICE_POWER_FAILURE;
         goto power_failed;
     }
@@ -409,8 +410,8 @@ power_failed:
          * VDD and isolate the host pads before returning the original error. */
         SdhcWriteRegisterUchar(s, SDHC_POWER_CONTROL, 0);
         if (cardControlValid) T214CardPower(s, FALSE);
-        T214Write(s->T214Pmc, 0x444, T214Read(s->T214Pmc, 0x444) | T214_IO_BIT);
-        (VOID)T214Read(s->T214Pmc, 0x444);
+        T214Write(s->T214Pmc, T214_PMC_NO_IOPOWER, T214Read(s->T214Pmc, T214_PMC_NO_IOPOWER) | T214_IO_BIT);
+        (VOID)T214Read(s->T214Pmc, T214_PMC_NO_IOPOWER);
         if (restorePads) (VOID)T214SetDumpPads(s, savedPads, FALSE);
         s->T214CardOn = FALSE;
         s->T214Tuned = FALSE;
@@ -430,7 +431,7 @@ static NTSTATUS T214SetBusVoltage(PSDHC_EXTENSION s, SDPORT_BUS_VOLTAGE Voltage)
     if (Voltage == SdBusVoltage33 && s->T214CardOn && !s->T214Voltage18 &&
         (!s->CrashdumpMode ||
          (s->T214DumpFreshPower && s->T214Pmc != NULL &&
-          !(T214Read(s->T214Pmc, 0x444) & T214_IO_BIT)))) {
+          !(T214Read(s->T214Pmc, T214_PMC_NO_IOPOWER) & T214_IO_BIT)))) {
         s->T214DumpFreshPower = FALSE;
         SdhcWriteRegisterUchar(s, SDHC_POWER_CONTROL, SDHC_PC_3_3V | SDHC_PC_BUS_POWER);
         T214PortWait(s, 1000);
@@ -454,7 +455,7 @@ static NTSTATUS T214Signaling(PSDHC_EXTENSION s, BOOLEAN Enable)
     st = T214Ldo2(s, 1800, TRUE);
     if (!NT_SUCCESS(st)) goto fail;
     T214Stall(s, 150);
-    T214Write(s->T214Pmc, 0x4e4, T214Read(s->T214Pmc, 0x4e4) & ~T214_IO_BIT);
+    T214Write(s->T214Pmc, T214_PMC_PWR_DET_VAL, T214Read(s->T214Pmc, T214_PMC_PWR_DET_VAL) & ~T214_IO_BIT);
     for (ULONG off = 0x3000; off <= 0x3014; off += 4)
         T214Write(s->T214Misc, off, T214Read(s->T214Misc, off) | (1u << 12));
     s->T214Voltage18 = TRUE;

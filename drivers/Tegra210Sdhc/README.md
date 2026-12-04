@@ -509,7 +509,13 @@ takeover and precedes the physical power cycle on this controller.
 
 The default build writes the ring in RAM. An owner-confirmed regular
 PMC_SCRATCH **number** can be supplied as `NV_T214_DUMP_STAGE_SCRATCH`.
-Confirm its reservation against the board TRM, bootloader, firmware and OS.
+The 4 KiB window starts at RTC 0x7000E000. PMC register offsets add 0x400.
+The driver excludes 0–191 and 200–299 conservatively around the BootROM/RCM,
+warmboot SDRAM, loader and UEFI handoff registers. The remaining numbers
+have no implicit allocation. Only a board profile whose boot chain explicitly
+assigns its mailbox via NV_T214_BOARD_DUMP_SCRATCH may select the matching
+number. Check the exact BootROM, hekate, Atmosphère, UEFI and OS reservation
+before defining that board field. The public host test models a fictitious allocation.
 No register has been selected for the development packages. When enabled,
 the normal driver reinitialization callback verifies HIDREV and persists a recognized word as
 REG_DWORD LastDumpStage under DumpPreparation at PASSIVE, then clears
