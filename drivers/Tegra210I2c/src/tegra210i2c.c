@@ -86,7 +86,7 @@ typedef struct _TEGRA_I2C_DEVICE {
     LIST_ENTRY Pending;
     WDFWORKITEM Worker;
     PEX_TIMER PollTimer;        /* One waiter: PnP setup/self-test or the current FIFO head. */
-    KEVENT Idle;                /* Signaled after the last SpbRequestComplete returns. */
+    KEVENT Idle;                /* Cleared only when Stop closes a busy controller. */
     BOOLEAN Online, Busy;
     /* Only the current executor uses Bounce. */
     UCHAR Bounce[I2C_MAX_TRANSFER];
@@ -618,17 +618,21 @@ static NTSTATUS TegraI2cExecuteRequest(PTEGRA_I2C_DEVICE Dev, const TEGRA_I2C_TA
 static VOID TegraI2cCompleteActive(PTEGRA_I2C_DEVICE Dev, PTEGRA_I2C_REQUEST Entry)
 {
     KIRQL Irql;
+    BOOLEAN NotifyIdle = FALSE;
     WdfRequestSetInformation((WDFREQUEST)Entry->Request, Entry->FinalInformation);
     SpbRequestComplete(Entry->Request, Entry->FinalStatus);
     /* Request and its context can already be gone here. */
     KeAcquireSpinLock(&Dev->QueueLock, &Irql);
     if (IsListEmpty(&Dev->Pending)) {
         Dev->Busy = FALSE;
-        KeSetEvent(&Dev->Idle, IO_NO_INCREMENT, FALSE);
+        NotifyIdle = !Dev->Online;
     } else {
         WdfWorkItemEnqueue(Dev->Worker);
     }
     KeReleaseSpinLock(&Dev->QueueLock, Irql);
+    /* Admission is already closed. This is the retiring owner's last device
+     * access, including when the owner is an inline caller or EvtCancel. */
+    if (NotifyIdle) KeSetEvent(&Dev->Idle, IO_NO_INCREMENT, FALSE);
 }
 
 static VOID TegraI2cEvtCancel(WDFREQUEST Request)
@@ -718,7 +722,6 @@ static VOID TegraI2cRunRequest(WDFDEVICE Controller, SPBTARGET Target, SPBREQUES
     InsertTailList(&Dev->Pending, &Entry->Link);
     if (!Dev->Busy) {
         Dev->Busy = TRUE;
-        KeClearEvent(&Dev->Idle);
         if (Defer) WdfWorkItemEnqueue(Dev->Worker);
         else RunInline = TRUE;
     }
@@ -730,6 +733,9 @@ static VOID TegraI2cSetOnline(PTEGRA_I2C_DEVICE Dev, BOOLEAN Online)
 {
     KIRQL Irql;
     KeAcquireSpinLock(&Dev->QueueLock, &Irql);
+    /* Arm the drain event exactly once, with admission still locked. A
+     * completion on a live controller never signals a later drain. */
+    if (Dev->Online && !Online && Dev->Busy) KeClearEvent(&Dev->Idle);
     Dev->Online = Online;
     KeReleaseSpinLock(&Dev->QueueLock, Irql);
 }

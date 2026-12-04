@@ -79,7 +79,9 @@ static struct {
     pthread_cond_t changed;
     unsigned admit[MAX_REQUESTS], hardware[MAX_REQUESTS], retire[MAX_REQUESTS];
     unsigned admissions, transfers, completions, allocations, active;
-    unsigned blocked_id, reenter_id;
+    unsigned blocked_id, reenter_id, idle_signals, stop_waiters;
+    bool hold_idle_signal;
+    KIRQL last_signal_irql;
     bool entered, release, gate_waiting, on_worker[MAX_REQUESTS];
     NTSTATUS status[MAX_REQUESTS];
     SIZE_T bytes[MAX_REQUESTS];
@@ -130,11 +132,21 @@ static void KeClearEvent(PKEVENT e) {
 }
 static void KeSetEvent(PKEVENT e, int increment, bool wait) {
     assert(!increment && !wait);
+    if (e == &dev.Idle) {
+        assert(!locked);
+        pthread_mutex_lock(&record.lock);
+        record.last_signal_irql = irql;
+        ++record.idle_signals; pthread_cond_broadcast(&record.changed);
+        while (record.hold_idle_signal) pthread_cond_wait(&record.changed, &record.lock);
+        pthread_mutex_unlock(&record.lock);
+    }
     pthread_mutex_lock(&e->lock); e->set = true;
     pthread_cond_broadcast(&e->changed); pthread_mutex_unlock(&e->lock);
 }
 static void KeWaitForSingleObject(PKEVENT e, int reason, int mode, bool alert, void *timeout) {
-    assert(!locked && irql == PASSIVE_LEVEL && !reason && !mode && !alert && !timeout);
+    assert(!locked && irql == PASSIVE_LEVEL && !reason && !mode && !alert && !timeout && e == &dev.Idle);
+    pthread_mutex_lock(&record.lock); ++record.stop_waiters;
+    pthread_cond_broadcast(&record.changed); pthread_mutex_unlock(&record.lock);
     pthread_mutex_lock(&e->lock);
     while (!e->set) pthread_cond_wait(&e->changed, &e->lock);
     pthread_mutex_unlock(&e->lock);
@@ -271,8 +283,18 @@ static cancel_fn claim_cancel(SPBREQUEST r) {
     r->claimed = true; cancel_fn callback = r->cancel;
     pthread_mutex_unlock(&record.lock); return callback;
 }
+static void wait_queue_empty(void) {
+    for (;;) {
+        KIRQL old;
+        KeAcquireSpinLock(&dev.QueueLock, &old);
+        bool busy = dev.Busy;
+        KeReleaseSpinLock(&dev.QueueLock, old);
+        if (!busy) return;
+        sched_yield();
+    }
+}
 static void idle(void) {
-    KeWaitForSingleObject(&dev.Idle, Executive, KernelMode, FALSE, NULL);
+    wait_queue_empty();
     WdfWorkItemFlush(&worker);
 }
 static void *producer(void *arg) {
@@ -398,9 +420,55 @@ int main(void) {
     dev.SdGate = NULL;
     puts("PASS real cancel callback wakes PASSIVE gate waiter while shared gate stays held");
 
+    /* Gate the last inline owner's out-of-lock notification. Two Stop
+     * callers must both wait, and another admission cannot steal the wake. */
+    start_block(269); SPBREQUEST last = new_request(269);
+    assert(!pthread_create(&head, NULL, inline_head, last)); wait_for_head();
+    pthread_mutex_lock(&record.lock); record.hold_idle_signal = true;
+    unsigned signals = record.idle_signals, waiters = record.stop_waiters;
+    pthread_mutex_unlock(&record.lock);
+    assert(!pthread_create(&stop, NULL, exit_d0, NULL));
+    while (TegraI2cRequestStatus(&dev, last) == STATUS_SUCCESS) sched_yield();
+    unblock_head();
+    pthread_mutex_lock(&record.lock);
+    while (record.idle_signals == signals) pthread_cond_wait(&record.changed, &record.lock);
+    pthread_mutex_unlock(&record.lock);
+    pthread_t other_stop; assert(!pthread_create(&other_stop, NULL, exit_d0, NULL));
+    pthread_mutex_lock(&record.lock);
+    while (record.stop_waiters != waiters+2) pthread_cond_wait(&record.changed, &record.lock);
+    pthread_mutex_unlock(&record.lock);
+    assert(!KeReadStateEvent(&dev.Idle));
+    submit(270, DISPATCH_LEVEL); assert(record.status[270] == STATUS_DEVICE_NOT_READY);
+    pthread_mutex_lock(&record.lock); record.hold_idle_signal = false;
+    pthread_cond_broadcast(&record.changed); pthread_mutex_unlock(&record.lock);
+    assert(!pthread_join(head, NULL) && !pthread_join(stop, NULL) && !pthread_join(other_stop, NULL));
+    assert(record.idle_signals == signals+1 && KeReadStateEvent(&dev.Idle));
+    TegraI2cSetOnline(&dev, TRUE);
+    /* The configured SpbCx queue issues the next request after the prior
+     * completion. Exercise that normal pattern at all three IRQLs as well. */
+    for (unsigned id = 271; id < 280; ++id) {
+        submit(id, (KIRQL)(id % 3)); idle();
+        assert(record.status[id] == STATUS_SUCCESS && record.retire[record.completions-1] == id);
+    }
+    assert(record.idle_signals == signals+1);
+    puts("PASS one drain notification after unlock, two simultaneous Stop waiters, sequential SpbCx delivery");
+
+    start_block(280); last = new_request(280);
+    assert(!pthread_create(&head, NULL, inline_head, last)); wait_for_head();
+    cancel_fn final_cancel = claim_cancel(last);
+    assert(!pthread_create(&stop, NULL, exit_d0, NULL));
+    while (TegraI2cRequestStatus(&dev, last) == STATUS_SUCCESS) sched_yield();
+    unblock_head(); assert(!pthread_join(head, NULL));
+    assert(!KeReadStateEvent(&dev.Idle));
+    dispatch_cancel(last, final_cancel); assert(!pthread_join(stop, NULL));
+    assert(record.status[280] == STATUS_SUCCESS && record.bytes[280] == 1);
+    assert(record.last_signal_irql == DISPATCH_LEVEL && record.idle_signals == signals+2);
+    TegraI2cSetOnline(&dev, TRUE);
+    puts("PASS DISPATCH cancel retires the last committed request and signals drain outside QueueLock");
+
     pthread_mutex_lock(&worker.lock); worker.hold_return = true; pthread_mutex_unlock(&worker.lock);
     submit(260, APC_LEVEL);
-    KeWaitForSingleObject(&dev.Idle, Executive, KernelMode, FALSE, NULL);
+    wait_queue_empty();
     assert(record.status[260] == STATUS_SUCCESS && record.on_worker[260]);
     assert(!pthread_create(&stop, NULL, exit_d0, NULL));
     pthread_mutex_lock(&worker.lock);
