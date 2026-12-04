@@ -1,62 +1,82 @@
-"""Execute the real ISR/timer with a simulated D0 clock and touch FIFO."""
+"""Execute production FTM4 parsing, FIFO service, ISR and timer in simulated D0."""
 from pathlib import Path
-import os, re, subprocess, tempfile
-source=(Path(__file__).resolve().parents[1]/'src/switchtouch.c').read_text()
-def body(name):
-    match=re.search(r'^(?:static )?(?:BOOLEAN|VOID|NTSTATUS) '+name+r'\([^;]*?\)\n\{',source,re.M)
-    return source[match.start():source.index('\n}',match.end())+2]
+import os,re,subprocess,tempfile
+src=(Path(__file__).resolve().parents[1]/'src/switchtouch.c').read_text()
+def body(n):
+    m=re.search(r'^(?:static )?(?:BOOLEAN|VOID|USHORT|NTSTATUS) '+n+r'\([^;]*?\)\n\{',src,re.M)
+    return src[m.start():src.index('\n}',m.end())+2]
 prefix=r'''
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 typedef void VOID,*WDFINTERRUPT,*WDFDEVICE,*WDFTIMER;
-typedef unsigned long ULONG; typedef long LONG; typedef int BOOLEAN,NTSTATUS,WDF_POWER_DEVICE_STATE;
-typedef uint64_t ULONGLONG;
+typedef unsigned long ULONG;typedef long LONG;typedef int BOOLEAN,NTSTATUS,WDF_POWER_DEVICE_STATE;
+typedef uint64_t ULONGLONG;typedef uint8_t UCHAR;typedef uint16_t USHORT;
 #define TRUE 1
 #define FALSE 0
 #define STATUS_SUCCESS 0
-#define TOUCH_MAX_CONTACTS 10
-#define POLL_FAST_MS 12
-#define POLL_SLOW_MS 250
+#define NT_SUCCESS(x) ((x)>=0)
 #define WDF_REL_TIMEOUT_IN_MS(x) (x)
 #define UNREFERENCED_PARAMETER(x) (void)(x)
-typedef struct {void *Device,*Timer,*Lock; ULONGLONG D0Time,TraceTime;
- LONG Irqs,Errors,SavedErrors,Events,SavedEvents,Reports,Polls,Held; ULONG LastLandscapeX,LastLandscapeY;
- BOOLEAN Stopping,LevelIrq,SeenLevelIrq,ReportPending;
- struct { BOOLEAN Active; } Contacts[TOUCH_MAX_CONTACTS]; } Device,*PSWTOUCH_DEVICE;
+#define ABS_DIFF(a,b) ((a)>(b)?(a)-(b):(b)-(a))
+typedef struct{int Active,Moving,Released;USHORT X,Y;}TOUCH_CONTACT;
+typedef struct{void *Device,*Timer,*Lock,*Interrupt;ULONGLONG D0Time,TraceTime,WatchdogDue;
+ LONG Irqs,IrqBase,Errors,SavedErrors,Events,SavedEvents,Reports,Polls,Held;
+ ULONG LastLandscapeX,LastLandscapeY,IntReg,InvertX,InvertY;
+ int Stopping,LevelIrq,SeenLevelIrq,ReportPending,VhfReady;
+ TOUCH_CONTACT Contacts[10];}Device,*PSWTOUCH_DEVICE;
 static void *SwTouchGetDevice(void *p){return p;}
 static void *WdfInterruptGetDevice(void *p){return p;}
 static Device *SwTouchGetTimer(void *p){return p;}
-static int locked,reads,reports,fifo;static unsigned delay;static uint64_t now=100;
+static int locked,countReads,eventReads,enables,reports,failEnable;static unsigned delay;
+static uint64_t now=100;static UCHAR fifo[8];static int events;
 static uint64_t KeQueryInterruptTime(void){return now;}
 static void WdfWaitLockAcquire(void *p,void *v){(void)v;assert(p&&!locked);locked=1;}
 static void WdfWaitLockRelease(void *p){assert(p&&locked);locked=0;}
-static void WdfTimerStart(void *p,unsigned ms){assert(p&&locked);delay=ms;}
-static void WdfTimerStop(void *p,int wait){assert(p&&locked&&!wait);delay=0;}
-static int SwTouchServiceLocked(Device *d){assert(locked);if(d->Stopping)return 0;++reads;return fifo;}
-static int SwTouchSendReport(Device *d){assert(locked);++reports;d->ReportPending=0;return 1;}
+static void WdfTimerStart(void *p,unsigned ms){assert(p&&locked&&ms);delay=ms;}
 static long InterlockedIncrement(long *p){return ++*p;}
-static void SwTouchTrace(const void *s, ULONG x){(void)s;(void)x;}
+static void SwTouchTrace(const void *s,ULONG x){(void)s;(void)x;}
+static int SwTouchSendReport(Device *d){assert(locked);++reports;d->ReportPending=0;
+ for(int i=0;i<10;++i)d->Contacts[i].Released=0;return 1;}
+static int SwTouchXfer(Device *d,UCHAR *cmd,unsigned cn,UCHAR *out,unsigned n){
+ assert(locked);
+ if(n==2){assert(cn==3 && cmd[0]==0xb6 && cmd[2]==0x23);++countReads;out[1]=events*2;return 0;}
+ if(n==8){assert(cn==1 && cmd[0]==0x85 && events);++eventReads;--events;memcpy(out,fifo,8);return 0;}
+ assert(!n && !out && cn==4 && cmd[0]==0xb6 && !cmd[1] && cmd[2]==d->IntReg && cmd[3]==0x41);
+ ++enables;return failEnable?-1:0;}
+static void packet(unsigned id){memset(fifo,0,sizeof(fifo));fifo[0]=id;events=1;}
 '''
+defs='\n'.join(re.findall(r'^#define (?:TOUCH_MAX_CONTACTS|TOUCH_WIDTH|TOUCH_HEIGHT|X_REAL_MAX|Y_REAL_MAX|EDGE_OFFSET|EV_ENTER|EV_MOTION|EV_LEAVE|CMD_READ_ONE_EVENT|INT_ENABLE_VALUE|POLL_FAST_MS|POLL_SLOW_MS|TOUCH_WATCHDOG_MS|JITTER_UNITS)\s+[^\n]+',src,re.M))
 tests=r'''
 int main(void){
- Device d={.LevelIrq=1};d.Device=d.Timer=d.Lock=&d;
- assert(SwTouchD0Entry(&d,0)==0 && d.Stopping);d.Stopping=0;
- SwTouchEvtTimer(&d);assert(reads==1 && delay==12);
- now+=20000000;SwTouchEvtTimer(&d);assert(delay==250);
- fifo=1;SwTouchEvtIsr(&d,0);assert(d.SeenLevelIrq && !delay);
- int prior=reads;SwTouchEvtTimer(&d);assert(reads==prior && !delay);
- d.Contacts[0].Active=1;SwTouchEvtIsr(&d,0);assert(delay==33);prior=reads;
- SwTouchEvtTimer(&d);assert(reports==1 && reads==prior && delay==33);
- d.Contacts[0].Active=0;d.ReportPending=1;SwTouchEvtTimer(&d);assert(reports==2 && !delay);
- SwTouchD0Entry(&d,0);assert(!d.SeenLevelIrq);d.LevelIrq=0;d.Stopping=0;
- SwTouchEvtIsr(&d,0);assert(!d.SeenLevelIrq && delay==12);
- now+=20000001;SwTouchEvtTimer(&d);assert(delay==250);
- puts("PASS touch IRQ takeover, no idle FIFO reads, bounded startup, held contacts and fallback");
+ Device d={.VhfReady=1,.IntReg=0x2c};d.Device=d.Timer=d.Lock=&d;
+ SwTouchD0Entry(&d,0);d.Stopping=0;now+=90000000;
+ SwTouchEvtTimer(&d);assert(delay==12 && countReads==1); /* no IRQ */
+ d.Interrupt=&d;SwTouchEvtIsr(&d,0);assert(!d.SeenLevelIrq&&delay==250);
+ packet(EV_ENTER);SwTouchEvtIsr(&d,0);assert(d.Contacts[0].Active&&delay==12); /* edge with contact */
+ packet(EV_LEAVE);SwTouchEvtIsr(&d,0);assert(!d.Contacts[0].Active&&delay==250);
+ d.LevelIrq=1;SwTouchEvtIsr(&d,0);assert(d.SeenLevelIrq&&delay==1000);
+ int c=countReads,ev=eventReads;now+=10000000;SwTouchEvtTimer(&d);
+ assert(countReads==c+1&&eventReads==ev&&delay==1000); /* one count transfer */
+ packet(EV_ENTER);SwTouchEvtIsr(&d,0);assert(delay==33);
+ c=countReads;now+=330000;SwTouchEvtTimer(&d);assert(countReads==c&&delay==33);
+ /* IRQ went silent. Watchdog consumes ready, re-enables INT and lifts stale contacts. */
+ packet(0x10);now=d.WatchdogDue;int old=reports;SwTouchEvtTimer(&d);
+ assert(!d.SeenLevelIrq && enables==1 && !d.Contacts[0].Active && reports==old+1 && delay==12);
+ packet(EV_ENTER);SwTouchEvtIsr(&d,0);assert(d.SeenLevelIrq&&delay==33);
+ /* Reset seen by ISR itself cannot confirm its newly reenabled generation. */
+ failEnable=1;packet(0x10);SwTouchEvtIsr(&d,0);assert(!d.SeenLevelIrq && enables==2 && delay==12);
+ failEnable=0;SwTouchEvtIsr(&d,0);assert(d.SeenLevelIrq);
+ packet(EV_ENTER);now=d.WatchdogDue;SwTouchEvtTimer(&d);
+ assert(!d.SeenLevelIrq && d.Contacts[0].Active && delay==12); /* missed normal IRQ */
+ SwTouchD0Entry(&d,0);d.Stopping=0;assert(!d.SeenLevelIrq && d.IrqBase==d.Irqs);
+ puts("PASS no-IRQ 12 ms, edge 250/12 ms, confirmed idle single-transfer watchdog, missed IRQ, FTM4 reset and failed INT reenable");
 }
 '''
 with tempfile.TemporaryDirectory() as t:
-    c=Path(t)/'touch.c'; exe=c.with_suffix('')
-    c.write_text(prefix+'\n'.join(body(n) for n in ('SwTouchActive','SwTouchScheduleLocked','SwTouchEvtIsr','SwTouchEvtTimer','SwTouchD0Entry'))+tests)
+    c=Path(t)/'touch.c';exe=c.with_suffix('')
+    names=('SwTouchScale','SwTouchEnableIrq','SwTouchParse','SwTouchServiceLocked','SwTouchActive','SwTouchScheduleLocked','SwTouchEvtIsr','SwTouchEvtTimer','SwTouchD0Entry')
+    c.write_text(prefix+defs+'\n'+'\n'.join(body(n) for n in names)+tests)
     subprocess.run([os.environ.get('CC','clang'),'-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(c),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
