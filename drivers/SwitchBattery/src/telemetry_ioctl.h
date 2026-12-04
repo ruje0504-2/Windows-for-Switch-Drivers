@@ -6,7 +6,7 @@
 #define SWBAT_TELEMETRY_VALID 1u
 #define SWBAT_TELEMETRY_MAX_AGE_MS 6000u
 /* Battery-terminal net power, NOT charger input / CPU / GPU power.
- * Positive = into the battery, negative = discharging. Cached polling only. */
+ * Positive = into the battery, negative = discharging. A stale HUD read refreshes the gauge. */
 typedef struct {
     unsigned int Version, Flags, VoltageUv;
     int CurrentUa, PowerUw;

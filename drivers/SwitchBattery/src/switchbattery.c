@@ -115,7 +115,7 @@ typedef struct _SWBAT_DEVICE {
     WDFTIMER UsbcTimer;
     volatile BOOLEAN Stopping;
     BATTERY_NOTIFY Notify;
-    BOOLEAN NotifyEnabled, NotifyOutside, PdNegotiating;
+    BOOLEAN NotifyEnabled, NotifyOutside;
     ULONGLONG BatteryDue;
     BATTERY_STATUS Last;
     USBC_STATE Usbc;
@@ -483,7 +483,7 @@ static VOID SwBatSchedule(PSWBAT_DEVICE dev, ULONG ms)
     }
 }
 
-static VOID SwBatUsbcPoll(PSWBAT_DEVICE Dev)
+static ULONG SwBatUsbcPoll(PSWBAT_DEVICE Dev)
 {
     USHORT S1 = 0, S2 = 0;
     UCHAR Sys = 0;
@@ -492,14 +492,12 @@ static VOID SwBatUsbcPoll(PSWBAT_DEVICE Dev)
     NTSTATUS Status;
 
     if (!NT_SUCCESS(SwBatRead16(Dev->Pd, BM_STATUS1, &S1)) || !NT_SUCCESS(SwBatRead16(Dev->Pd, BM_STATUS2, &S2))) {
-        Dev->PdNegotiating = FALSE;
         Dev->HostStreak = Dev->SinkStreak = 0;
-        return;
+        return USBC_POLL_MS;
     }
     if (!NT_SUCCESS(SwBatReadRegs(Dev->Charger, CHARGER_SYSSTAT, &Sys, 1))) {
-        Dev->PdNegotiating = FALSE;
         Dev->HostStreak = Dev->SinkStreak = 0;
-        return;
+        return USBC_POLL_MS;
     }
     Inserted = (S1 & BM_INSERT) != 0;
     HostSeen = (S1 & (BM_INSERT | BM_SRC_MODE)) == (BM_INSERT | BM_SRC_MODE) && (S2 & BM_OTG_INSERT) != 0;
@@ -507,8 +505,6 @@ static VOID SwBatUsbcPoll(PSWBAT_DEVICE Dev)
                (Dev->PdBoard == SwBatLite || ((S1 >> BM_DR_SHIFT) & 3) != BM_DR_DFP);
     PartnerPower = ((Sys >> 6) & 3) == 1 || ((Sys >> 6) & 3) == 2;     /* BQ sees input power */
 
-    Dev->PdNegotiating = Dev->Usbc == UsbcIdle ? (Inserted && Dev->StuckPolls < USBC_STUCK_POLLS) :
-        (!Inserted || (Dev->Usbc == UsbcHost ? (!HostSeen || PartnerPower) : HostSeen));
     switch (Dev->Usbc) {
     case UsbcIdle:
         /* v6: inserted, but no role for a while: keep the PD state for the trace. */
@@ -574,13 +570,17 @@ static VOID SwBatUsbcPoll(PSWBAT_DEVICE Dev)
         break;
     }
     if (Dev->Usbc != Old) {
-        Dev->PdNegotiating = Dev->Usbc == UsbcIdle && Inserted;
         SwBatSchedule(Dev,1);
         SwBatTrace(L"UsbcState", Dev->Usbc);
         SwBatTrace(L"UsbcStatus1", S1);
         SwBatTrace(L"UsbcStatus2", S2);
         SwBatTrace(L"UsbcChanges", ++Dev->UsbcChanges);
     }
+    /* Host is sourcing VBUS. Keep the original safety cadence until the
+     * boost is confirmed off, including errors and detach debounce. */
+    if ((Dev->Usbc == UsbcIdle && !Inserted) ||
+        (Dev->Usbc == UsbcSink && SinkSeen && !HostSeen)) return 2000;
+    return USBC_POLL_MS;
 }
 
 /* Windows owns the Lite PD controller. The Lite loader initializes XUSB
@@ -646,15 +646,15 @@ VOID SwBatEvtUsbcTimer(WDFTIMER Timer)
     PSWBAT_DEVICE Dev = SwBatGetDevice(SwBatGetTimer(Timer)->Device);
     WdfWaitLockAcquire(Dev->Lock, NULL);
     if (!Dev->Stopping) {
-        SwBatUsbcPoll(Dev);
-        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(Dev->PdNegotiating ? USBC_POLL_MS : 2000));
+        ULONG period = SwBatUsbcPoll(Dev);
+        WdfTimerStart(Timer,WDF_REL_TIMEOUT_IN_MS(period));
     }
     WdfWaitLockRelease(Dev->Lock);
 }
 
 /* Read-only telemetry piggybacks on the existing battery poll. A failure
  * invalidates power measurements without breaking charge/status management.
- * Caller holds Dev->Lock; public telemetry reads never issue I2C requests. */
+ * Caller holds Dev->Lock. HUD refreshes and battery polls share this conversion. */
 static VOID SwBatSampleTelemetry(PSWBAT_DEVICE Dev, USHORT Vcell)
 {
     USHORT Current=0, Gain=0, Gauge=0;
@@ -668,6 +668,27 @@ static VOID SwBatSampleTelemetry(PSWBAT_DEVICE Dev, USHORT Vcell)
         Status=STATUS_NOT_SUPPORTED;
     Dev->Telemetry.LastStatus=(ULONG)Status;
     if (NT_SUCCESS(Status)) Dev->TelemetryTime=KeQueryInterruptTime();
+}
+
+/* HUD reads refresh only the gauge. Leave charge policy, battc notification
+ * state and the independently armed 30 s battery poll untouched. */
+static VOID SwBatGetTelemetryLocked(PSWBAT_DEVICE d, SWBAT_TELEMETRY_STATUS *out)
+{
+    ULONGLONG now = KeQueryInterruptTime();
+    if (!d->Stopping && (!d->TelemetryTime || !(d->Telemetry.Flags & SWBAT_TELEMETRY_VALID) ||
+        now - d->TelemetryTime > SWBAT_TELEMETRY_MAX_AGE_MS*10000ULL)) {
+        USHORT vcell = 0;
+        NTSTATUS status = SwBatRead16(d->Gauge,GAUGE_VCELL,&vcell);
+        if (NT_SUCCESS(status)) SwBatSampleTelemetry(d,vcell);
+        else {
+            d->Telemetry.Flags = 0;
+            d->Telemetry.LastStatus = (ULONG)status;
+        }
+    }
+    *out = d->Telemetry;
+    ULONGLONG age = d->TelemetryTime ? (KeQueryInterruptTime()-d->TelemetryTime)/10000ULL : MAXULONG;
+    out->SampleAgeMs = age > MAXULONG ? MAXULONG : (ULONG)age;
+    if (d->Stopping || age > SWBAT_TELEMETRY_MAX_AGE_MS) out->Flags &= ~SWBAT_TELEMETRY_VALID;
 }
 
 /* Read gauge + charger into a BATTERY_STATUS. Caller holds Dev->Lock. */
@@ -1128,13 +1149,7 @@ VOID SwBatEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputBu
         Status=WdfRequestRetrieveOutputBuffer(Request,sizeof(*Out),(PVOID *)&Out,NULL);
         if (!NT_SUCCESS(Status)) break;
         WdfWaitLockAcquire(Dev->Lock,NULL);
-        *Out=Dev->Telemetry;
-        ULONGLONG Age=Dev->TelemetryTime ?
-            (KeQueryInterruptTime()-Dev->TelemetryTime)/10000u : MAXULONG;
-        Out->SampleAgeMs=Age>MAXULONG ? MAXULONG : (ULONG)Age;
-        if (Out->SampleAgeMs >= SWBAT_TELEMETRY_MAX_AGE_MS/2) SwBatSchedule(Dev,1);
-        if (Dev->Stopping || Out->SampleAgeMs>SWBAT_TELEMETRY_MAX_AGE_MS)
-            Out->Flags&=~SWBAT_TELEMETRY_VALID;
+        SwBatGetTelemetryLocked(Dev,Out);
         WdfWaitLockRelease(Dev->Lock);
         Bytes=sizeof(*Out);
         break;
