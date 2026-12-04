@@ -801,8 +801,6 @@ static NTSTATUS Start(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     OBJECT_ATTRIBUTES attributes;
     UNREFERENCED_PARAMETER(Previous);
     KeClearEvent(&D->StopEvent);
-    KeInitializeTimerEx(&D->DeadlineTimer, SynchronizationTimer);
-    KeInitializeEvent(&D->SliceElapsed, SynchronizationEvent, FALSE);
     D->SliceTimer = ExAllocateTimer(SliceExpired, &D->SliceElapsed, EX_TIMER_HIGH_RESOLUTION);
     if (!D->SliceTimer) return STATUS_INSUFFICIENT_RESOURCES;
     KIRQL irql;
@@ -838,6 +836,7 @@ static NTSTATUS Stop(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
         (VOID)ZwWaitForSingleObject(D->Thread, FALSE, NULL);
         ZwClose(D->Thread);
         D->Thread = NULL;
+        KeCancelTimer(&D->DeadlineTimer);
         ExDeleteTimer(D->SliceTimer, TRUE, TRUE, NULL);
         D->SliceTimer = NULL;
     }
@@ -998,6 +997,8 @@ static NTSTATUS Add(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     KeInitializeEvent(&D->HidQuiet,NotificationEvent,TRUE);
     KeInitializeEvent(&D->StopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&D->WorkReady, SynchronizationEvent, FALSE);
+    KeInitializeTimerEx(&D->DeadlineTimer, SynchronizationTimer);
+    KeInitializeEvent(&D->SliceElapsed, SynchronizationEvent, FALSE);
     WDF_OBJECT_ATTRIBUTES_INIT(&A);
     A.ParentObject = Device;
     Status = WdfSpinLockCreate(&A, &D->SnapshotLock);

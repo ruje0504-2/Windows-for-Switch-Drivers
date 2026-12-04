@@ -61,7 +61,7 @@ typedef struct {
     unsigned readOnlyHome, failSubmit, inlineCredit, count, txBusy, maxReplies;
     int ignoreRts, corrupt, sendReplies, passive, power, ier, lcr, fcr, mcr, error;
     uint64_t normalQuantum, longestSlice, creditAt, submitAt;
-    unsigned gathers;
+    unsigned gathers, timerInitializations, eventInitializations, postJoinCancels;
     unsigned priority, normalArms, sliceArms, callbacks, canceledSlices, callbackAtDelete;
     uint8_t passiveAtTx[MaxTx];
     uint8_t tx[8], wire[216], fifo[32], reports[128][12];
@@ -110,11 +110,11 @@ static uint64_t KeQueryInterruptTimePrecise(uint64_t *counter)
 }
 static void KeInitializeEvent(KEVENT *event,int type,int state)
 {
-    assert(!irql && type==SynchronizationEvent); atomic_init(event,state);
+    assert(!irql && type==SynchronizationEvent); ++m.eventInitializations; atomic_init(event,state);
 }
 static void KeInitializeTimerEx(KTIMER *timer,int type)
 {
-    assert(!irql && type==SynchronizationTimer); *timer=(KTIMER){0};
+    assert(!irql && type==SynchronizationTimer && !m.timerInitializations++); *timer=(KTIMER){0};
 }
 static int KeSetTimer(KTIMER *timer,LARGE_INTEGER delay,void *dpc)
 {
@@ -131,6 +131,7 @@ static int KeSetTimer(KTIMER *timer,LARGE_INTEGER delay,void *dpc)
 static int KeCancelTimer(KTIMER *timer)
 {
     assert(!irql && timer==&m.d.DeadlineTimer);
+    if (m.joined) ++m.postJoinCancels;
     int old=timer->armed; timer->armed=0; return old;
 }
 static PEX_TIMER ExAllocateTimer(TIMER_CALLBACK cb,void *ctx,unsigned flags)
@@ -358,6 +359,8 @@ static void setup(int passive)
     memset(&m,0,sizeof(m)); irql=0;
     assert(!pthread_mutex_init(&m.irq,NULL) && !pthread_mutex_init(&m.gate,NULL));
     assert(!pthread_cond_init(&m.changed,NULL) && !pthread_mutex_init(&m.d.HidLock,NULL));
+    KeInitializeTimerEx(&m.d.DeadlineTimer,SynchronizationTimer);
+    KeInitializeEvent(&m.d.SliceElapsed,SynchronizationEvent,FALSE);
     atomic_init(&m.d.StopEvent,0); atomic_init(&m.d.WorkReady,0); atomic_init(&m.d.HidQuiet,1);
     m.d.Device=m.d.Interrupt=m.d.SnapshotLock=&m.d;
     m.passive=passive; m.sendReplies=1; m.fifoDepth=32; m.rtsAt=30;
@@ -699,6 +702,7 @@ static void threaded_stop(void)
         pthread_mutex_unlock(&m.gate);
         /* Stop while masked, waiting for the first IRQ, or waiting in legacy PIO. */
         assert(!Stop(&m.d,0));
+        assert(m.postJoinCancels==1 && m.timerInitializations==1 && m.eventInitializations==1);
         assert(m.joined && !m.d.Thread && !m.d.SliceTimer && !m.ier && !m.d.IrqOn);
         assert(!m.d.Stream.used && !m.d.RxCount && !m.d.Awaiting && m.inputs==1);
         assert(m.mcr==0x20 && m.fcr==0x83 && !m.fifoCount);
