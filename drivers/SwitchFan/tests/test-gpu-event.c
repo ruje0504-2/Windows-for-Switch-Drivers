@@ -34,7 +34,7 @@ typedef void EVT_WDF_IO_QUEUE_IO_CANCELED_ON_QUEUE(WDFQUEUE, WDFREQUEST);
 #define NT_SUCCESS(s) ((s)>=0)
 #define NT_ASSERT assert
 #define RTL_NUMBER_OF(a) (sizeof(a)/sizeof(*(a)))
-enum {STATUS_NOT_FOUND=-10,STATUS_NO_MORE_ENTRIES=-9,STATUS_CANCELLED=-8,STATUS_ACCESS_DENIED,STATUS_NOT_SUPPORTED,STATUS_INFO_LENGTH_MISMATCH,
+enum {STATUS_DEVICE_NOT_READY=-12,STATUS_INSUFFICIENT_RESOURCES=-11,STATUS_NOT_FOUND=-10,STATUS_NO_MORE_ENTRIES=-9,STATUS_CANCELLED=-8,STATUS_ACCESS_DENIED,STATUS_NOT_SUPPORTED,STATUS_INFO_LENGTH_MISMATCH,
       STATUS_REVISION_MISMATCH,STATUS_INVALID_PARAMETER,STATUS_DEVICE_BUSY,STATUS_SUCCESS=0};
 #include "../src/gpu_event_types.h"
 typedef struct {
@@ -45,6 +45,7 @@ typedef struct {
     volatile LONG GpuDvfsPolicy;
     struct tg_emc_gpu_vote EmcGpuVote;
 } SWFAN_DEVICE, *PSWFAN_DEVICE;
+static const SWFAN_DEVICE *provider;
 static _Thread_local int locked, outerHeld;
 static int queued;
 static void WdfWorkItemEnqueue(WDFWORKITEM w){assert(w && locked);queued=1;}
@@ -67,7 +68,7 @@ static int WdfRequestForwardToIoQueue(WDFREQUEST r,WDFQUEUE q)
 {
     assert(!locked && ((PSWFAN_DEVICE)q->device)->GpuEvt.Parked>0);
     if(q->before_insert) { q->before_insert(r,q); if(r->completions) return 0; }
-    if(q->fail_forward) return STATUS_CANCELLED;
+    if(q->fail_forward) return q->fail_forward;
     int status=STATUS_DEVICE_BUSY;
     pthread_mutex_lock(&q->framework);
     for(unsigned i=0;i<4;++i) if(!q->requests[i]) { q->requests[i]=r; status=0; break; }
@@ -110,6 +111,10 @@ static void (*completionHook)(WDFREQUEST);
 static void WdfRequestCompleteWithInformation(WDFREQUEST r,int s,size_t n)
 {
     assert(!locked && !outerHeld && r->completions++==0);
+    if (s==STATUS_SUCCESS) {
+        assert(n==sizeof(r->p));
+        assert(((r->p.flags & TG_GPU_EVT_FLAG_PROVIDER_D0)!=0) == provider->GpuEvt.Accepting);
+    }
     r->status=s;r->bytes=n;
     if(completionHook) completionHook(r);
 }
@@ -171,6 +176,12 @@ static void down_before_insert(WDFREQUEST r,WDFQUEUE q)
 }
 static void signal_before_insert(WDFREQUEST r,WDFQUEUE q)
 { (void)r;SwFanGpuEvtSignal(q->device,TG_GPU_EVT_RAIL); }
+static void restart_before_insert(WDFREQUEST r,WDFQUEUE q)
+{
+    down_before_insert(r,q);
+    SwFanGpuEvtSignal(q->device,TG_GPU_EVT_PROVIDER_UP);
+    assert(younger.completions==1 && (younger.p.flags & TG_GPU_EVT_FLAG_PROVIDER_D0));
+}
 static void test_forward_ownership(SWFAN_DEVICE *d)
 {
     WDFQUEUE q=d->GpuEvt.Queue;
@@ -178,8 +189,10 @@ static void test_forward_ownership(SWFAN_DEVICE *d)
     q->before_insert=synchronous_cancel; /* Irp->Cancel was set on entry to KMDF. */
     SwFanGpuEvtWait(d,&r,48,48);q->before_insert=NULL;
     assert(r.completions==1 && r.status==STATUS_CANCELLED && !d->GpuEvt.Parked);
-    r=request(d);q->fail_forward=1;SwFanGpuEvtWait(d,&r,48,48);q->fail_forward=0;
+    r=request(d);q->fail_forward=STATUS_CANCELLED;SwFanGpuEvtWait(d,&r,48,48);q->fail_forward=0;
     assert(r.completions==1 && r.status==STATUS_CANCELLED && !d->GpuEvt.Parked);
+    r=request(d);q->fail_forward=STATUS_DEVICE_BUSY;SwFanGpuEvtWait(d,&r,48,48);q->fail_forward=0;
+    assert(r.status==STATUS_INSUFFICIENT_RESOURCES && !r.bytes && !d->GpuEvt.Parked);
     r=request(d);q->after_insert=cancel_inserted;SwFanGpuEvtWait(d,&r,48,48);q->after_insert=NULL;
     assert(r.completions==1 && r.status==STATUS_CANCELLED && !d->GpuEvt.Parked);
     r=request(d);q->before_insert=signal_before_insert;SwFanGpuEvtWait(d,&r,48,48);q->before_insert=NULL;
@@ -189,6 +202,9 @@ static void test_forward_ownership(SWFAN_DEVICE *d)
     assert(!younger.completions && d->GpuEvt.Parked==1);
     SwFanGpuEvtSignal(d,TG_GPU_EVT_PROVIDER_UP);
     assert(younger.completions==1 && (younger.p.reasons&TG_GPU_EVT_PROVIDER_UP) && !d->GpuEvt.Parked);
+    r=request(d);q->before_insert=restart_before_insert;SwFanGpuEvtWait(d,&r,48,48);
+    assert(r.p.epoch==d->GpuEvt.Epoch && (r.p.reasons&TG_GPU_EVT_PROVIDER_UP) && (r.p.reasons&TG_GPU_EVT_RESYNC));
+    assert(r.completions==1 && (r.p.flags&TG_GPU_EVT_FLAG_PROVIDER_D0) && !d->GpuEvt.Parked);
     for(unsigned i=0;i<4;i++) assert(!q->requests[i] && !d->GpuEvt.Slots[i].Request);
     assert(!r.refs && !younger.refs);
 }
@@ -197,7 +213,7 @@ int main(void)
     pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
     struct mock_queue q={.framework=PTHREAD_MUTEX_INITIALIZER};
     SWFAN_DEVICE d={.IsLite=true,.CpuConfigured=true,.GpuEvt={.Queue=&q,.Lock=&lock,.Enabled=true}};
-    q.device=&d; d.GpuEvt.Work=&d;
+    q.device=&d; d.GpuEvt.Work=&d; provider=&d;
     struct mock_request r=request(&d);
     r.mode=1; SwFanGpuEvtWait(&d,&r,0,0);
     assert(r.status==STATUS_ACCESS_DENIED && !d.GpuEvt.Parked && !d.GpuEvt.Seq && !d.GpuEvt.LastDeliverTime);
@@ -206,7 +222,7 @@ int main(void)
     r=request(&d); d.GpuEvt.Enabled=false; SwFanGpuEvtWait(&d,&r,48,48); assert(r.status==STATUS_NOT_SUPPORTED);
     r=request(&d); d.GpuEvt.Enabled=true; SwFanGpuEvtWait(&d,&r,47,48); assert(r.status==STATUS_INFO_LENGTH_MISMATCH);
     r=request(&d); d.CpuConfigured=false; SwFanGpuEvtWait(&d,&r,48,48);
-    assert(r.status==STATUS_NOT_SUPPORTED && !d.GpuEvt.Parked);
+    assert(r.status==STATUS_DEVICE_NOT_READY && !r.bytes && !d.GpuEvt.Parked);
     d.CpuConfigured=true;
     r=request(&d); ++r.p.size; SwFanGpuEvtWait(&d,&r,48,48); assert(r.status==STATUS_REVISION_MISMATCH);
     r=request(&d); r.p.abi+=65536; SwFanGpuEvtWait(&d,&r,48,48); assert(r.status==STATUS_REVISION_MISMATCH);
@@ -221,18 +237,21 @@ int main(void)
     struct mock_request slots[5];
     for(unsigned i=0;i<5;++i) { slots[i]=request(&d); if(i==0)slots[i].p.temp_hi_c=42;
         SwFanGpuEvtWait(&d,&slots[i],48,48); }
-    assert(slots[4].status==STATUS_DEVICE_BUSY && d.GpuEvt.Parked==4);
+    assert(slots[4].status==STATUS_INSUFFICIENT_RESOURCES && d.GpuEvt.Parked==4);
     cancel_request(&d,&slots[0]);
     assert(d.GpuEvt.Parked==3 && slots[0].status==STATUS_CANCELLED);
+    slots[4]=request(&d); SwFanGpuEvtWait(&d,&slots[4],48,48);
+    assert(!slots[4].completions && d.GpuEvt.Parked==4);
     sample(&d,true,41);
     assert(slots[1].p.reasons==TG_GPU_EVT_THERMAL && !d.GpuEvt.Parked);
+    assert(slots[4].completions==1 && (slots[4].p.flags&TG_GPU_EVT_FLAG_PROVIDER_D0));
     r=request(&d); r.p.temp_lo_c=42; SwFanGpuEvtWait(&d,&r,48,48);
     assert(r.bytes==48 && r.p.temp_c==41 && (r.p.reasons&TG_GPU_EVT_THERMAL));
     ULONG deliveredSeq=d.GpuEvt.Seq; uint64_t deliveredAt=d.GpuEvt.LastDeliverTime;
     r=request(&d); r.p.temp_lo_c=42; ++now; SwFanGpuEvtWait(&d,&r,48,48);
     assert(!r.completions && d.GpuEvt.Seq==deliveredSeq && d.GpuEvt.LastDeliverTime==deliveredAt);
     cancel_request(&d,&r);
-    r=request(&d); q.fail_forward=1; SwFanGpuEvtWait(&d,&r,48,48); assert(!d.GpuEvt.Parked && r.status==STATUS_CANCELLED);
+    r=request(&d); q.fail_forward=STATUS_CANCELLED; SwFanGpuEvtWait(&d,&r,48,48); assert(!d.GpuEvt.Parked && r.status==STATUS_CANCELLED);
     q.fail_forward=0;
     r=request(&d); r.p.temp_hi_c=42; SwFanGpuEvtWait(&d,&r,48,48);
     sample(&d,true,42); assert(!r.completions);
@@ -282,5 +301,5 @@ int main(void)
     r=request(&d); SwFanGpuEvtWait(&d,&r,48,48); SwFanGpuEvtSignal(&d,TG_GPU_EVT_PROVIDER_DOWN);
     assert(!r.completions && d.GpuEvt.Parked==1); SwFanGpuEvtSignal(&d,TG_GPU_EVT_PROVIDER_UP);
     assert(r.bytes==48 && (r.p.reasons&TG_GPU_EVT_RESYNC) && !d.GpuEvt.Parked);
-    puts("PASS WAIT access, generation, forward/cancel races, bounded window delivery, HUD and power");
+    puts("PASS WAIT access, retryable startup/capacity, D0 flag on all successes, generation, forward/cancel races, bounded window delivery, HUD and power");
 }

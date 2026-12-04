@@ -177,9 +177,11 @@ static VOID SwFanGpuEvtSignal(PSWFAN_DEVICE d, ULONG reason)
     e->Seq = SwFanGpuEvtNext(e->Seq);
     e->Reasons |= reason;
     if (e->Accepting || (reason & TG_GPU_EVT_PROVIDER_DOWN)) {
+        /* Forward may still own the handoff across an entire Dx cycle.
+         * A new power edge supersedes even a ready, unclaimed snapshot. */
+        const BOOLEAN powerEdge = (reason & (TG_GPU_EVT_PROVIDER_UP | TG_GPU_EVT_PROVIDER_DOWN)) != 0;
         for (ULONG i = 0; i < RTL_NUMBER_OF(e->Slots); ++i) {
-            if (e->Slots[i].Request && (!e->Slots[i].Ready ||
-                ((reason & TG_GPU_EVT_PROVIDER_DOWN) && (e->Slots[i].Snapshot.flags & TG_GPU_EVT_FLAG_PROVIDER_D0)))) {
+            if (e->Slots[i].Request && (!e->Slots[i].Ready || powerEdge)) {
                 SwFanGpuEvtFillLocked(d,&e->Slots[i].Snapshot,KeQueryInterruptTime());
                 e->Slots[i].Ready = TRUE;
             }
@@ -223,8 +225,12 @@ static VOID SwFanGpuEvtWait(PSWFAN_DEVICE d, WDFREQUEST r, size_t inLen, size_t 
         WdfRequestComplete(r, STATUS_ACCESS_DENIED);
         return;
     }
-    if (!d->IsLite || !d->CpuConfigured || !e->Enabled) {
+    if (!d->IsLite || !e->Enabled) {
         WdfRequestComplete(r, STATUS_NOT_SUPPORTED);
+        return;
+    }
+    if (!d->CpuConfigured) {
+        WdfRequestComplete(r, STATUS_DEVICE_NOT_READY);
         return;
     }
     if (inLen < sizeof(input) || outLen < sizeof(input)) {
@@ -264,7 +270,8 @@ static VOID SwFanGpuEvtWait(PSWFAN_DEVICE d, WDFREQUEST r, size_t inLen, size_t 
         if (!e->Slots[i].Request) break;
     if (i == RTL_NUMBER_OF(e->Slots)) {
         WdfSpinLockRelease(e->Lock);
-        WdfRequestComplete(r,STATUS_DEVICE_BUSY);
+        /* Temporary capacity pressure must permit a retry in this generation. */
+        WdfRequestComplete(r,STATUS_INSUFFICIENT_RESOURCES);
         return;
     }
     seq = e->Seq;
@@ -286,7 +293,7 @@ static VOID SwFanGpuEvtWait(PSWFAN_DEVICE d, WDFREQUEST r, size_t inLen, size_t 
         SwFanGpuEvtRemoveLocked(d,r,FALSE);
         WdfSpinLockRelease(e->Lock);
         SwFanCheckGpuLiveness(d);
-        WdfRequestComplete(r,status);
+        WdfRequestComplete(r,status == STATUS_DEVICE_BUSY ? STATUS_INSUFFICIENT_RESOURCES : status);
         return;
     }
     /* Framework owns the old handle. Use only queue-retrieved requests. */
