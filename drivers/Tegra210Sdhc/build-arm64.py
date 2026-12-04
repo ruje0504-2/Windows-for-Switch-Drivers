@@ -52,7 +52,8 @@ def main():
         if "NV_T214_SDR104=1" not in defines or not 0 <= args.scratch_number <= 299:
             parser.error("scratch-number requires a dump profile and a regular scratch number in 0..299")
         defines += [f"NV_T214_DUMP_STAGE_SCRATCH={args.scratch_number}"]
-    if "NV_T214_SDR104=1" in defines:
+    lite_dump = "NV_T214_SDR104=1" in defines
+    if lite_dump:
         defines += [f"NV_T214_BUILD_ID={build_id}", f"NV_T214_BUILD_TIME_UTC={utc}ULL"]
     flags = [cc, "--target=aarch64-pc-windows-msvc", "/nologo", "/c", "/kernel", "/GS-", "/Gy",
              "/Zl", "/O2", "/W4", "/WX", "-Werror=date-time", "-Wno-unused-parameter",
@@ -71,12 +72,19 @@ def main():
                 "/section:.rdata,RP", "/section:.data,RWP", "/section:.pdata,RP", "/section:INIT,ERD",
                 "/timestamp:0", "/map:" + str(out / "nvtsdhc.map"), "/out:" + str(image), str(obj)]
     link_cmd += [str(lib / name) for name in ("ntoskrnl.lib", "hal.lib", "sdport.lib")]
-    for cmd in (compile_cmd, link_cmd):
+    commands = [compile_cmd]
+    if lite_dump:
+        rc = os.environ.get("LLVM_RC") or shutil.which("llvm-rc") or str(Path(cc).with_name("llvm-rc"))
+        resource = out / "nvtsdhc-version.res"
+        commands.append([rc, "/no-preprocess", "/FO", str(resource), "--", str(ROOT / "winarm/nvtsdhc.rc")])
+        link_cmd.append(str(resource))
+    commands.append(link_cmd)
+    for cmd in commands:
         subprocess.run(cmd, check=True)
     receipt = dict(profile=args.profile, commit=commit, build_id=build_id, build_time_utc=utc,
                    target_header_sha256=hashlib.sha256(args.target.read_bytes()).hexdigest() if args.target else None,
                    unsigned_sys_sha256=hashlib.sha256(image.read_bytes()).hexdigest(),
-                   commands=[compile_cmd, link_cmd])
+                   commands=commands)
     (out / "build.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(f"{args.profile} ARM64 /W4 /WX {build_id} {receipt['unsigned_sys_sha256']}")
 

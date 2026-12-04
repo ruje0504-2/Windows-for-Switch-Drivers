@@ -48,6 +48,8 @@ def verify(system, store, runtime, prepared, released, boot_time, hibernate, pac
             raise ValueError("legacy v1 receipt has no build identity; full reboot required")
         if data["SystemTime"] < boot_time:
             raise ValueError(f"{'Runtime' if action == 0 else 'LastPrepare'} predates the current boot")
+        if "receipt_driverver" in package and data["DriverVer"] != package["receipt_driverver"]:
+            raise ValueError("receipt DriverVer differs from package manifest")
         if data["Action"] != action or data["Irql"] or data["Status"]:
             raise ValueError("receipt action, IRQL or preparation status invalid")
         if (data["BuildId"], data["BuildTimeUtc"]) != (package["build_id"], package["build_time_utc"]):

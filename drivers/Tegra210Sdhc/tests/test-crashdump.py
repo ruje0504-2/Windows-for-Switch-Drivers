@@ -610,7 +610,7 @@ int main(void){
  assert(!T214DumpEventsAccessible(&s));
  current_irql=PASSIVE_LEVEL;put32(maps[1],0x804,0x2120);put32(maps[0],0x150,0xe0000003);
  assert(DumpPreInitialize()==0&&map_calls==5&&unmap_calls==0&&receipt_calls==1);
- assert(last_receipt_ver==0x0005010bu&&last_receipt_action==1&&last_receipt_status==0&&last_receipt_refs==1&&last_receipt_ready==1);
+ assert(last_receipt_ver==0x0005010cu&&last_receipt_action==1&&last_receipt_status==0&&last_receipt_refs==1&&last_receipt_ready==1);
  assert(DumpPreInitialize()==0&&map_calls==5&&receipt_calls==2&&last_receipt_refs==2&&last_receipt_ready==1);
  current_irql=HIGH_LEVEL;slot(&s);
  assert(DumpPreInitialize()==STATUS_DEVICE_NOT_READY&&(ULONG)g_DumpPrepState==2);

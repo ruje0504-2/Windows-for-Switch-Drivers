@@ -53,6 +53,28 @@ Copy-Item "$sd/winarm/generated/winarm-target.h" "$sd/src/"
 
 For WinPE deployment, use the matching R3 BL33, generated startnet.cmd and the signed test package. Verify the final SYS and INF against their catalog using a test certificate valid at the firmware's cold-start clock. The hardware build and test steps are in the [R3 source tree](https://github.com/ruje0504-2/winx/tree/b44da7475fb281d6e4390d976f8f8e0098154d87/docs/hdh001-winarm-r3). One HDH-001 verified the 4 KiB receipt file after shutdown and a second boot. [Hardware report](https://github.com/steck0714/winx/issues/5)
 
+### Switch Lite 0.5.1.12 hardware and promotion candidate
+
+The December 4, 2026 bounded WINARM package is the candidate for the
+independent nvtsdhc hardware window after Stage 1 and Stage 2. Its Lite INF,
+PE FileVersion and ProductVersion are 0.5.1.12. Both v2 dump receipts carry
+DriverVer 0x0005010C. The development package keeps PMC stage scratch disabled.
+
+The installed, selected normal-storage baseline is 0.5.1.11. Before changing
+the boot driver, export the actual bound baseline package, match its full
+hashes to the November 27 board receipt, and retain an offline recovery path.
+Test 0.5.1.12 on its own full boot with hibernation disabled. Record the boot
+ID, SD controller Code 0, bound INF/version, both SYS hashes and the current
+Runtime/LastPrepare receipts. Exercise ordinary WINARM file write, flush,
+readback and hash comparison before the controlled crash-dump test.
+
+For the dump trial, record elapsed time, reboot evidence and any new dump
+from that boot. Open the new dump with a debugger and check its bugcheck
+before recording capture success. Record a bounded failure separately, and
+retain any unexplained reboot or missing dump as an open fault. Submit the
+hardware receipts for the formal baseline decision. Use the accepted
+0.5.1.11 package and verify the restored SYS hash if recovery is required.
+
 ### Switch Lite runtime baseline
 
 On November 27, 2026, the owner selected the bounded WINARM driver **0.5.1.11** for SD boot and normal storage on HDH-001. Windows bound `oem47.inf` to the SD controller and reported Code 0 on boot records 105469 and 105542. The installed SYS had the same SHA-256 on both boots. The signed 0.5.1.10 package remains available to the owner for rollback. [Board results and package hashes](tests/physical-board-20261127.json)
