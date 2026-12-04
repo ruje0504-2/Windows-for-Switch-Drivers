@@ -23,6 +23,7 @@ typedef struct { uint64_t QuadPart; } PHYSICAL_ADDRESS;
 typedef struct { ULONG PhysLow, Hidrev; VOID *SdGate; } DEVICE, *PTEGRA_I2C_DEVICE;
 typedef DEVICE *WDFDEVICE;
 typedef int WDF_POWER_DEVICE_STATE;
+#define TRUE 1
 #define PAGE_READONLY 2u
 #define PAGE_NOCACHE 512u
 #define STATUS_SUCCESS 0
@@ -32,6 +33,10 @@ typedef int WDF_POWER_DEVICE_STATE;
 #define TegraI2cGetDevice(x) (x)
 static ULONG chip, mapped, reads, unmaps, ports[4], regs[4], calls, skipped, done, acqs, rels;
 static int map_fails, gate_fails;
+static unsigned opened;
+static VOID TegraI2cSetOnline(DEVICE *dev, int online) {
+    (void)dev; assert(online && rels == done && done == opened+1); ++opened;
+}
 static PULONG MmMapIoSpaceEx(PHYSICAL_ADDRESS address, size_t bytes, ULONG flags) {
     assert(address.QuadPart == 0x70000804 && bytes == sizeof(ULONG));
     assert(flags == (PAGE_READONLY | PAGE_NOCACHE));
@@ -78,7 +83,7 @@ int main(void) {
     assert(TegraI2cEvtD0Entry(&d, 0) == 0 && calls == 0);
     assert(done == 7 && acqs == 7 && rels == 7);
     gate_fails = 1;
-    assert(TegraI2cEvtD0Entry(&d, 0) == -9 && calls == 0 && acqs == 8 && rels == 7 && done == 7);
+    assert(TegraI2cEvtD0Entry(&d, 0) == -9 && calls == 0 && acqs == 8 && rels == 7 && done == 7 && opened == 7);
     return 0;
 }
 '''
@@ -88,6 +93,6 @@ with tempfile.TemporaryDirectory() as tmp:
     case = root / 'diagnostics.c'
     case.write_text(stubs + '\n' + definition('static ULONG TegraI2cReadHidrev(VOID)') + '\n' + definition(d0) + '\n' + tests)
     exe = root / 'diagnostics'
-    subprocess.run([os.environ.get('CC','cc'), '-std=c11', '-Wall', '-Wextra', '-Werror', str(case), '-o', str(exe)], check=True)
+    subprocess.run([os.environ.get('CC','cc'), '-std=c11', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror', str(case), '-o', str(exe)], check=True)
     subprocess.run([exe], check=True)
 print('Tegra210, B01, unknown revisions, mapping, I2C1/3 and gate diagnostics passed.')
