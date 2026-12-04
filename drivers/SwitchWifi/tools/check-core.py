@@ -57,8 +57,10 @@ if not args.build_only:
         "VOID SwifiDataBeginJoin(", "VOID SwifiDataLink(", "VOID AdvanceRx("])
     host_control("receive_reconnect", "receive-path-under-test.inc", rx)
     join = (root / "windows/join.c").read_text()
-    host_control("join_timeout", "join-timeout-under-test.inc", bodies(join, [
-        "static NTSTATUS LinkIsDown(", "static VOID ConfirmLinkDown(", "static VOID JoinTimeout("]))
+    down_check = join[join.index("typedef enum { FromEvent"):join.index("static VOID ConfirmLinkDown(")]
+    host_control("join_timeout", "join-timeout-under-test.inc", down_check + bodies(join, [
+        "static WDI_ASSOC_STATUS DownStatus(", "static NTSTATUS LinkIsDown(",
+        "static VOID ConfirmLinkDown(", "static VOID JoinTimeout("]))
     transport = (root / "windows/transport.c").read_text()
     resources = (root / "windows/resources.c").read_text()
     irq = transport[transport.index("#define SWIFI_MAILBOX_STATUS"):transport.index("typedef struct")]
@@ -68,6 +70,17 @@ if not args.build_only:
     irq += resources[resources.index("ULONG SwifiAfiAcknowledge("):resources.index("NTSTATUS SwifiHoldEndpointReset(")]
     irq += transport[transport.index("typedef enum { IrqNone"):transport.index("static NTSTATUS SwifiEnable(")]
     host_control("transport", "transport-under-test.inc", irq)
+    host_control("link", "link-under-test.inc", bodies(join, [
+        "static WDI_ASSOC_STATUS DownStatus(", "static NTSTATUS Disassociated(", "static VOID ReadLink("]))
+    control = (root / "windows/control.c").read_text()
+    host_control("link_io", "link-io-under-test.inc", bodies(control, ["NTSTATUS SwifiControlExecute("]))
+    tuning = (root / "windows/join_firmware.c").read_text()
+    scan = (root / "windows/scan.c").read_text()
+    channels = (root / "windows/scan_firmware.c").read_text()
+    host_control("link_policy", "link-policy-under-test.inc",
+        bodies(tuning, ["static ULONG Setting(", "static NTSTATUS OptionalSetting(", "static NTSTATUS MaintainLink("]) +
+        bodies(channels, ["static NTSTATUS PrepareChannels("]) +
+        bodies(scan, ["static NTSTATUS NextScan(", "BOOLEAN SwifiScanFirmwareEvent(", "static VOID ScanTimer("]))
     subprocess.run([sys.executable, root / "tests/test-report.py", "--cc", args.cc], check=True)
 kmdf = args.kmdf_include or args.wdk_include.parent / "wdf/kmdf/1.33"
 kernel_cc = Path(args.cc).with_name("clang-cl" + Path(args.cc).suffix)

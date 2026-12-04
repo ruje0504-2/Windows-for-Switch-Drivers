@@ -158,17 +158,17 @@ static VOID ReadMetadata(SWIFI_STATION_DATA *D, SWIFI_RX_BUFFER *Slot, USHORT Le
         if (!swifi_parse_rx_metadata(Bytes, Length, &Fields)) {
             if (!D->BadMetadataSeen) {
                 D->BadMetadataSeen = TRUE;
-                SwifiReportRx(Report, SwifiRxMetaInvalid);
+                SwifiReportCount(Report, SwifiRxMetaInvalid);
             }
         } else {
             if (!D->MetadataSeen) {
                 D->MetadataSeen = TRUE;
-                SwifiReportRx(Report, SwifiRxMetaSeen);
+                SwifiReportCount(Report, SwifiRxMetaSeen);
             }
             if (Fields.have_rssi && D->Associated && Slot->Epoch == D->Epoch) {
                 if (!D->RssiSeen) {
                     D->RssiSeen = TRUE;
-                    SwifiReportRx(Report, SwifiRxRssiSeen);
+                    SwifiReportCount(Report, SwifiRxRssiSeen);
                 }
                 D->SampleDbm = Fields.rssi_dbm;
                 D->SampleTime = KeQueryInterruptTime();
@@ -201,6 +201,8 @@ static VOID RxComplete(void *Context, const swifi_packet_completion *Completion)
     Observe(D, PathRxCompletion);
     if (Completion->reason != SWIFI_COMPLETED || Completion->ifidx) {
         Observe(D, PathDescriptorError);
+        if (Completion->reason == SWIFI_SHORT_PACKET)
+            SwifiReportCount(&CONTAINING_RECORD(D, SWIFI_DEVICE, Data)->Report, SwifiRxShort);
         ++D->RxDrops;
         return;
     }
@@ -221,7 +223,7 @@ static VOID RxComplete(void *Context, const swifi_packet_completion *Completion)
             !D->NativeProtectedSeen) {
             /* A protected data header from this AP. Its inner type is unknown. */
             D->NativeProtectedSeen = TRUE;
-            SwifiReportRx(Report, SwifiRxNativeProtected);
+            SwifiReportCount(Report, SwifiRxNativeProtected);
         }
         Length = (USHORT)swifi_clear_eapol(Frame, Length, D->Address, D->Peer);
         if (!Length) { Observe(D, PathNativeDrop); ++D->RxDrops; return; }
@@ -266,7 +268,7 @@ static VOID RxComplete(void *Context, const swifi_packet_completion *Completion)
              * but cannot label an ambiguous Ethernet EAPOL as clear. */
             BOOLEAN PreKey = swifi_prekey_ethernet(Slot->KeyEpoch, D->KeyEpoch,
                 Slot->KeyInFlight, D->Pairwise || D->Group || D->KeyTx.changing);
-            SwifiReportRx(Report, Native ? SwifiRxNativeClear :
+            SwifiReportCount(Report, Native ? SwifiRxNativeClear :
                 (PreKey ? SwifiRxEtherBeforeKey : SwifiRxEtherUncertain));
             if ((!Native && !PreKey) ||
                 !swifi_clear_eapol_allowed(Rule, D->Pairwise, D->ExcludeUnencrypted)) {

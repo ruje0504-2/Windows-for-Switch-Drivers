@@ -32,14 +32,18 @@ static NTSTATUS PrepareChannels(SWIFI_WIN_CONTROL *Control, const SWIFI_FIRMWARE
         ULONG Ch = Spec->Channels[I], J;
         for (J = 0; J < Info->ChannelCount && Info->Channels[J] != Ch; ++J) {}
         if (J == Info->ChannelCount) return STATUS_INVALID_PARAMETER;
-        if (ActiveOnly) {
+        if (ActiveOnly || (Spec->HomeMs && !Spec->Passive)) {
             if (Deadline && KeQueryInterruptTime() >= Deadline) return STATUS_IO_TIMEOUT;
             ULONG Flags = SwifiScanChanspec(Info->IoctlVersion, Ch);
             NTSTATUS Status = SwifiFirmwareGetU32(Control, 0, "per_chan_info", &Flags);
             if (!NT_SUCCESS(Status)) return Status;
             /* Both hardware and country must allow this channel. Do not
              * actively probe radar, inactive, passive or restricted channels. */
-            if ((Flags & 3) != 3 || (Flags & 0x78)) continue;
+            if ((Flags & 3) != 3 || (Flags & 0x10)) continue;
+            if (Flags & 0x68) {
+                if (ActiveOnly) continue;
+                Spec->PassiveChannel[Keep] = TRUE;
+            }
         }
         Spec->Channels[Keep++] = (UCHAR)Ch;
     }

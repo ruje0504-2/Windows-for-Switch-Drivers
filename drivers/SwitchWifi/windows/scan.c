@@ -28,9 +28,9 @@ struct SWIFI_SCAN {
     BOOLEAN Online, Poisoned, Draining, Live;
     WDI_PORT_ID Port;
     USHORT Sync;
-    ULONG Repeat, DisallowedBands;
+    ULONG Repeat, DisallowedBands, NextChannel;
     NTSTATUS DrainStatus;
-    ULONGLONG Deadline, MaximumEnd, BatchEnd;
+    ULONGLONG Deadline, MaximumEnd, BatchEnd, HomeUntil;
     WDFMEMORY DoneMemory;
     WDI_MESSAGE_HEADER *Done;
     SWIFI_SCAN_SPEC Spec;
@@ -84,6 +84,7 @@ static void ArmTimer(SWIFI_SCAN *S)
     if (!S->DoneMemory || !S->Online) return;
     ULONGLONG Next = S->Deadline, Now = KeQueryInterruptTime();
     if (S->BatchEnd && !S->Draining && S->BatchEnd < Next) Next = S->BatchEnd;
+    if (S->HomeUntil && S->HomeUntil < Next) Next = S->HomeUntil;
     WdfTimerStart(S->Timer, Next <= Now ? -1 : -(LONGLONG)(Next - Now));
 }
 
@@ -286,6 +287,7 @@ static VOID Finish(SWIFI_SCAN *S, NTSTATUS Status, BOOLEAN Restore)
     while (NT_SUCCESS(Status) && S->Count) Status = IndicateBatch(S);
     Discard(S);
     S->Draining = FALSE;
+    S->HomeUntil = 0;
     if (S->DoneMemory) {
         SwifiReportScan(&SwifiDeviceContext(S->Device)->Report, Status);
         S->Done->Status = (NDIS_STATUS)Status;
@@ -300,6 +302,10 @@ static VOID Finish(SWIFI_SCAN *S, NTSTATUS Status, BOOLEAN Restore)
 static NTSTATUS AbortLocked(SWIFI_SCAN *S, NTSTATUS Reason)
 {
     if (!S->DoneMemory || S->Draining) return STATUS_SUCCESS;
+    if (S->HomeUntil) {
+        Finish(S, Reason, TRUE); /* The last channel has already completed. */
+        return STATUS_SUCCESS;
+    }
     NTSTATUS Status = SwifiScanAbortFirmware(S->Control);
     if (!NT_SUCCESS(Status)) {
         Poison(S, Status);
@@ -317,12 +323,21 @@ static NTSTATUS AbortLocked(SWIFI_SCAN *S, NTSTATUS Reason)
 static NTSTATUS NextScan(SWIFI_SCAN *S)
 {
     ULONGLONG Now = KeQueryInterruptTime();
-    S->Deadline = Now + SCAN_MS(DefaultScanMs);
+    if (!S->NextChannel) S->Deadline = Now + SCAN_MS(DefaultScanMs);
     if (S->MaximumEnd) {
         if (S->MaximumEnd <= Now) return STATUS_IO_TIMEOUT;
         if (S->MaximumEnd < S->Deadline) S->Deadline = S->MaximumEnd;
     }
     if (!++S->Sync) ++S->Sync;
+    if (S->Spec.HomeMs) {
+        if (Now >= S->Deadline || S->NextChannel >= S->Spec.ChannelCount) return STATUS_IO_TIMEOUT;
+        SWIFI_SCAN_SPEC One = S->Spec;
+        One.ChannelCount = 1;
+        One.Channels[0] = S->Spec.Channels[S->NextChannel];
+        One.Passive = S->Spec.Passive || S->Spec.PassiveChannel[S->NextChannel];
+        ++S->NextChannel;
+        return SwifiScanIssue(S->Control, S->Info, &One, S->Sync);
+    }
     return SwifiScanIssue(S->Control, S->Info, &S->Spec, S->Sync);
 }
 
@@ -350,6 +365,12 @@ NTSTATUS SwifiScanSetDisallowedBands(SWIFI_SCAN *S, ULONG Bands)
 static NTSTATUS ParseSpec(SWIFI_SCAN *S, const WDI_SCAN_PARAMETERS *P)
 {
     RtlZeroMemory(&S->Spec, sizeof(S->Spec));
+    S->NextChannel = 0;
+    SWIFI_DEVICE *D = SwifiDeviceContext(S->Device);
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->Hw.ProtocolLock, &Irql);
+    BOOLEAN Associated = D->Data.Enabled && D->Data.Associated;
+    KeReleaseSpinLock(&D->Hw.ProtocolLock, Irql);
     if (P->SSIDList.ElementCount > SwifiScanSsids) return STATUS_INVALID_PARAMETER;
     RtlCopyMemory(S->Spec.Bssid, P->BSSID.Address, 6);
     static const UCHAR Zero[6] = {0};
@@ -368,7 +389,7 @@ static NTSTATUS ParseSpec(SWIFI_SCAN *S, const WDI_SCAN_PARAMETERS *P)
     case WDI_SCAN_TYPE_PASSIVE_ONLY: S->Spec.Passive = TRUE; break;
     case WDI_SCAN_TYPE_ACTIVE_ONLY: break;
     case WDI_SCAN_TYPE_AUTO:
-        S->Spec.Passive = !S->Spec.SsidCount && RtlEqualMemory(S->Spec.Bssid, Broadcast, 6);
+        S->Spec.Passive = !Associated && !S->Spec.SsidCount && RtlEqualMemory(S->Spec.Bssid, Broadcast, 6);
         break;
     default: return STATUS_INVALID_PARAMETER;
     }
@@ -397,6 +418,11 @@ static NTSTATUS ParseSpec(SWIFI_SCAN *S, const WDI_SCAN_PARAMETERS *P)
         !S->Spec.ChannelCount) return STATUS_NOT_SUPPORTED;
     S->Spec.ActiveMs = P->DwellTime.ActiveChannelDwellTime;
     S->Spec.PassiveMs = P->DwellTime.PassiveChannelDwellTime;
+    if (Associated) {
+        S->Spec.HomeMs = 45;
+        if (!S->Spec.ActiveMs || S->Spec.ActiveMs > 20) S->Spec.ActiveMs = 20;
+        if (!S->Spec.PassiveMs || S->Spec.PassiveMs > 40) S->Spec.PassiveMs = 40;
+    }
     S->MaximumEnd = P->DwellTime.MaximumScanTime ?
         KeQueryInterruptTime() + SCAN_MS(P->DwellTime.MaximumScanTime) : 0;
     if (S->DisallowedBands) {
@@ -490,7 +516,7 @@ BOOLEAN SwifiScanFirmwareEvent(SWIFI_SCAN *S, const swifi_event_completion *E)
     if (E->ifidx || E->length < 72 || !E->data || SwifiScanBe32(E->data + 28) != 69)
         return FALSE;
     WdfWaitLockAcquire(S->Lock, NULL);
-    if (S->Online && S->DoneMemory && S->Control->Running) {
+    if (S->Online && S->DoneMemory && S->Control->Running && !S->HomeUntil) {
         SWIFI_SCAN_BSS Bss;
         unsigned EventStatus;
         enum swifi_scan_event Kind = SwifiDecodeScan(E->data, E->length, S->Info->IoctlVersion,
@@ -501,11 +527,20 @@ BOOLEAN SwifiScanFirmwareEvent(SWIFI_SCAN *S, const swifi_event_completion *E)
         } else if (Kind == SwifiScanTerminal) {
             if (S->Draining) Finish(S, S->DrainStatus, TRUE);
             else if (EventStatus) Finish(S, STATUS_UNSUCCESSFUL, TRUE);
-            else if (S->Repeat == 1) Finish(S, STATUS_SUCCESS, TRUE);
             else {
-                if (S->Repeat) --S->Repeat;
-                NTSTATUS Status = NextScan(S);
-                if (!NT_SUCCESS(Status)) Finish(S, Status, TRUE);
+                BOOLEAN PassDone = !S->Spec.HomeMs || S->NextChannel == S->Spec.ChannelCount;
+                if (PassDone && S->Repeat == 1) Finish(S, STATUS_SUCCESS, TRUE);
+                else {
+                    if (PassDone) {
+                        S->NextChannel = 0;
+                        if (S->Repeat) --S->Repeat;
+                    }
+                    if (S->Spec.HomeMs) S->HomeUntil = KeQueryInterruptTime() + SCAN_MS(S->Spec.HomeMs);
+                    else {
+                        NTSTATUS Status = NextScan(S);
+                        if (!NT_SUCCESS(Status)) Finish(S, Status, TRUE);
+                    }
+                }
             }
         }
         ArmTimer(S);
@@ -527,6 +562,10 @@ static VOID ScanTimer(WDFTIMER Timer)
                 Poison(S, STATUS_IO_TIMEOUT);
                 Finish(S, STATUS_IO_TIMEOUT, FALSE);
             } else AbortLocked(S, STATUS_IO_TIMEOUT);
+        } else if (S->HomeUntil && Now >= S->HomeUntil) {
+            S->HomeUntil = 0;
+            NTSTATUS Status = NextScan(S);
+            if (!NT_SUCCESS(Status)) Finish(S, Status, TRUE);
         } else if (S->BatchEnd && Now >= S->BatchEnd && !S->Draining) {
             NTSTATUS Status = IndicateBatch(S);
             if (!NT_SUCCESS(Status)) AbortLocked(S, Status);

@@ -22,6 +22,10 @@ int main(void)
     assert(!memcmp(out + 68, "\x03\0\x02\0\x01\x10\x24\xd0\x95\xd0\0\0", 12));
     assert(!memcmp(out + 80, "\x03\0\0\0lab", 7) && out[116] == 0);
     assert(out[51] == 0 && out[56] == 25 && SwifiScanLe32(out + 60) == 0xffffffff);
+    assert(SwifiScanLe32(out + 64) == 0xffffffff);
+    spec.HomeMs = 45; spec.ActiveMs = 20; spec.PassiveMs = 40;
+    assert(SwifiEncodeScan(out, sizeof(out), 2, 0x5679, &spec) == 152);
+    assert(SwifiScanLe32(out + 64) == 45 && SwifiScanLe32(out + 56) == 20 && SwifiScanLe32(out + 60) == 40);
     assert(!SwifiEncodeScan(out, 151, 2, 1, &spec));
     assert(SwifiScanChanspec(1, 9) == 0x2b09 && SwifiScanChanspec(1, 36) == 0x1b24);
     assert(SwifiScanPrimary(2, 0xe02a) == 36 && SwifiScanPrimary(2, 0xe32a) == 48);

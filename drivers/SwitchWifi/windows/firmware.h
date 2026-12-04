@@ -8,6 +8,11 @@
 #define SWIFI_BAND_5GHZ 2u
 #define SWIFI_MAX_CHANNELS 196u
 
+/* Read-only link telemetry/BSSID confirmation. A missed observer deadline
+ * leaves the command's DMA buffers owned until matching completion/reset. */
+NTSTATUS SwifiFirmwareLinkQuery(SWIFI_WIN_CONTROL *Control, ULONG Command, PVOID Buffer,
+    USHORT Length, PUSHORT Returned, PSHORT FirmwareStatus);
+
 typedef struct SWIFI_FIRMWARE_INFO {
     UCHAR Address[6];
     ULONG IoctlVersion;

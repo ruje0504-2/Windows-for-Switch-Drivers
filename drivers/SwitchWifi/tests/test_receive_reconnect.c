@@ -41,7 +41,7 @@ static LIST_ENTRY *RemoveHeadList(LIST_ENTRY *h) { LIST_ENTRY *e=h->Flink; Remov
 enum { PathRxCompletion=2, PathEapol=4, PathQueued=8, PathIndicated=16,
        PathDescriptorError=256, PathNativeDrop=512, PathFilterDrop=1024,
        PathEapolHeaderDrop=2048, PathKeyPolicyDrop=4096, PathForeignAuth=32768 };
-enum { SwifiRxEtherBeforeKey, SwifiRxEtherUncertain, SwifiRxNativeClear, SwifiRxNativeProtected };
+enum { SwifiRxEtherBeforeKey, SwifiRxEtherUncertain, SwifiRxNativeClear, SwifiRxNativeProtected, SwifiRxShort };
 enum { NetPacketLayer2TypeIeee80211=1, POOL=4 };
 
 typedef struct SWIFI_RX_BUFFER {
@@ -53,7 +53,7 @@ typedef struct SWIFI_RX_BUFFER {
     ULONGLONG RetryAt;
     enum { SwifiRxFree, SwifiRxPosted, SwifiRxReady, SwifiRxQuarantined } State;
 } SWIFI_RX_BUFFER;
-typedef struct { ULONG Counts[4]; } SWIFI_REPORT;
+typedef struct { ULONG Counts[5]; } SWIFI_REPORT;
 typedef struct { int ProtocolLock; struct { ULONG Ready, RxFirmwareErrors; } Transport; } SWIFI_HARDWARE;
 typedef struct { SIZE_T Offset, ValidLength, Capacity; } NET_FRAGMENT;
 typedef struct {
@@ -102,7 +102,7 @@ static void UpdateEapolEvent(SWIFI_STATION_DATA *d) { (void)d; }
 static void SwifiDataNotify(SWIFI_DEVICE *d) { (void)d; }
 static USHORT Service(SWIFI_STATION_DATA *d) { (void)d; return 0; }
 static void Observe(SWIFI_STATION_DATA *d, ULONG bit) { d->PacketPath|=bit; }
-static void SwifiReportRx(SWIFI_REPORT *r, unsigned kind) { assert(kind<4); ++r->Counts[kind]; }
+static void SwifiReportCount(SWIFI_REPORT *r, unsigned kind) { assert(kind<5); ++r->Counts[kind]; }
 static int swifi_filter_accepts(const int *filter, const UCHAR *addr, const UCHAR *frame) {
     (void)filter; return (frame[0]&1) || !memcmp(addr,frame,6);
 }
@@ -181,6 +181,14 @@ static void quarantine(void)
     d->RetryTimer = &device; device.Hw.Transport.Ready = 1;
     d->Joining = d->Associated = FALSE;
     RecycleRx(d, s);
+    assert(RemoveHeadList(&d->FreeRx) == &s->Link);
+    assert(swifi_data_post_rx(&d->Core, 0x80000000u, SWIFI_PACKET_SIZE, s) == SWIFI_OK);
+    s->State = SwifiRxPosted;
+    uint8_t short_rx[32] = {0x12};
+    memcpy(short_rx + 4, posted_id, 4);
+    short_rx[14] = 13;
+    assert(SwifiDataDispatch(&device, short_rx, sizeof(short_rx)) == SWIFI_OK);
+    assert(device.Report.Counts[SwifiRxShort] == 1 && s->State == SwifiRxFree);
     for (unsigned i = 0; i < 258; ++i) {
         uint8_t wire[32] = {0x12};
         assert(RemoveHeadList(&d->FreeRx) == &s->Link);

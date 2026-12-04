@@ -201,6 +201,16 @@ static void test_rx_layout_bounds_and_return(void)
     reply[8] = 1; /* Failed receive, no packet payload is valid. */
     assert(swifi_data_complete(&f.data, reply, sizeof(reply)) == SWIFI_OK);
     assert(f.last_rx.reason == SWIFI_FIRMWARE_ERROR && f.last_rx.length == 0);
+    for (uint16_t len = 0; len < SWIFI_ETH_HEADER_SIZE; ++len) {
+        assert(swifi_data_post_rx(&f.data, 0x80200000, 2048, &cookies[4]) == SWIFI_OK);
+        rx_reply(&f, reply, 8, len);
+        assert(swifi_data_complete(&f.data, reply, sizeof(reply)) == SWIFI_OK);
+        assert(f.last_rx.reason == SWIFI_SHORT_PACKET && !f.last_rx.length && !f.last_rx.offset);
+        assert(swifi_data_complete(&f.data, reply, sizeof(reply)) == SWIFI_PROTOCOL_ERROR);
+    }
+    assert(swifi_data_post_rx(&f.data, 0x80200000, 2048, &cookies[4]) == SWIFI_OK);
+    rx_reply(&f, reply, 2048, 1);
+    assert(swifi_data_complete(&f.data, reply, sizeof(reply)) == SWIFI_PROTOCOL_ERROR);
 }
 
 static void test_backpressure_stale_completion_and_wrong_ring(void)

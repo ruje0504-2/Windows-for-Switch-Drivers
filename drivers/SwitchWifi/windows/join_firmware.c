@@ -2,6 +2,56 @@
 #include "join_firmware.h"
 #include "station_filter.h"
 
+static ULONG Setting(WDFKEY Key, PCWSTR Name, ULONG Default, ULONG Low, ULONG High)
+{
+    UNICODE_STRING ValueName;
+    ULONG Value;
+    RtlInitUnicodeString(&ValueName, Name);
+    if (Key && NT_SUCCESS(WdfRegistryQueryULong(Key, &ValueName, &Value)) &&
+        (Value == MAXULONG || (Value >= Low && Value <= High))) return Value;
+    return Default;
+}
+
+static NTSTATUS OptionalSetting(NTSTATUS Status, ULONG Bit, PULONG Unsupported)
+{
+    if (Status == STATUS_NOT_SUPPORTED || Status == STATUS_NOT_FOUND) {
+        *Unsupported |= Bit;
+        return STATUS_SUCCESS;
+    }
+    return Status;
+}
+
+static NTSTATUS MaintainLink(SWIFI_DEVICE *D)
+{
+    SWIFI_WIN_CONTROL *C = &D->Hw.Control;
+    WDFKEY Key = NULL;
+    NTSTATUS Status = WdfDeviceOpenRegistryKey(D->Hw.Device, PLUGPLAY_REGKEY_DEVICE,
+        KEY_QUERY_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &Key);
+    if (!NT_SUCCESS(Status)) Key = NULL;
+    ULONG Beacon = Setting(Key, L"BeaconTimeout", 8, 1, 255);
+    ULONG Power = Setting(Key, L"PowerMode", 0, 0, 2);
+    ULONG Period = Setting(Key, L"KeepAliveMs", 55000, 0, 0x7fffffffu);
+    if (Key) WdfRegistryClose(Key);
+    ULONG Unsupported = 0;
+    Status = STATUS_SUCCESS;
+    if (Beacon != MAXULONG)
+        Status = OptionalSetting(SwifiFirmwareSetU32(C, 0, "bcn_timeout", Beacon), 1, &Unsupported);
+    if (NT_SUCCESS(Status) && Power != MAXULONG)
+        Status = OptionalSetting(SwifiFirmwareCommand(C, 0, 86, &Power, sizeof(Power), NULL, NULL), 2, &Unsupported);
+    if (NT_SUCCESS(Status) && Period != MAXULONG) {
+        /* wl_mkeep_alive_pkt_t v1, fixed length through keep_alive_id.
+         * Slot 0, len_bytes=0 selects a firmware-generated NULL frame. */
+        UCHAR Packet[11] = {0};
+        SwifiScanPut16(Packet, 1);
+        SwifiScanPut16(Packet + 2, sizeof(Packet));
+        SwifiScanPut32(Packet + 4, Period);
+        Status = OptionalSetting(SwifiFirmwareIovarSet(C, 0, "mkeep_alive", Packet, sizeof(Packet), NULL),
+            4, &Unsupported);
+    }
+    SwifiReportTuning(&D->Report, Unsupported);
+    return Status;
+}
+
 NTSTATUS SwifiJoinFirmware(SWIFI_DEVICE *D, const SWIFI_FIRMWARE_INFO *Info,
     const swifi_bss_profile *Profile, const UCHAR Peer[6], UCHAR Channel, const UCHAR *Pmkid)
 {
@@ -25,6 +75,7 @@ NTSTATUS SwifiJoinFirmware(SWIFI_DEVICE *D, const SWIFI_FIRMWARE_INFO *Info,
     for (ULONG I = 0; I < RTL_NUMBER_OF(Required); ++I) Events[Required[I]/8] |= 1u << (Required[I]%8);
     Status = SwifiFirmwareIovarSet(C, 0, "event_msgs", Events, Returned, NULL);
     if (NT_SUCCESS(Status)) Status = SwifiFirmwareSetU32(C, 0, "roam_off", 1);
+    if (NT_SUCCESS(Status)) Status = MaintainLink(D);
     if (NT_SUCCESS(Status)) Status = SwifiFirmwareCommand(C, 0, 20, &One, sizeof(One), NULL, NULL);
     if (NT_SUCCESS(Status)) {
         Status = SwifiFirmwareSetU32(C, 0, "sup_wpa", 0); /* Windows owns the four-way handshake. */

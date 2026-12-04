@@ -20,6 +20,8 @@ typedef struct SWIFI_SCAN_SPEC {
     unsigned SsidCount;
     unsigned ActiveMs;
     unsigned PassiveMs;
+    unsigned HomeMs;
+    unsigned char PassiveChannel[SwifiScanChannels];
     unsigned char Passive;
 } SWIFI_SCAN_SPEC;
 
@@ -100,7 +102,7 @@ static inline unsigned SwifiEncodeScan(unsigned char *out, unsigned capacity,
     unsigned size, ssid_offset;
     if (!out || !s || (version != 1 && version != 2) || !sync || sync > 0xffff ||
         s->ChannelCount > SwifiScanChannels || s->SsidCount > SwifiScanSsids ||
-        s->ActiveMs > 0x7fffffffU || s->PassiveMs > 0x7fffffffU) return 0;
+        s->ActiveMs > 0x7fffffffU || s->PassiveMs > 0x7fffffffU || s->HomeMs > 0x7fffffffU) return 0;
     ssid_offset = 72 + ((s->ChannelCount * 2 + 3) & ~3u);
     size = ssid_offset + 36 * s->SsidCount;
     if (size > capacity) return 0;
@@ -114,7 +116,7 @@ static inline unsigned SwifiEncodeScan(unsigned char *out, unsigned capacity,
     SwifiScanPut32(out + 52, ~0u);
     SwifiScanPut32(out + 56, s->ActiveMs ? s->ActiveMs : ~0u);
     SwifiScanPut32(out + 60, s->PassiveMs ? s->PassiveMs : ~0u);
-    SwifiScanPut32(out + 64, ~0u);
+    SwifiScanPut32(out + 64, s->HomeMs ? s->HomeMs : ~0u);
     SwifiScanPut32(out + 68, (s->SsidCount << 16) | s->ChannelCount);
     for (unsigned i = 0; i < s->ChannelCount; ++i) {
         unsigned code = SwifiScanChanspec(version, s->Channels[i]);

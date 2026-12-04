@@ -107,6 +107,10 @@ static void prepare(unsigned fail, bool concurrent) {
     memset(&report, 0, sizeof(report));
     report.Scheduled = report.Dirty = true;
     report.Data.Session = 1;
+    report.Data.DownType=6; report.Data.DownStatus=0; report.Data.DownReason=4;
+    report.Data.DownCount=9; report.Data.DownFlags=0x1204;
+    report.Data.ChainMax=64; report.Data.Yields=7; report.Data.NoCauseMax=256;
+    report.Data.RxFirmwareErrors=257; report.Data.SharedFlags=0x10005;
     writes = closes = 0;
     failures = fail;
     saved[0] = 0;
@@ -116,7 +120,9 @@ int main(void) {
     REPORT_WORK work = {7, &report};
     prepare(0, false);
     WriteReport(&work);
-    bool normal = writes == 1 && closes == 1 && wcsstr(saved, L"session=1 ") && !report.Scheduled &&
+    bool normal = writes == 1 && closes == 1 && wcsstr(saved, L"session=1 ") &&
+                  wcsstr(saved, L"dpc_chain_max=64 dpc_yields=7 isr_nocause_max=256 rx_fw_err=257 SharedFlags=00010005") &&
+                  wcsstr(saved, L"down=6/0/4/9 down_flags=1204") && !report.Scheduled &&
                   !report.Dirty;
     prepare(1, true);
     WriteReport(&work);

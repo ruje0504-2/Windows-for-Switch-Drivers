@@ -327,11 +327,13 @@ swifi_result swifi_data_complete(swifi_data *d, const uint8_t *p, size_t length)
             result.length = 0;
             result.offset = result.metadata_length = 0;
         } else if (result.metadata_length > slot->metadata_capacity || result.offset > slot->capacity ||
-            result.length > slot->capacity - result.offset ||
-            result.length < SWIFI_ETH_HEADER_SIZE) {
+            result.length > slot->capacity - result.offset) {
             result.reason = SWIFI_BAD_PACKET;
             result.length = result.metadata_length = 0;
             result.offset = 0;
+        } else if (result.length < SWIFI_ETH_HEADER_SIZE) {
+            result.reason = SWIFI_SHORT_PACKET;
+            result.length = result.metadata_length = result.offset = 0;
         }
         release_slot(slot);
         d->ops.rx_complete(d->context, &result);
