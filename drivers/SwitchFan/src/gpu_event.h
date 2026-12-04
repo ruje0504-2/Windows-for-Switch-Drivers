@@ -229,8 +229,9 @@ static VOID SwFanGpuEvtWait(PSWFAN_DEVICE d, WDFREQUEST r, size_t inLen, size_t 
         WdfRequestComplete(r, STATUS_NOT_SUPPORTED);
         return;
     }
-    if (!d->CpuConfigured) {
-        WdfRequestComplete(r, STATUS_DEVICE_NOT_READY);
+    status = InterlockedCompareExchange(&e->CpuPrepareStatus,0,0);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(r,status);
         return;
     }
     if (inLen < sizeof(input) || outLen < sizeof(input)) {
@@ -293,7 +294,7 @@ static VOID SwFanGpuEvtWait(PSWFAN_DEVICE d, WDFREQUEST r, size_t inLen, size_t 
         SwFanGpuEvtRemoveLocked(d,r,FALSE);
         WdfSpinLockRelease(e->Lock);
         SwFanCheckGpuLiveness(d);
-        WdfRequestComplete(r,status == STATUS_DEVICE_BUSY ? STATUS_INSUFFICIENT_RESOURCES : status);
+        WdfRequestComplete(r,status);
         return;
     }
     /* Framework owns the old handle. Use only queue-retrieved requests. */

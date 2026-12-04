@@ -10,6 +10,7 @@ typedef struct {
     ULONG Seq, Reasons, Epoch, TelemetryMs;
     BOOLEAN Enabled, Accepting, TempValid, ConsumerLive;
     BOOLEAN LevelReported; /* one immediate window completion per temperature publication */
+    volatile LONG CpuPrepareStatus; /* WAIT capability for this hardware preparation */
     volatile LONG Parked;
     ULONGLONG LastDeliverTime, HudLastQueryTime, LiveDue;
     ULONG TempSeq, VoteWord;

@@ -779,6 +779,7 @@ NTSTATUS SwFanEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIS
     Dev->SuspendCompleted = FALSE;
     Dev->SuspendStatus = STATUS_SUCCESS;
 #ifdef SWITCH_LITE_GPU
+    InterlockedExchange(&Dev->GpuEvt.CpuPrepareStatus,STATUS_DEVICE_NOT_READY);
     Dev->Emc.Device = Device;
     InterlockedExchange(&Dev->Emc.InterruptOnline, 0);
     Dev->Emc.MailResources = 0;
@@ -1244,8 +1245,9 @@ NTSTATUS SwFanEvtRestart(WDFDEVICE Device)
         Dev->Emc.Active = TRUE;
         Dev->Emc.StopStatus = STATUS_SUCCESS;
 #endif
-        SwCpuPrepare(Device);
+        Status = SwCpuPrepare(Device);
 #ifdef SWITCH_LITE_GPU
+        InterlockedExchange(&Dev->GpuEvt.CpuPrepareStatus,Status);
         SwFanEmcCpuRateChanged(Dev,Dev->BootCpuKhz);
 #endif
     }
@@ -1283,6 +1285,9 @@ VOID SwFanEvtSelfManagedIoCleanup(WDFDEVICE Device)
     /* WDF can destroy this device after a failed power callback. Never leave
        the Po callback pointing at a device context that is being freed. */
     SwFanTrace(L"CpuCleanupStatus", (ULONG)Status);
+#ifdef SWITCH_LITE_GPU
+    InterlockedExchange(&Dev->GpuEvt.CpuPrepareStatus,STATUS_DEVICE_NOT_READY);
+#endif
     if (Dev->Pmic != NULL) { WdfObjectDelete(Dev->Pmic); Dev->Pmic = NULL; }
     Dev->CpuConfigured = FALSE;
     if (Dev->DisplayCallback != NULL) {
@@ -1396,6 +1401,7 @@ NTSTATUS SwFanEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     if (!NT_SUCCESS(Status)) return Status;
     PSWFAN_DEVICE dev = SwFanGetDevice(Device);
     dev->GpuEvt.Epoch = SwFanGpuInstanceEpoch();
+    dev->GpuEvt.CpuPrepareStatus = STATUS_DEVICE_NOT_READY;
     KeInitializeEvent(&dev->EmcGpuAckEvent, SynchronizationEvent, FALSE);
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
     Attributes.ParentObject = Device;

@@ -165,24 +165,29 @@ static NTSTATUS SwCpuApply(PSWFAN_DEVICE Dev, BOOLEAN Overclock)
     return Status;
 }
 
-static VOID SwCpuPrepare(WDFDEVICE Device)
+static NTSTATUS SwCpuPrepare(WDFDEVICE Device)
 {
     PSWFAN_DEVICE Dev = SwFanGetDevice(Device);
     LARGE_INTEGER Id;
     NTSTATUS Status;
     // CPU M4/PLLX control is independent of the firmware's EMC result.
     // Keep the voltage/readback and thermal checks even when RAM stays stock.
-    if (Dev->CpuConfigured || Dev->Car == NULL || Dev->Config.CpuKhz != LITE_CPU_KHZ ||
-        Dev->Config.Status == LitePerfDisabled || Dev->Config.Status == LitePerfBadConfig) return;
+    if (Dev->CpuConfigured) return STATUS_SUCCESS;
+    if (Dev->Car == NULL || Dev->Config.CpuKhz != LITE_CPU_KHZ ||
+        Dev->Config.Status == LitePerfDisabled || Dev->Config.Status == LitePerfBadConfig)
+        return STATUS_NOT_SUPPORTED;
     if (Dev->Config.PmicAddress == 0x31 && Dev->ConnectionCount >= 2) Id = Dev->PmicIds[0];
     else if (Dev->Config.PmicAddress == 0x33 && Dev->ConnectionCount >= 3) Id = Dev->PmicIds[1];
-    else { SwFanTrace(L"CpuLastError", STATUS_DEVICE_CONFIGURATION_ERROR); return; }
+    else { SwFanTrace(L"CpuLastError", STATUS_DEVICE_CONFIGURATION_ERROR); return STATUS_NOT_SUPPORTED; }
     Status = SwFanOpenTarget(Device, Id, &Dev->Pmic);
     if (NT_SUCCESS(Status)) {
         SwFanPmicLock(Dev);
         Status = SwFanReadReg(Dev->Pmic, CPU_M4_VOUT, &Dev->BootVout);
         SwFanPmicUnlock(Dev);
     }
+    /* Transport failures can recover. After a successful read only the
+     * characterized voltage, clock and mux configuration can reject setup. */
+    NTSTATUS waitFailure = NT_SUCCESS(Status) ? STATUS_NOT_SUPPORTED : STATUS_DEVICE_NOT_READY;
     if (NT_SUCCESS(Status) && (Dev->BootVout < 70 || Dev->BootVout > CPU_OC_VOUT))
         Status = STATUS_DEVICE_CONFIGURATION_ERROR;
     if (NT_SUCCESS(Status)) {
@@ -196,6 +201,7 @@ static VOID SwCpuPrepare(WDFDEVICE Device)
     SwFanTrace(L"CpuLastError", (ULONG)Status);
     SwFanTrace(L"CpuActualKhz", SwCpuKhz(Dev));
     SwFanTrace(L"CpuBootKhz", Dev->BootCpuKhz);
+    return Dev->CpuConfigured ? STATUS_SUCCESS : waitFailure;
 }
 
 static VOID SwCpuTemperature(PSWFAN_DEVICE Dev, ULONG Temp, BOOLEAN Valid)

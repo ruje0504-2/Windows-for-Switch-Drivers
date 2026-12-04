@@ -33,10 +33,15 @@ assert 'SwFanGpuEvt' not in irq
 restart = texts['switchfan.c'].split('NTSTATUS SwFanEvtRestart(')[1].split('\n}')[0]
 assert restart.index('Dev->GpuAbiTime,0') < restart.index('TG_GPU_EVT_PROVIDER_UP')
 assert restart.index('Dev->EmcGpuAbiTime = 0') < restart.index('TG_GPU_EVT_PROVIDER_UP')
+assert restart.index('Status = SwCpuPrepare(Device)') < restart.index('InterlockedExchange(&Dev->GpuEvt.CpuPrepareStatus,Status)') < restart.index('TG_GPU_EVT_PROVIDER_UP')
+for callback in ('SwFanEvtPrepareHardware','SwFanEvtSelfManagedIoCleanup'):
+    block = texts['switchfan.c'].split(' '+callback+'(')[1].split('\n}')[0]
+    assert 'InterlockedExchange(&Dev->GpuEvt.CpuPrepareStatus,STATUS_DEVICE_NOT_READY)' in block
+assert 'dev->GpuEvt.CpuPrepareStatus = STATUS_DEVICE_NOT_READY;' in texts['switchfan.c']
 assert 'idle.Enabled = WdfFalse' in texts['switchfan.c'] and 'IdleDoNotAllowUserControl' in texts['switchfan.c']
 assert 'SwFanGpuInstanceEpoch()' in texts['switchfan.c'] and 'ExUuidCreate' in texts['switchfan.c']
 assert re.search(r'SwFanCpuUnlock\(Dev\);[^}]*oldKhz != newKhz[^;]*TG_GPU_EVT_RESYNC',texts['emc_windows.h'],re.S)
-print('PASS leaf lock, S0 policy, instance epoch, ABI reset before UP and changed EMC rate publication')
+print('PASS leaf lock, S0 policy, prepare status publication/reset, instance epoch, ABI reset before UP and changed EMC rate publication')
 
 assert 'SwFanGpuEvtSignal(' not in texts['emc_windows.h']
 assert 'SwFanGpuEvtSignal(' not in policy

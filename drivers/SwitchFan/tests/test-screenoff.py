@@ -123,7 +123,7 @@ static NTSTATUS SwFanWriteSensor(void *target,UCHAR reg,UCHAR rate){(void)target
 static void WdfTimerStart(void *t,unsigned ms){(void)t;assert(ms>=1&&ms<=4000);++timerStarts;last_timer_ms=ms;}
 static NTSTATUS SwFanConfigureSensor(void *s){(void)s;return config_fail?-1:0;}
 static void SwFanStartBacklight(void *d){(void)d;}
-static void SwCpuPrepare(void *d){(void)d;}
+static NTSTATUS SwCpuPrepare(void *d){(void)d;return STATUS_SUCCESS;}
 static POWER_ACTION WdfDeviceGetSystemPowerAction(void *d){(void)d;return action;}
 '''
 tests = r'''
