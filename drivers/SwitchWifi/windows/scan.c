@@ -301,7 +301,12 @@ static VOID Finish(SWIFI_SCAN *S, NTSTATUS Status, BOOLEAN Restore)
 
 static NTSTATUS AbortLocked(SWIFI_SCAN *S, NTSTATUS Reason)
 {
-    if (!S->DoneMemory || S->Draining) return STATUS_SUCCESS;
+    if (!S->DoneMemory) return STATUS_SUCCESS;
+    if (S->Draining) {
+        if (Reason == STATUS_CANCELLED && S->DrainStatus == STATUS_SUCCESS)
+            S->DrainStatus = STATUS_CANCELLED;
+        return STATUS_SUCCESS;
+    }
     if (S->HomeUntil) {
         Finish(S, Reason, TRUE); /* The last channel has already completed. */
         return STATUS_SUCCESS;
@@ -324,13 +329,18 @@ static NTSTATUS NextScan(SWIFI_SCAN *S)
 {
     ULONGLONG Now = KeQueryInterruptTime();
     if (!S->NextChannel) S->Deadline = Now + SCAN_MS(DefaultScanMs);
-    if (S->MaximumEnd) {
-        if (S->MaximumEnd <= Now) return STATUS_IO_TIMEOUT;
-        if (S->MaximumEnd < S->Deadline) S->Deadline = S->MaximumEnd;
+    if (S->MaximumEnd && S->MaximumEnd < S->Deadline) S->Deadline = S->MaximumEnd;
+    if (Now >= S->Deadline) {
+        /* Between associated channels, no escan owns the firmware. */
+        if (S->DoneMemory && S->Spec.HomeMs) {
+            Finish(S, STATUS_SUCCESS, TRUE);
+            return STATUS_SUCCESS;
+        }
+        return STATUS_IO_TIMEOUT;
     }
     if (!++S->Sync) ++S->Sync;
     if (S->Spec.HomeMs) {
-        if (Now >= S->Deadline || S->NextChannel >= S->Spec.ChannelCount) return STATUS_IO_TIMEOUT;
+        if (S->NextChannel >= S->Spec.ChannelCount) return STATUS_INVALID_DEVICE_STATE;
         SWIFI_SCAN_SPEC One = S->Spec;
         One.ChannelCount = 1;
         One.Channels[0] = S->Spec.Channels[S->NextChannel];
@@ -561,7 +571,11 @@ static VOID ScanTimer(WDFTIMER Timer)
                  * separate a future scan from this timed-out firmware scan. */
                 Poison(S, STATUS_IO_TIMEOUT);
                 Finish(S, STATUS_IO_TIMEOUT, FALSE);
-            } else AbortLocked(S, STATUS_IO_TIMEOUT);
+            } else {
+                /* An active channel must acknowledge its abort before
+                 * Finish can publish the connected scan's partial results. */
+                AbortLocked(S, S->Spec.HomeMs ? STATUS_SUCCESS : STATUS_IO_TIMEOUT);
+            }
         } else if (S->HomeUntil && Now >= S->HomeUntil) {
             S->HomeUntil = 0;
             NTSTATUS Status = NextScan(S);

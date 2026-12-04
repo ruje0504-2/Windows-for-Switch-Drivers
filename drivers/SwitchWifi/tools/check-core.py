@@ -80,7 +80,8 @@ if not args.build_only:
     host_control("link_policy", "link-policy-under-test.inc",
         bodies(tuning, ["static ULONG Setting(", "static NTSTATUS OptionalSetting(", "static NTSTATUS MaintainLink("]) +
         bodies(channels, ["static NTSTATUS PrepareChannels("]) +
-        bodies(scan, ["static NTSTATUS NextScan(", "BOOLEAN SwifiScanFirmwareEvent(", "static VOID ScanTimer("]))
+        bodies(scan, ["static VOID Finish(", "static NTSTATUS AbortLocked(", "static NTSTATUS NextScan(",
+            "BOOLEAN SwifiScanFirmwareEvent(", "static VOID ScanTimer("]))
     subprocess.run([sys.executable, root / "tests/test-report.py", "--cc", args.cc], check=True)
 kmdf = args.kmdf_include or args.wdk_include.parent / "wdf/kmdf/1.33"
 kernel_cc = Path(args.cc).with_name("clang-cl" + Path(args.cc).suffix)

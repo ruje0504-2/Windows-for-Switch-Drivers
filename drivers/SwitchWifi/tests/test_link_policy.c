@@ -3,6 +3,7 @@
 #include "../windows/firmware_events.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 typedef void VOID;
@@ -23,6 +24,9 @@ typedef int *WDFKEY;
 #define STATUS_IO_TIMEOUT (-3)
 #define STATUS_INVALID_PARAMETER (-4)
 #define STATUS_UNSUCCESSFUL (-5)
+#define STATUS_INVALID_DEVICE_STATE (-6)
+#define STATUS_CANCELLED (-7)
+#define STATUS_DEVICE_PROTOCOL_ERROR (-8)
 #define MAXULONG UINT32_MAX
 #define PLUGPLAY_REGKEY_DEVICE 0
 #define KEY_QUERY_VALUE 1
@@ -30,7 +34,8 @@ typedef int *WDFKEY;
 #define RtlInitUnicodeString(n,s) (*(n)=(s))
 #define RtlCopyMemory memcpy
 #define SCAN_MS(n) ((ULONGLONG)(n)*10000)
-enum { DefaultScanMs=30000 };
+enum { DefaultScanMs=30000, AbortMs=2000, WDI_TASK_SCAN=1, IO_NO_INCREMENT=0 };
+typedef NTSTATUS NDIS_STATUS;
 typedef struct { BOOLEAN Running; } SWIFI_WIN_CONTROL;
 typedef struct { UCHAR Channels[SwifiScanChannels]; ULONG ChannelCount, IoctlVersion; } SWIFI_FIRMWARE_INFO;
 typedef struct { struct { SWIFI_WIN_CONTROL Control; int Device; } Hw; ULONG Report; } SWIFI_DEVICE;
@@ -79,9 +84,12 @@ static NTSTATUS SwifiFirmwareGetU32(SWIFI_WIN_CONTROL *c, int i, const char *nam
 }
 struct SWIFI_SCAN {
     ULONGLONG Deadline, MaximumEnd, BatchEnd, HomeUntil;
-    ULONG NextChannel, Repeat;
+    ULONG NextChannel, Repeat, Count, Idle, Policy;
     USHORT Sync;
-    BOOLEAN Online, Draining, DoneMemory;
+    BOOLEAN Online, Draining;
+    void *DoneMemory, *Timer;
+    struct { NDIS_STATUS Status; } *Done;
+    SWIFI_DEVICE *Device;
     NTSTATUS DrainStatus;
     int *Lock;
     SWIFI_WIN_CONTROL *Control;
@@ -91,22 +99,73 @@ struct SWIFI_SCAN {
 typedef struct { SWIFI_SCAN *Scan; } TIMER, *WDFTIMER;
 #define ScanTimerContext(t) (t)
 static UCHAR channels[8], passive[8];
-static unsigned scans, finished, aborts;
+static unsigned scans, finished, aborts, emitted, restores, faults;
+static NTSTATUS issue_status, abort_status, final_status;
 static void WdfWaitLockAcquire(int *l, void *t) { assert(!*l && !t); ++*l; }
 static void WdfWaitLockRelease(int *l) { assert(*l==1); --*l; }
 static NTSTATUS SwifiScanIssue(SWIFI_WIN_CONTROL *c, SWIFI_FIRMWARE_INFO *i, const SWIFI_SCAN_SPEC *s, USHORT sync)
 {
     assert(c && i && sync && s->ChannelCount==1 && s->HomeMs==45 && scans<8);
-    channels[scans]=s->Channels[0]; passive[scans++]=s->Passive; return 0;
+    channels[scans]=s->Channels[0]; passive[scans++]=s->Passive; return issue_status;
 }
-static void Finish(SWIFI_SCAN *s, NTSTATUS status, BOOLEAN restore)
-{ assert(s->DoneMemory && status==0 && restore); ++finished; s->DoneMemory=0; }
-static int AbortLocked(SWIFI_SCAN *s, NTSTATUS reason) { (void)s; (void)reason; ++aborts; return 0; }
-static int IndicateBatch(SWIFI_SCAN *s) { (void)s; return 0; }
+static NTSTATUS SwifiScanAbortFirmware(SWIFI_WIN_CONTROL *ctl) { assert(ctl->Running); ++aborts; return abort_status; }
+static NTSTATUS SwifiScanRestore(SWIFI_WIN_CONTROL *ctl, ULONG *policy) { assert(ctl->Running && policy); ++restores; return 0; }
+static int IndicateBatch(SWIFI_SCAN *s) {
+    unsigned n=s->Count>3 ? 3 : s->Count; assert(n); s->Count-=n; emitted+=n; return 0;
+}
+static void Discard(SWIFI_SCAN *s) { s->Count=0; s->BatchEnd=0; }
+static void WdfTimerStop(void *timer, BOOLEAN wait) { (void)timer; assert(!wait); }
+static void WdfObjectDelete(void *memory) { assert(memory); }
+#define SwifiDeviceContext(d) (d)
+static void SwifiReportScan(ULONG *r, NTSTATUS status) { assert(r); final_status=status; }
+static void WifiDeviceReceiveIndication(SWIFI_DEVICE *d, unsigned id, void *mem) {
+    assert(d && id==WDI_TASK_SCAN && mem); ++finished;
+}
+static void KeSetEvent(ULONG *idle, unsigned inc, BOOLEAN wait) { assert(!inc && !wait); *idle=1; }
 static int KeepBss(SWIFI_SCAN *s, SWIFI_SCAN_BSS *b) { (void)s; (void)b; return 0; }
 static void ArmTimer(SWIFI_SCAN *s) { (void)s; }
-static void Poison(SWIFI_SCAN *s, NTSTATUS reason) { (void)s; (void)reason; assert(0); }
+static void Poison(SWIFI_SCAN *s, NTSTATUS reason) { assert(s && !NT_SUCCESS(reason)); ++faults; }
 #include "link-policy-under-test.inc"
+
+enum deadline_case { HomeDeadline, BeforeIssue, ActiveDeadline, CancelDraining, Disconnected,
+    AbortFailed, AbortNotAcknowledged, CancelAtHome, IssueFailed };
+static void scan_deadlines(SWIFI_SCAN *s, TIMER *timer, const swifi_event_completion *terminal)
+{
+    for (enum deadline_case mode=HomeDeadline; mode<=IssueFailed; ++mode) {
+        s->DoneMemory=s->Done=calloc(1,sizeof(*s->Done));
+        void *done=s->DoneMemory; assert(done);
+        s->Count=5; s->NextChannel=1; s->Repeat=1; s->Spec.HomeMs=45;
+        s->Deadline=s->MaximumEnd=now; s->Draining=FALSE; s->HomeUntil=0;
+        finished=emitted=aborts=restores=faults=0; abort_status=issue_status=0;
+        NTSTATUS expected=STATUS_SUCCESS;
+        switch (mode) {
+        case HomeDeadline:
+            s->HomeUntil=now+SCAN_MS(45); ScanTimer(timer); break;
+        case BeforeIssue:
+            assert(NextScan(s)==STATUS_SUCCESS); break;
+        case CancelAtHome:
+            expected=STATUS_CANCELLED; s->HomeUntil=now+1; assert(!AbortLocked(s,expected)); break;
+        case IssueFailed:
+            expected=issue_status=STATUS_IO_TIMEOUT; s->HomeUntil=now;
+            s->MaximumEnd=s->Deadline=now+10000; ScanTimer(timer); break;
+        default:
+            if (mode==Disconnected) { s->Spec.HomeMs=0; expected=STATUS_IO_TIMEOUT; }
+            if (mode==AbortFailed) expected=abort_status=STATUS_IO_TIMEOUT;
+            ScanTimer(timer);
+            if (mode==AbortFailed) break;
+            assert(s->Draining && !finished && !emitted && aborts==1);
+            if (mode==CancelDraining) { expected=STATUS_CANCELLED; AbortLocked(s,expected); }
+            if (mode==AbortNotAcknowledged) {
+                expected=STATUS_IO_TIMEOUT; now=s->Deadline; ScanTimer(timer);
+            } else assert(SwifiScanFirmwareEvent(s,terminal));
+            break;
+        }
+        assert(finished==1 && !s->DoneMemory && !s->Count && final_status==expected);
+        assert(emitted==(expected==STATUS_SUCCESS ? 5u : 0u));
+        assert(faults==(unsigned)(mode==AbortFailed || mode==AbortNotAcknowledged));
+        assert(restores==1-faults); free(done);
+    }
+}
 int main(void)
 {
     SWIFI_DEVICE d={0};
@@ -120,7 +179,7 @@ int main(void)
     assert(MaintainLink(&d)==STATUS_IO_TIMEOUT && commands==2);
     for (fail_at=1; fail_at<=3; ++fail_at) {
         /* Unmatched transport errors must survive even after a prior firmware rejection. */
-        const NTSTATUS errors[] = {STATUS_IO_TIMEOUT, -7, -8}; /* timeout, cancel, device error */
+        const NTSTATUS errors[] = {STATUS_IO_TIMEOUT, STATUS_CANCELLED, STATUS_DEVICE_PROTOCOL_ERROR};
         transport_error=errors[fail_at-1]; reject_mask=(1u << (fail_at-1))-1u; commands=0;
         assert(MaintainLink(&d)==transport_error && commands==fail_at && d.Report==reject_mask);
     }
@@ -131,7 +190,9 @@ int main(void)
 
     SWIFI_WIN_CONTROL ctl={.Running=1}; int lock=0;
     SWIFI_FIRMWARE_INFO info={.IoctlVersion=2,.ChannelCount=4,.Channels={1,52,56,149}};
-    SWIFI_SCAN s={.Info=&info,.Control=&ctl,.Lock=&lock,.DoneMemory=1,.Online=1,.Repeat=2};
+    SWIFI_SCAN s={.Info=&info,.Control=&ctl,.Lock=&lock,.Device=&d,.Online=1,.Repeat=2};
+    s.DoneMemory=s.Done=calloc(1,sizeof(*s.Done));
+    void *done=s.DoneMemory; assert(done);
     s.Spec.HomeMs=45;
     assert(!PrepareChannels(&ctl,&info,&s.Spec,0,0));
     assert(s.Spec.ChannelCount==3 && !s.Spec.PassiveChannel[0] && s.Spec.PassiveChannel[1]);
@@ -149,5 +210,6 @@ int main(void)
     }
     const UCHAR expected[]={1,52,149,1,52,149}, modes[]={0,1,0,0,1,0};
     assert(finished==1 && !aborts && !memcmp(channels,expected,6) && !memcmp(passive,modes,6));
-    puts("PASS: firmware maintenance defaults/overrides/unsupported and complete active/passive home-dwell scans");
+    free(done); scan_deadlines(&s,&timer,&ev);
+    puts("PASS: raw firmware refusals, transport errors, legal scan channels and partial BSS delivery only at policy deadlines");
 }
