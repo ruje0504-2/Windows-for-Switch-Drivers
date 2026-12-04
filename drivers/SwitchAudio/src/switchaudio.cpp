@@ -1143,7 +1143,7 @@ static NTSTATUS SaStartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELI
 
     (VOID)RtlCreateRegistryKey(RTL_REGISTRY_SERVICES, g_ParamsPath);
     SaTrace(L"Stage", 1);
-    SaTrace(L"DriverVersion", 9);
+    SaTrace(L"DriverVersion", 11);
     Mem0 = ResourceList->FindTranslatedEntry(CmResourceTypeMemory, 0);
     Mem1 = ResourceList->FindTranslatedEntry(CmResourceTypeMemory, 1);
     if (Mem0 == NULL || Mem1 == NULL || Mem0->u.Memory.Length < AHUB_LENGTH || Mem1->u.Memory.Length < ADMA_LENGTH) {

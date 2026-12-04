@@ -23,4 +23,4 @@ mkdir -p "$out"
     /section:.text,ERP /section:.rdata,RP /section:.data,RWP /section:.pdata,RP /section:INIT,ERD \
     "/out:$out/switchaudio.sys" "/map:$out/switchaudio.map" \
     "$out/switchaudio.obj" "$extra/portcls.lib" "$WDK_LIB/ntoskrnl.lib" \
-    "$WDK_LIB/hal.lib" "$WDK_LIB/ntstrsafe.lib" "$extra/libcntpr.lib" "$extra/bufferoverflowfastfailk.lib"
+    "$WDK_LIB/hal.lib" "$WDK_LIB/ntstrsafe.lib" "$extra/libcntpr.lib" "$extra/BufferOverflowFastFailK.lib"
