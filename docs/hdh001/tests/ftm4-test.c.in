@@ -22,14 +22,12 @@ typedef struct {
     TOUCH_CONTACT Contacts[TOUCH_MAX_CONTACTS];
     TOUCH_REPORT Report;
     USHORT LastLandscapeX, LastLandscapeY;
-    BOOLEAN ReportPending,VhfReady,Stopping;
+    BOOLEAN ReportPending,VhfReady,Stopping,SeenLevelIrq,ScanResumePending;
     ULONG InvertX,InvertY,IntReg;
-    LONG Reports,Errors,Held,Events;
-    void *Lock,*Interrupt,*Vhf;
+    LONG Reports,Errors,Held,Events,Irqs,IrqBase;
+    void *Interrupt,*Vhf;
 } SWTOUCH_DEVICE, *PSWTOUCH_DEVICE;
 typedef struct { UCHAR *reportBuffer; ULONG reportBufferLen; UCHAR reportId; } HID_XFER_PACKET;
-static void WdfWaitLockAcquire(void *lock,void *unused) {(void)lock;(void)unused;}
-static void WdfWaitLockRelease(void *lock) {(void)lock;}
 static ULONG phase, written, retries, fifo_pos, fifo_len, sent, fail_submissions, reset_ready=1, controller=0x3670;
 static UCHAR fifo[16][8]; static TOUCH_REPORT frames[32];
 static void SwTouchTrace(const wchar_t *name,ULONG val) {if (!wcscmp(name,L"ProbeStage")) phase=val;}
@@ -71,17 +69,17 @@ int main(void) {
     controller=0x3670;reset_ready=0;assert(SwTouchStartPanel(&dev)==STATUS_IO_TIMEOUT && written==1 && retries==25);
     written=retries=0;reset_ready=1;assert(SwTouchStartPanel(&dev)==0 && written==5 && phase==4);
     fifo_len=fifo_pos=0;event(EV_ENTER,1,15,15);event(EV_LEAVE,1,15,15);
-    SwTouchService(&dev);assert(sent==2 && frames[0].Contacts[0].Flags==3 && frames[1].Contacts[0].Flags==0);
+    SwTouchServiceLocked(&dev,FALSE);assert(sent==2 && frames[0].Contacts[0].Flags==3 && frames[1].Contacts[0].Flags==0);
     assert(frames[0].Contacts[0].X==0 && frames[0].Contacts[0].Y==1279 && frames[1].Contacts[0].Id==1);
     event(EV_ENTER,0,1264,704);event(EV_ENTER,2,200,300);event(EV_LEAVE,0,1264,704);event(EV_LEAVE,2,200,300);
-    SwTouchService(&dev);assert(sent==6 && frames[2].Contacts[0].X==719 && frames[2].Contacts[0].Y==0);
+    SwTouchServiceLocked(&dev,FALSE);assert(sent==6 && frames[2].Contacts[0].X==719 && frames[2].Contacts[0].Y==0);
     assert(frames[3].ContactCount==2 && frames[4].Contacts[0].Flags==0 && frames[4].Contacts[1].Flags==3);
     assert(frames[5].ContactCount==1 && frames[5].Contacts[0].Id==2 && frames[5].Contacts[0].Flags==0);
     fail_submissions=2;event(EV_ENTER,0,500,400);event(EV_LEAVE,0,500,400);
-    SwTouchService(&dev);assert(dev.ReportPending && fifo_pos+1==fifo_len);
-    SwTouchService(&dev);assert(dev.ReportPending && fifo_pos+1==fifo_len);
-    SwTouchService(&dev);assert(sent==8 && frames[6].Contacts[0].Flags==3 && frames[7].Contacts[0].Flags==0);
-    dev.Stopping=1;event(EV_ENTER,1,500,400);SwTouchService(&dev);assert(sent==8 && fifo_pos+1==fifo_len);
+    SwTouchServiceLocked(&dev,FALSE);assert(dev.ReportPending && fifo_pos+1==fifo_len);
+    SwTouchServiceLocked(&dev,FALSE);assert(dev.ReportPending && fifo_pos+1==fifo_len);
+    SwTouchServiceLocked(&dev,FALSE);assert(sent==8 && frames[6].Contacts[0].Flags==3 && frames[7].Contacts[0].Flags==0);
+    dev.Stopping=1;event(EV_ENTER,1,500,400);SwTouchServiceLocked(&dev,FALSE);assert(sent==8 && fifo_pos+1==fifo_len);
     puts("FTM4 identity/reset/sense, bounded timeout, fast tap, two contacts, orientation, HID retry and suspend passed.");
     return 0;
 }

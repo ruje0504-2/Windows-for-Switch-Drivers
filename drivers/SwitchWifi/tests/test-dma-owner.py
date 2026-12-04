@@ -155,24 +155,27 @@ life_shim = r'''
 typedef int KIRQL;
 struct Control {int unused;};struct Shared {int unused;};
 enum {SwifiChipFirmwareReady,SwifiChipStopped};
-struct Chip {void *Bar0;int Stage;BOOLEAN RuntimePinned;unsigned SharedAddress;};
+struct Chip {void *Bar0;int Stage;BOOLEAN RuntimePinned;unsigned SharedAddress,SharedFlags;};
 struct Transport {void *Interrupt,*Registers,*H2d,*D2h;unsigned H2dCount,SawInterrupt,SawRing;};
-struct Callbacks {void(*CancelDataAfterReset)(void*);void(*NotifyData)(void*);void(*ReleaseDataAfterReset)(void*);};
+struct Callbacks {void(*StopDataRetries)(void*);void(*CancelDataAfterReset)(void*);void(*NotifyData)(void*);void(*ReleaseDataAfterReset)(void*);};
 typedef struct SWIFI_HARDWARE {
- void *Device,*Wdi,*InitializeWork,*Report,*Context;SWIFI_DMA_OWNER *Dma;
+ void *Device,*Wdi,*InitializeWork,*Report,*ReportTimer,*Context;SWIFI_DMA_OWNER *Dma;
  struct {void *Host;} Bus;struct {unsigned unused;} FirmwareInfo;
  struct Transport Transport;struct Chip Chip;struct Control Control;struct Shared Shared;struct Callbacks Callbacks;
  int ProtocolLock;BOOLEAN RequiresColdBoot,DataBound,ControlCreated,Prepared;NTSTATUS LastStopStatus;
 } SWIFI_HARDWARE;
-typedef struct {NTSTATUS chip,endpoint,platform;unsigned chip_calls,endpoint_calls,platform_calls,cancel_calls,order;SWIFI_DMA_BUFFER *data,*rings;} Case;
+typedef struct {NTSTATUS chip,endpoint,platform;BOOLEAN link_up;unsigned chip_calls,endpoint_calls,platform_calls,cancel_calls,order;SWIFI_DMA_BUFFER *data,*rings;} Case;
 static Case *active;
-static void SwifiHardwareRequestStop(SWIFI_HARDWARE *h){assert(h&&active->order++==0);}
-static void SwifiWdiQuiesce(void *x){(void)x;assert(active->order++==1);}
-static void WdfWorkItemFlush(void *x){assert(x&&active->order++==2);}
-static void SwifiWinQuiesceInterrupts(struct Transport *t){assert(t&&active->order++==3);}
-static void SwifiReportIo(void *r,unsigned i,unsigned g){(void)r;(void)i;(void)g;}
-static void SwifiControlQuiesce(struct Control *c){assert(c&&active->order++==4);}
-static NTSTATUS SwifiChipStopAfterQuiesce(struct Chip *c){assert(c&&active->order==5);++active->chip_calls;isolated=NT_SUCCESS(active->chip);return active->chip;}
+static void WdfTimerStop(void *timer,BOOLEAN wait){assert(timer==active&&wait&&active->order++==0);}
+static void SwifiHardwareRequestStop(SWIFI_HARDWARE *h){assert(h&&active->order++==1);}
+static void SwifiWdiQuiesce(void *x){(void)x;assert(active->order++==2);}
+static void WdfWorkItemFlush(void *x){assert(x&&active->order++==3);}
+static void StopDataRetries(void *context){assert(context==active&&active->order++==4);}
+static void SwifiWinQuiesceInterrupts(struct Transport *t){assert(t&&active->order++==5);}
+static void SwifiReportIo(void *report,struct Transport *t,unsigned flags){assert(report==active&&t&&flags==0x10000&&active->order++==6);}
+static void SwifiControlQuiesce(struct Control *c){assert(c&&active->order++==7);}
+static BOOLEAN SwifiRootLinkUp(void *bus){assert(bus&&active->order==8);return active->link_up;}
+static NTSTATUS SwifiChipStopAfterQuiesce(struct Chip *c){assert(c&&active->link_up&&active->order==8);++active->chip_calls;isolated=NT_SUCCESS(active->chip);return active->chip;}
 static NTSTATUS SwifiHoldEndpointReset(void *b){assert(b);++active->endpoint_calls;isolated=NT_SUCCESS(active->endpoint);return active->endpoint;}
 static NTSTATUS SwifiPlatformIsolation(void *d,BOOLEAN force){(void)d;assert(force);++active->platform_calls;isolated=NT_SUCCESS(active->platform);return active->platform;}
 static void KeAcquireSpinLock(int *p,KIRQL *i){(void)p;*i=0;}
@@ -199,12 +202,16 @@ static void lifecycle_case(unsigned which){
  Case c={0};active=&c;isolated=0;
  c.chip=which==0?0:STATUS_IO_TIMEOUT;c.endpoint=which==1?0:STATUS_IO_TIMEOUT;c.platform=which==2?0:STATUS_IO_TIMEOUT;
  SWIFI_HARDWARE *h=calloc(1,sizeof(*h));assert(h);h->InitializeWork=h->Transport.Interrupt=h->Chip.Bar0=h->Bus.Host=&c;
+ h->ReportTimer=h->Report=h->Context=&c;
+ h->Chip.SharedFlags=0x10000;c.link_up=which!=4;
  assert(SwifiWinCreateDma(&device,&h->Dma)==0);assert(SwifiDmaAllocate(h->Dma,2048,&c.data)==0);assert(SwifiDmaAllocate(h->Dma,4096,&c.rings)==0);
  for(Allocation *v=allocations;v;v=v->next)v->published=1;
  SWIFI_DMA_OWNER *owner=h->Dma;h->Chip.Stage=SwifiChipFirmwareReady;h->Chip.RuntimePinned=TRUE;
- h->DataBound=h->ControlCreated=h->Prepared=TRUE;h->Callbacks=(struct Callbacks){Cancel,Notify,ReleaseData};
+ h->DataBound=h->ControlCreated=h->Prepared=TRUE;
+ h->Callbacks=(struct Callbacks){.StopDataRetries=StopDataRetries,.CancelDataAfterReset=Cancel,
+                                .NotifyData=Notify,.ReleaseDataAfterReset=ReleaseData};
  NTSTATUS status=SwifiHardwareRelease(h);
- assert(c.chip_calls==1&&c.endpoint_calls==(which>0)&&c.platform_calls==(which>1));
+ assert(c.chip_calls==c.link_up&&c.endpoint_calls==(which>0)&&c.platform_calls==(which>1));
  if(which<3){assert(status==0&&!hal_live&&c.cancel_calls==1&&!h->DataBound);assert(h->RequiresColdBoot==(which>0));free(h);clean();}
  else{
   assert(status==STATUS_IO_TIMEOUT&&hal_live==2&&!c.cancel_calls&&h->DataBound);
@@ -217,7 +224,7 @@ static void lifecycle_case(unsigned which){
   // production all-failed path never performs these frees on uncertainty.
   isolated=1;SwifiDmaFreeAfterStop(c.data);SwifiDmaFreeAfterStop(c.rings);assert(SwifiDmaDeleteAfterStop(owner)==0);clean();
  }
- const char *names[]={"chip_stop_frees_after_confirmation","endpoint_reset_frees_after_confirmation","platform_isolation_frees_after_confirmation","all_reset_fail_retains_hal_pages_and_image_after_wdf_parent_delete"};pass(names[which]);
+ const char *names[]={"chip_stop_frees_after_confirmation","endpoint_reset_frees_after_confirmation","platform_isolation_frees_after_confirmation","all_reset_fail_retains_hal_pages_and_image_after_wdf_parent_delete","link_down_skips_chip_access_and_retains_dma_after_failed_isolation"};pass(names[which]);
 }
 int main(void){
  driver.refs=1;pdo.refs=1;SWIFI_DMA_OWNER *o=NULL;SWIFI_DMA_BUFFER *b=NULL;clean();
@@ -240,14 +247,15 @@ int main(void){
  SwifiDmaFreeAfterStop(b);assert(o->Count==0);pass("hal_logical_address_zeroing_and_matched_free");
  SWIFI_SHARED_BUFFER shared={0};assert(SwifiSharedCreateBuffer(o,512,&shared)==0);assert(shared.Memory==shared.Handle->Memory&&shared.Logical.QuadPart==shared.Handle->Logical.QuadPart&&shared.Length==512);
  assert(SwifiSharedCreateBuffer(o,512,&shared)==STATUS_INVALID_PARAMETER);SwifiSharedDeleteBuffer(&shared);assert(!shared.Handle&&!shared.Memory&&!shared.Length);pass("actual_shared_buffer_wrapper_ownership");
+ unsigned frees_before=hal_frees;
  pthread_t workers[4];for(unsigned i=0;i<4;i++)assert(!pthread_create(&workers[i],NULL,allocate_worker,o));for(unsigned i=0;i<4;i++)assert(!pthread_join(workers[i],NULL));
- assert(!hal_live&&o->Count==0);pass("concurrent_600_cold_allocations_and_frees");
+ assert(!hal_live&&o->Count==0&&hal_frees-frees_before==600);pass("concurrent_600_cold_allocations_and_frees");
  assert(SwifiDmaAllocate(o,4096,&b)==0);assert(SwifiDmaDeleteAfterStop(o)==STATUS_INVALID_DEVICE_STATE);
  SWIFI_DMA_BUFFER *rejected=NULL;assert(SwifiDmaAllocate(o,4096,&rejected)==STATUS_DEVICE_NOT_READY&&!rejected);
  SWIFI_DMA_OWNER *second=NULL;assert(SwifiDmaCreate(&device,2048,&second)==STATUS_DEVICE_NOT_READY&&!second);
  assert(hal_live==1&&driver.refs==2&&pdo.refs==2&&thread_live==1);SwifiDmaFreeAfterStop(b);assert(SwifiDmaDeleteAfterStop(o)==0);clean();pass("live_buffer_prevents_owner_delete_and_new_pool");
  assert(SwifiDmaCreate(&device,2048,&o)==0);assert(SwifiDmaDeleteAfterStop(o)==0);clean();pass("normal_teardown_joins_thread_and_allows_next_owner");
- for(unsigned i=0;i<4;i++)lifecycle_case(i);
+ for(unsigned i=0;i<5;i++)lifecycle_case(i);
  return 0;
 }
 '''

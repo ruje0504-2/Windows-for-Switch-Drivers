@@ -5,6 +5,7 @@ from pathlib import Path
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import tempfile
 
@@ -21,15 +22,19 @@ temporary = tempfile.TemporaryDirectory(prefix="switch-battery-suspend-")
 out = args.out or Path(temporary.name)
 out.mkdir(parents=True, exist_ok=True)
 def function(signature):
-    start=text.index(signature);brace=text.index('{',start);end=brace+1;depth=1
+    definition = re.search(re.escape(signature) + r'[^;{}]*\)\s*\{', text)
+    start, end = definition.span()
+    depth = 1
     while depth:depth+=(text[end]=='{')-(text[end]=='}');end+=1
     return text[start:end]
 fixture=(repo/'drivers/SwitchBattery/tests/test-charge-limit.c').read_text()
 fixture=fixture[:fixture.index('static void assert_non_mode_regs_intact(')]
 extra='''
 typedef int32_t LONG;
+typedef uint64_t ULONGLONG;
 typedef int16_t SHORT;typedef wchar_t WCHAR;
 typedef struct {ULONG PowerState,Capacity,Voltage;LONG Rate;} BATTERY_STATUS,*PBATTERY_STATUS;
+typedef struct {ULONG PowerState,LowCapacity,HighCapacity;} BATTERY_NOTIFY;
 typedef struct {ULONG Flags,LastStatus;} TELEMETRY;
 typedef struct {ULONG Capabilities;UCHAR Technology,Chemistry[4];ULONG DesignedCapacity,FullChargedCapacity,DefaultAlert1,DefaultAlert2,CriticalBias,CycleCount;} BATTERY_INFORMATION;
 typedef struct {ULONG Granularity,Capacity;} BATTERY_REPORTING_SCALE;
@@ -40,6 +45,8 @@ typedef enum {BatteryInformation,BatteryGranularityInformation,BatteryTemperatur
 #define STATUS_INVALID_DEVICE_REQUEST ((NTSTATUS)0xC0000010u)
 #define BATTERY_UNKNOWN_RATE 0x80000000u
 #define BATTERY_UNKNOWN_TIME 0xffffffffu
+#define BATTERY_UNKNOWN_CAPACITY 0xffffffffu
+#define WDF_REL_TIMEOUT_IN_MS(ms) (-(int64_t)(ms) * 10000)
 #define BATTERY_SYSTEM_BATTERY 0x80000000u
 #define BATTERY_CAPACITY_RELATIVE 0x40000000u
 #define BATTERY_POWER_ON_LINE 1u
@@ -53,7 +60,17 @@ static unsigned g_reads;
 static int g_fail_read;
 '''
 fixture=fixture.replace('typedef enum _USBC_STATE',extra+'\ntypedef enum _USBC_STATE',1)
-fixture=fixture.replace('    WDFIOTARGET Gauge;','    void *Lock,*Timer,*UsbcTimer;\n    BOOLEAN PdConfigured;ULONG PdBoard;\n    TELEMETRY Telemetry;BATTERY_STATUS Last;\n    WDFIOTARGET Gauge;',1)
+device_fields = '''
+    void *Lock,*Timer,*UsbcTimer;
+    BOOLEAN PdConfigured,NotifyEnabled,NotifyOutside;
+    ULONG PdBoard;
+    NTSTATUS LastGaugeError;
+    ULONGLONG BatteryDue,TelemetryTime,TelemetryAttemptTime;
+    TELEMETRY Telemetry;
+    BATTERY_STATUS Last;
+    BATTERY_NOTIFY Notify;
+    WDFIOTARGET Gauge;'''
+fixture=fixture.replace('    WDFIOTARGET Gauge;',device_fields,1)
 fixture=fixture.replace('    assert(Target != NULL && Length == 1', '    ++g_reads;\n    assert(Target != NULL && Length == 1',1)
 fixture=fixture.replace('    assert(Target != NULL);','    ++g_reads;\n    if (g_fail_read) return STATUS_IO_DEVICE_ERROR;\n    assert(Target != NULL);',1)
 fixture=fixture.replace('    assert(0 && "unexpected gauge register");','    if(Register==GAUGE_TEMP){*Value=25u*256u;return STATUS_SUCCESS;}\n    assert(0 && "unexpected gauge register");',1)
@@ -80,6 +97,8 @@ static void WdfWaitLockAcquire(void *l,void *timeout){
 }
 static void WdfWaitLockRelease(void *l){(void)l;assert(locked);locked=0;assert(!pthread_mutex_unlock(&io_mutex));}
 static void WdfTimerStop(void *t,BOOLEAN wait){(void)t;assert(wait);}
+static ULONGLONG KeQueryInterruptTime(void){return 100;}
+static void WdfTimerStart(void *timer,int64_t due){assert(timer && locked && due<0);}
 static void SwBatSampleTelemetry(PSWBAT_DEVICE d,USHORT v){(void)d;(void)v;}
 '''
 checks=r'''
@@ -90,7 +109,7 @@ static void *query_thread(void *context){
 }
 int main(void){
  SWBAT_DEVICE d;BATTERY_STATUS status={0};SWBAT_CHARGE_LIMIT_STATUS private_status;
- BOOLEAN notify=FALSE;reset_fixture(&d,84);
+ BOOLEAN notify=FALSE;reset_fixture(&d,84);d.Timer=&d;
  assert(SwBatSetChargeLimitValue(&d,SWBAT_CHARGE_LIMIT_HIGH,&notify)==STATUS_SUCCESS);
  ULONG kelvin=0,returned=0;
  assert(SwBatQueryInformation(&d,BATTERY_TAG,BatteryTemperature,0,&kelvin,sizeof(kelvin),&returned)==STATUS_SUCCESS);
@@ -116,7 +135,7 @@ int main(void){
  assert(SwBatQueryInformation(&d,BATTERY_TAG,BatteryInformation,0,&info,sizeof(info),&returned)==STATUS_SUCCESS);
  assert(returned==sizeof(info)&&g_reads==0);
  // Metadata stays available while stopped; D0 hardware reads still work.
- d.Stopping=FALSE;assert(SwBatQueryStatus(&d,BATTERY_TAG,&status)==STATUS_SUCCESS);
+ d.Stopping=FALSE;assert(SwBatQueryStatus(&d,BATTERY_TAG,&status)==STATUS_SUCCESS && d.BatteryDue>0);
  assert(!d.SuspendChargeDisabled&&(g_bq[BQ_PWR_ON]&BQ_MODE_MASK)==BQ_MODE_CHARGE);
  assert(SwBatQueryInformation(&d,BATTERY_TAG,BatteryTemperature,0,&kelvin,sizeof(kelvin),&returned)==STATUS_SUCCESS);
  assert(kelvin==2982);
@@ -150,7 +169,13 @@ int main(void){
  assert(q.result==STATUS_DEVICE_NOT_READY&&g_reads==0&&g_bq_writes==before&&d.SuspendChargeDisabled);
 }
 '''
-c=out/'probe.c';c.write_text(fixture+support+'\n'+function('static NTSTATUS SwBatReadStatus(')+'\n'+function('NTSTATUS SwBatQueryStatus(')+'\n'+function('static NTSTATUS SwBatReturn(')+'\n'+function('NTSTATUS SwBatQueryInformation(')+'\n'+function('NTSTATUS SwBatEvtSelfManagedIoSuspend(')+'\n'+checks)
+cadence = re.findall(r'^#define (?:IDLE_)?POLL_MS\s+\d+', text, re.M)
+routines = ('static VOID SwBatFinishTelemetry(', 'static VOID SwBatSchedule(',
+            'static BOOLEAN SwBatOutside(', 'static BOOLEAN SwBatNear(', 'static ULONG SwBatInterval(',
+            'static NTSTATUS SwBatReadStatus(', 'NTSTATUS SwBatQueryStatus(', 'static NTSTATUS SwBatReturn(',
+            'NTSTATUS SwBatQueryInformation(', 'NTSTATUS SwBatEvtSelfManagedIoSuspend(')
+c = out/'probe.c'
+c.write_text('\n'.join([fixture, support, *cadence, *(function(name) for name in routines), checks]))
 cmd=['clang','-std=c11','-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function','-pthread','-fsanitize=address,undefined','-fno-sanitize-recover=all',str(c),'-o',str(out/'probe')]
 p=subprocess.run(cmd,capture_output=True,text=True);(out/'build.stdout').write_text(p.stdout);(out/'build.stderr').write_text(p.stderr);p.check_returncode()
 p=subprocess.run([str(out/'probe')],capture_output=True,text=True);(out/'run.jsonl').write_text(p.stdout);(out/'run.stderr').write_text(p.stderr);p.check_returncode()
