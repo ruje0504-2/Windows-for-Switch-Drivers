@@ -12,7 +12,7 @@ enum { Data = 0, Ier, Fifo, Lcr, Mcr, Lsr, Msr, Scratch, Irda };
 enum { RxCapacity = 1024, ResponseMs = 300, RxStallMs = 2, HidDepth = 64, RxIer = 0x15,
        RxSliceBytes = 32, RxSliceUs = 200, RxWindowUs = 7500, IdleWindowUs = 12000, GatherUs = 2010,
        CoarseWaitUs = 600, CoarseFillUs = 200, MaxFills = 4, RecoverPioFrames = 64, PollPriority = 12,
-       CrcLockRun = 8, CrcMissLimit = 8, CrcLearnLimit = 32 };
+       CrcLockRun = 8, CrcMissLimit = 8, CrcLearnLimit = 32, CrcRejectLimit = 16 };
 #define MS_TO_100NS(ms) ((ULONGLONG)(ms) * 10000)
 
 static UCHAR InputDescriptor[] = {
@@ -66,6 +66,7 @@ typedef struct {
     VHFHANDLE Vhf;
     SWSENS_STATUS Sensor;
     SWSIO_CRC_STATS Crc;     /* SnapshotLock, reset once per D0 */
+    UCHAR CrcRejectRun;      /* consecutive enforced mismatches, same lock as Crc */
     UCHAR Rx[RxCapacity];
     ULONG RxHead, RxCount, NotifyCount;  /* interrupt lock; NotifyCount is a ring watermark */
     BOOLEAN RxLost, IrqOn, FirstBurst, Stopping;  /* interrupt lock; IrqOn is also FIFO ownership */
@@ -74,6 +75,7 @@ typedef struct {
     SIO_STREAM Stream;      /* single PASSIVE owner, joined before D0 exit */
     UCHAR Command;
     ULONGLONG SentAt, NextSend, NextVhf, LastReply, LastRxProgress;
+    ULONGLONG LastCrcReject; /* worker only, a complete input with a valid header */
     BOOLEAN HomeDown, Delivered;
     PAD_REPORT LastPad;
     ULONGLONG LastMouseTime;
@@ -371,9 +373,13 @@ static BOOLEAN AcceptPayloadCrc(SIO_DEVICE *d, BOOLEAN match)
         if (crc->MatchRun == CrcLockRun) crc->State = SioCrcEnforced;
         else if (crc->Mismatches >= CrcMissLimit || crc->LearningFrames == CrcLearnLimit)
             crc->State = SioCrcDisabled;
-    } else if (crc->State == SioCrcEnforced && !match) {
-        ++crc->Rejected;
-        accept = FALSE;
+    } else if (crc->State == SioCrcEnforced) {
+        if (match) d->CrcRejectRun = 0;
+        else if (++d->CrcRejectRun == CrcRejectLimit) crc->State = SioCrcDisabled;
+        else {
+            ++crc->Rejected;
+            accept = FALSE;
+        }
     }
     WdfSpinLockRelease(d->SnapshotLock);
     return accept;
@@ -402,8 +408,10 @@ static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
     ULONG length = D->Stream.total - SioHeaderBytes;
     const UCHAR *payload = P + SioHeaderBytes;
     BOOLEAN valid = (BOOLEAN)SioInputReport(payload, length, &Pad, &Motion);
-    if (valid && length == SioFullInputPayload)
+    if (valid && length == SioFullInputPayload) {
         valid = AcceptPayloadCrc(D, SioCrc8(payload, length) == P[6]);
+        if (!valid) D->LastCrcReject = Now;
+    }
     FinishPioInput(D, valid);
     if (!valid) return;
     D->LastReply = Now;
@@ -608,10 +616,17 @@ static BOOLEAN WaitForBurst(SIO_DEVICE *d, ULONGLONG deadline)
     return FALSE;
 }
 
+/* Sixteen idle replies span at least 320 ms. A complete CRC-rejected input
+ * proves the link is answering while the fuse qualifies, without delivering it. */
+static ULONGLONG LinkDeadline(SIO_DEVICE *d)
+{
+    return max(d->LastReply, d->LastCrcReject) + MS_TO_100NS(ResponseMs);
+}
+
 static VOID ReceiveWindow(SIO_DEVICE *d, ULONG period)
 {
     ULONG windowUs = period == SioFastMs ? RxWindowUs : IdleWindowUs;
-    ULONGLONG deadline = min(d->SentAt + windowUs * 10ULL, d->LastReply + MS_TO_100NS(ResponseMs));
+    ULONGLONG deadline = min(d->SentAt + windowUs * 10ULL, LinkDeadline(d));
     unsigned budget = sizeof(d->Stream.bytes);
     BOOLEAN complete = FALSE, damaged = FALSE, coarse = FALSE;
     unsigned fills = 0;
@@ -805,7 +820,7 @@ static VOID Poll(PVOID context)
     while (!KeReadStateEvent(&d->StopEvent)) {
         ParseRing(d);
         ULONGLONG now = Now100ns();
-        if (d->Command != SioInit && now >= d->LastReply + MS_TO_100NS(ResponseMs)) {
+        if (d->Command != SioInit && now >= LinkDeadline(d)) {
             /* A final sub-trigger suffix can complete a valid reply at the
              * watchdog boundary, even on a UART that never repeats timeout. */
             WdfInterruptAcquireLock(d->Interrupt);
@@ -813,7 +828,7 @@ static VOID Poll(PVOID context)
             WdfInterruptReleaseLock(d->Interrupt);
             ParseRing(d);
             now = Now100ns();
-            if (now >= d->LastReply + MS_TO_100NS(ResponseMs)) ResetLink(d);
+            if (now >= LinkDeadline(d)) ResetLink(d);
         } else if (d->Command != SioInput && d->Vhf &&
                    (d->MouseButtons || d->Pointer.sentArrows || d->Pointer.osk == SioOskRelease)) {
             Neutral(d);
@@ -824,7 +839,7 @@ static VOID Poll(PVOID context)
             Transmit(d);
             continue;
         }
-        if (d->Command != SioInit) due = min(due, d->LastReply + MS_TO_100NS(ResponseMs));
+        if (d->Command != SioInit) due = min(due, LinkDeadline(d));
         ULONGLONG quiet = d->LastRxProgress + MS_TO_100NS(RxStallMs);
         if (d->LastRxProgress && !d->Stream.used && now < quiet) {
             /* Leave new noise in the IRQ ring until the backoff expires.
@@ -875,7 +890,9 @@ static NTSTATUS EnterD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     D->Command = SioInit;
     WdfSpinLockAcquire(D->SnapshotLock);
     D->Crc = (SWSIO_CRC_STATS){.Version = 1, .State = SioCrcLearning};
+    D->CrcRejectRun = 0;
     WdfSpinLockRelease(D->SnapshotLock);
+    D->LastCrcReject = 0;
     D->LastReply = D->LastRxProgress = D->SentAt = D->NextSend = D->NextVhf = D->LastMouseTime = 0;
     D->PioRequest = D->SentInput = D->Awaiting = FALSE;
     D->CleanPio = 0;

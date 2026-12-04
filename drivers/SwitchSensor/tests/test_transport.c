@@ -80,7 +80,7 @@ typedef struct {
     unsigned silentTail, noRxTimeout, badRequest, truncateTo, flipHeaderAt, flipPayloadAt, latePeer, busyPeerRequests, holdDrag;
     uint64_t noiseUntil, nextNoise;
     unsigned noiseError, noiseAttempts, noiseBytes, noiseWaits;
-    unsigned shortInputs, shortAccepted, zeroCrc, wrongCrc;
+    unsigned shortInputs, shortAccepted, zeroCrc, wrongCrc, partialCrcAfter;
     unsigned readOnlyHome, failSubmit, inlineCredit, count, txBusy, maxReplies;
     int ignoreRts, corrupt, sendReplies, passive, power, ier, lcr, fcr, mcr, error;
     uint64_t normalQuantum, longestSlice, creditAt, submitAt;
@@ -290,6 +290,11 @@ static void packet(unsigned cmd,int active)
         p[7]=p[10]=8; p[8]=p[11]=0x80; p[12]=0x1f;
         for (unsigned i=13;i<193;++i) p[i]=(uint8_t)(i*7+p[0]);
         m.wire[6]=m.zeroCrc ? 0 : SioCrc8(p,193);
+        if (m.partialCrcAfter && m.inputs>m.partialCrcAfter) {
+            p[12]=0x13; /* three IMU samples, still 193 bytes on the wire */
+            m.wire[6]=SioCrc8(p,13+3*12);
+            if (SioCrc8(p,193)==m.wire[6]) p[192]^=1; /* vary unused padding */
+        }
         if (m.wrongCrc) m.wire[6]^=0xff;
     }
     if (cmd==SioInput && m.shortInputs) {
@@ -769,20 +774,68 @@ static void payload_crc(void)
         one_crc_frame(1);
         assert(read_crc().State==(n<8?SioCrcLearning:SioCrcEnforced) && m.d.InputFrames==(LONG)n);
     }
-    m.d.Awaiting=1;
     for (unsigned pos=8;pos<WireBytes;++pos) {
         for (unsigned bit=0;bit<8;++bit) {
+            LONG accepted=m.d.InputFrames;
+            uint64_t lastReply=m.d.LastReply;
+            m.d.Awaiting=1;
             m.d.Stream.bytes[pos]^=(UCHAR)(1u<<bit);
-            Frame(&m.d,m.now+MS_TO_100NS(10));
-            assert(m.d.InputFrames==8 && m.d.LastReply==m.now && m.d.Awaiting);
+            m.now+=MS_TO_100NS(8);
+            Frame(&m.d,m.now);
+            assert(m.d.InputFrames==accepted && m.d.LastReply==lastReply && m.d.Awaiting);
             m.d.Stream.bytes[pos]^=(UCHAR)(1u<<bit);
+            m.now+=MS_TO_100NS(8);
+            Frame(&m.d,m.now);
+            assert(m.d.InputFrames==accepted+1 && !m.d.Awaiting);
         }
     }
     SWSIO_CRC_STATS crc=read_crc();
     assert(crc.State==SioCrcEnforced && crc.Rejected==1544 && crc.Mismatches==1544 && crc.LearningFrames==8);
-    Frame(&m.d,m.now); assert(m.d.InputFrames==9 && !m.d.Awaiting);
     stop_sim();
     puts("PASS N1 / P2-4 8 matches lock, all 1544 payload flips rejected and counted, both paths preserve HID/heartbeat");
+}
+
+static void crc_fuse(void)
+{
+    /* All replies have valid headers. After the eighth, the MCU covers only
+     * its three samples. Exercise both receive paths and both cadences. */
+    for (int passive=0;passive<=1;++passive) for (int idle=0;idle<=1;++idle) {
+        setup(passive); m.d.Command=SioInput; m.partialCrcAfter=8;
+        m.now+=MS_TO_100NS(600); m.d.Cadence.neutral=(BOOLEAN)idle;
+        if (idle) m.normalQuantum=156250;
+        else { m.activityAt=m.now+MS_TO_100NS(6); m.releaseAt=UINT64_MAX; m.holdDrag=1; }
+        simulate(idle?900:240);
+        SWSIO_CRC_STATS crc=read_crc();
+        assert(crc.State==SioCrcDisabled && crc.Rejected==15 && crc.LearningFrames==8);
+        assert(crc.FullFrames>=25 && crc.Mismatches==crc.FullFrames-8 && m.complete==crc.FullFrames-15);
+        for (unsigned n=9;n<24;++n) assert(m.lastReplyAtTx[n]==m.lastReplyAtTx[8]);
+        assert(m.lastReplyAtTx[24]>m.inputAt[23] && !m.inits && !m.versions && !m.d.RxLosses);
+        assert(m.d.Sensor.Samples==8*15+(m.complete-8)*3);
+        if (idle) assert(m.inputAt[23]-m.inputAt[7]>MS_TO_100NS(ResponseMs) && !m.cadenceArms && !m.sliceArms);
+        else {
+            unsigned held[3]={0};
+            assert(m.d.LastPad.Buttons && m.d.MouseButtons && m.count<=128);
+            for (unsigned n=0;n<m.count;++n) {
+                unsigned id=m.reports[n][0];
+                if (id==1 || id==2) {
+                    assert(!held[id] || m.reports[n][1]);
+                    held[id]|=m.reports[n][1];
+                }
+            }
+            assert(held[1] && held[2]);
+        }
+        stop_sim();
+    }
+    /* A real outage partway through qualification must still release held inputs. */
+    setup(1); m.d.Command=SioInput; m.activityAt=m.now+MS_TO_100NS(6); m.releaseAt=UINT64_MAX; m.holdDrag=1;
+    m.partialCrcAfter=8; m.maxReplies=12;
+    simulate(430);
+    assert(m.d.Crc.State==SioCrcEnforced && m.d.Crc.Rejected==4 && m.inits==1 && m.versions==1);
+    assert(m.initAt[0]>=m.inputAt[11]+MS_TO_100NS(ResponseMs) &&
+           m.initAt[0]<m.inputAt[11]+MS_TO_100NS(ResponseMs+SioFastMs));
+    assert(!m.d.LastPad.Buttons && !m.d.MouseButtons);
+    stop_sim();
+    puts("PASS R3-1 n=15 to n=3: 15 rejects, mismatch 16 delivered, held HID retained, coarse idle survives 300 ms, silence releases");
 }
 
 static void crc_learning(void)
@@ -809,11 +862,16 @@ static void crc_learning(void)
         assert(m.d.InputFrames==(LONG)n && !m.d.Crc.Rejected && m.d.Crc.State==(n<13?SioCrcLearning:SioCrcEnforced));
     }
     assert(m.d.Crc.Mismatches==1 && m.d.Crc.LearningFrames==13);
+    for (unsigned n=0;n<15;++n) one_crc_frame(0);
+    one_crc_frame(1);
+    for (unsigned n=0;n<15;++n) one_crc_frame(0);
+    assert(m.d.Crc.State==SioCrcEnforced && m.d.Crc.Rejected==30);
     /* Same device instance, new D0 starts a fresh, coherent diagnostic epoch. */
     assert(!Stop(&m.d,0)); WdfInterruptAcquireLock(&m.d); Disable(&m.d,&m.d); WdfInterruptReleaseLock(&m.d); ExitD0(&m.d,0);
     assert(!EnterD0(&m.d,0)); WdfInterruptAcquireLock(&m.d); Enable(&m.d,&m.d); WdfInterruptReleaseLock(&m.d);
     SWSIO_CRC_STATS epoch=read_crc();
     assert(epoch.State==SioCrcLearning && !epoch.FullFrames && !epoch.Mismatches && !epoch.Rejected);
+    assert(!m.d.CrcRejectRun && !m.d.LastCrcReject);
     m.d.Command=SioInput;
     for (unsigned n=1;n<=40;++n) one_crc_frame(n%6!=0);
     assert(m.d.Crc.State==SioCrcDisabled && m.d.Crc.LearningFrames==32 && m.d.Crc.FullFrames==40 && !m.d.Crc.Rejected);
@@ -981,5 +1039,5 @@ int main(int argc,char **argv)
     assert(!strcmp(argv[1],"transport"));
     cadence(0); cadence(1);
     for (int p=0;p<=1;++p) for (int a=0;a<=1;++a) rates(p,a);
-    adverse(); hid_wake(); timer_scope(); coarse_transition(); recover_passive(); short_pio_recovery(); payload_crc(); crc_learning(); noise_backoff(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
+    adverse(); hid_wake(); timer_scope(); coarse_transition(); recover_passive(); short_pio_recovery(); payload_crc(); crc_learning(); crc_fuse(); noise_backoff(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
 }
