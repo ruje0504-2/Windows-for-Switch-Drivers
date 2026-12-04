@@ -521,7 +521,9 @@ static void cadence(unsigned readerMode)
     assert(settled>=3 && active>=12 && settledAgain>=8);
     assert(m.inits==1 && m.versions==1 && m.d.PassiveEnabled && !m.d.WindowTimeouts);
     assert((unsigned)m.d.InputFrames==m.complete && m.inputs-m.complete<=1);
-    assert(m.d.RxLosses==0 && m.irqCount==m.inputs+2 && m.dpcs==m.irqCount); /* two handshake acks */
+    assert(m.d.RxLosses==0 && m.irqCount==(unsigned)m.d.PassiveWindows+
+           26u*(m.inputs-(unsigned)m.d.PassiveWindows)+2 &&
+           m.dpcs==(unsigned)m.d.PassiveWindows+2u*(m.inputs-(unsigned)m.d.PassiveWindows)+2); /* two handshake acks */
     printf("PASS %s activity, single flight, neutral replies and VHF credits preserve TX deadlines; %u complete frames\n",
            readerMode?"GPIO Home":"button",m.complete);
     stop_sim();
@@ -538,7 +540,7 @@ static void rates(int passive,int active)
     m.d.Cadence.neutralSince=origin;
     simulate(1000);
     assert(m.inputs==(active?125u:50u) && m.complete==m.inputs && !m.d.RxLosses);
-    assert(m.irqCount==m.inputs*(passive?1u:26u));
+    assert(m.irqCount==m.inputs*((passive && active)?1u:26u));
     assert((unsigned)(active?m.d.FastRequests:m.d.IdleRequests)==m.inputs);
     assert(m.d.Sensor.Samples==15*m.inputs && m.d.PassiveEnabled==passive);
     printf("MODEL %s %s frames/s=%u UART_ISR/s=%u DPC/s=%u timer-arms/s=%u expiries/s=%u\n",
@@ -619,9 +621,18 @@ static unsigned hardware_matrix(void)
                 m.measurePeriod=idle?SioIdleMs:SioFastMs;
                 if (!idle) { m.activityAt=1; m.releaseAt=UINT64_MAX; }
                 simulate(20000);
-                assert(m.measured==500 && m.inputs==m.complete && m.d.PassiveWindows==(LONG)m.inputs);
+                unsigned windows=0;
+                for(unsigned n=0;n<m.inputs;++n) windows+=m.passiveAtTx[n]!=0;
+                assert(m.measured==500 && m.inputs==m.complete && m.d.PassiveWindows==(LONG)windows);
                 assert(m.d.PassiveEnabled && !m.d.WindowTimeouts && !m.d.RxLosses && !m.overruns);
-                assert(!m.inits && !m.versions && m.irqCount==m.inputs && m.irqCount-m.irqBefore==500);
+                assert(!m.inits && !m.versions && m.irqCount==windows+26u*(m.inputs-windows));
+                assert(m.irqCount-m.irqBefore==500u*(idle?26u:1u));
+                if(idle) {
+                    unsigned first=m.inputs-500;
+                    for(unsigned n=first;n<m.inputs;++n)
+                        assert(!m.passiveAtTx[n] && m.slicesAtTx[n]==m.slicesAtTx[first]);
+                    assert(m.sliceArms==m.slicesAtTx[first]);
+                }
                 assert(m.d.Sensor.Samples==15*m.inputs && m.d.Crc.State==SioCrcEnforced && !m.d.Crc.Mismatches);
                 assert(m.d.LastPad.Axis[0]==SioAxis((int)m.restRaw) && m.d.LastPad.Axis[2]==-SioAxis((int)m.restRaw));
                 assert((idle?m.d.IdleRequests:m.d.FastRequests)==500 && m.maxFifo==watermark && m.priority==8);
@@ -631,7 +642,7 @@ static unsigned hardware_matrix(void)
                  * cost zero model time. Each later wake can drain at most RTS. */
                 unsigned sleeps=(WireBytes-8+watermark-1)/watermark;
                 uint64_t exchange=16*CharTicks+m.replyDelay+sleeps*m.timerFloor;
-                uint64_t expected=499*max(exchange,MS_TO_100NS(m.measurePeriod));
+                uint64_t expected=499*(idle?MS_TO_100NS(SioIdleMs):max(exchange,MS_TO_100NS(m.measurePeriod)));
                 uint64_t span=m.lastMeasured-m.firstMeasured;
                 if (idle) assert(span+m.normalQuantum>=expected && span<=expected+m.normalQuantum);
                 else assert(span==expected);
@@ -659,9 +670,9 @@ static void adverse(void)
 
     setup(1); m.d.Command=SioInput; m.d.Cadence.neutral=1;
     m.now+=MS_TO_100NS(601); m.timerFloor=MS_TO_100NS(1); m.replyDelay=MS_TO_100NS(2);
-    simulate(1000); assert(m.inputs==50 && m.complete==50 && m.irqCount==50);
+    simulate(1000); assert(m.inputs==50 && m.complete==50 && m.irqCount==1300 && !m.sliceArms);
     assert(!m.overruns && !m.d.RxLosses && m.d.PassiveEnabled);
-    printf("MODEL idle 2 ms turnaround, 1 ms timer floor: 50 frames, 50 UART IRQs, %u timer expiries, zero short fills\n",m.expiries);
+    printf("MODEL idle 2 ms turnaround, 1 ms timer floor: 50 frames, 1300 UART IRQs, %u ordinary timer expiries, zero RX slices\n",m.expiries);
     stop_sim();
 
     setup(1);
@@ -767,8 +778,8 @@ static void timer_scope(void)
         setup(passive); m.d.Command=SioInput; m.now+=MS_TO_100NS(600); m.d.Cadence.neutral=1;
         simulate(1000);
         assert(m.inputs==50 && m.complete==50 && m.normalArms && !m.d.DeadlineTimer.armed);
-        assert(!m.cadenceArms && (passive ? m.sliceArms && m.callbacks : !m.sliceArms && !m.callbacks));
-        printf("PASS P2-1 idle %s: %u ordinary arms, %u RX slices, max %llu us, zero high-res arms during cadence\n",
+        assert(!m.cadenceArms && !m.sliceArms && !m.callbacks && !m.d.WindowTimeouts);
+        printf("PASS P2-2 idle %s: %u ordinary arms, %u RX slices, max %llu us, zero high-res arms throughout RX and cadence\n",
                passive?"PASSIVE":"PIO",m.normalArms,m.sliceArms,(unsigned long long)(m.longestSlice/10));
         stop_sim();
     }
@@ -779,7 +790,7 @@ static void timer_scope(void)
         if (active) {
             assert(m.inputs==125 && m.complete==125 && m.cadenceArms>=125 && m.cadenceArms<=251 && m.staleFired);
         } else {
-            assert(m.complete>=49 && m.complete<=51 && !m.cadenceArms && (passive ? m.sliceArms : !m.sliceArms));
+            assert(m.complete>=49 && m.complete<=51 && !m.cadenceArms && !m.sliceArms && !m.d.WindowTimeouts);
         }
         assert(!m.d.RxLosses && m.inputs-m.complete<=1);
         for (unsigned n=1;n<m.inputs;++n)
@@ -810,7 +821,7 @@ static void coarse_transition(void)
     for (unsigned n=1;n<m.inputs;++n) {
         uint64_t before=m.inputAt[n-1], after=m.inputAt[n];
         if (after<m.activityAt || before>m.releaseAt+MS_TO_100NS(560)) {
-            assert(m.cadenceAtTx[n]==m.cadenceAtTx[n-1] && m.slicesAtTx[n]>m.slicesAtTx[n-1]);
+            assert(m.cadenceAtTx[n]==m.cadenceAtTx[n-1] && m.slicesAtTx[n]==m.slicesAtTx[n-1] && !m.passiveAtTx[n-1]);
             assert(after-before>=MS_TO_100NS(8)); ++idle;
         }
         if (before>m.activityAt+MS_TO_100NS(55) && after<m.releaseAt) {
@@ -819,7 +830,7 @@ static void coarse_transition(void)
     }
     assert(idle>=12 && active>=75 && !m.d.RxLosses);
     stop_sim();
-    puts("PASS N2 coarse idle->game->idle: ordinary idle cadence and burst-only RX sleeps, continuous 8 ms requests during game");
+    puts("PASS N2 coarse idle->game->idle: ordinary idle cadence with zero RX slices, continuous 8 ms requests during game");
 }
 
 static void recover_passive(void)
@@ -928,7 +939,7 @@ static void crc_fuse(void)
         for (unsigned n=9;n<24;++n) assert(m.lastReplyAtTx[n]==m.lastReplyAtTx[8]);
         assert(m.lastReplyAtTx[24]>m.inputAt[23] && !m.inits && !m.versions && !m.d.RxLosses);
         assert(m.d.Sensor.Samples==8*15+(m.complete-8)*3);
-        if (idle) assert(m.inputAt[23]-m.inputAt[7]>MS_TO_100NS(ResponseMs) && !m.cadenceArms && (passive ? m.sliceArms : !m.sliceArms));
+        if (idle) assert(m.inputAt[23]-m.inputAt[7]>MS_TO_100NS(ResponseMs) && !m.cadenceArms && !m.sliceArms);
         else {
             unsigned held[3]={0};
             assert(m.d.LastPad.Buttons && m.d.MouseButtons && m.count<=128);

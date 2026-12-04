@@ -705,6 +705,7 @@ static VOID ResetLink(SIO_DEVICE *d)
 static VOID Transmit(SIO_DEVICE *d)
 {
     UCHAR command[SioHeaderBytes];
+    ULONG period = SioPeriodMs(&d->Cadence, Now100ns());
     SioCommand(d->Command, command);
     WdfInterruptAcquireLock(d->Interrupt);
     ULONG status = ReadReg(d, Lsr); /* reading LSR can acknowledge a line error */
@@ -719,7 +720,9 @@ static VOID Transmit(SIO_DEVICE *d)
         d->Stream.used = 0;
     }
     BOOLEAN ready = (status & 0x20) != 0 && !(status & 0x1f) && !d->Stopping && !pending;
-    BOOLEAN window = ready && d->Command == SioInput && d->PassiveEnabled;
+    /* Idle replies use the existing IRQ receiver. Repeated 500 us RX slices
+     * would otherwise keep the high-resolution clock busy between idle TXs. */
+    BOOLEAN window = ready && d->Command == SioInput && d->PassiveEnabled && period == SioFastMs;
     d->FirstBurst = window;
     WdfInterruptReleaseLock(d->Interrupt);
     if (pending) {
@@ -736,7 +739,6 @@ static VOID Transmit(SIO_DEVICE *d)
     if (d->Command == SioInput) {
         d->PioRequest = d->PassiveAllowed && !window;
         d->SentInput = TRUE;
-        ULONG period = SioPeriodMs(&d->Cadence, d->SentAt);
         d->NextSend = d->SentAt + MS_TO_100NS(SioFastMs);
         if (period == SioFastMs) {
             d->IdleSlot = 0;
