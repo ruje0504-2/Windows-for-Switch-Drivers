@@ -349,6 +349,9 @@ static PSDHC_EXTENSION NvDiagSaveOwner;
 #endif
 
 static NV_DIAG NvDiag = { .LastErrorCommand = 0xFF };
+#if NV_T214_CRASHDUMP
+#include "t214_dump_stage.h"
+#endif
 #if NV_T214_SDR104
 #include "t214_sdmmc.h"
 #endif
@@ -742,6 +745,9 @@ static VOID T214RuntimeReady(PDRIVER_OBJECT Driver, PVOID Context, ULONG Count)
     UNREFERENCED_PARAMETER(Count);
     NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
     T214RecordDumpPrepReceipt(0, STATUS_SUCCESS, 0);
+#ifdef NV_T214_DUMP_STAGE_SCRATCH
+    T214RecoverBootStage();
+#endif
 }
 #endif
 
@@ -1085,6 +1091,9 @@ Return value:
         SdhcExtension->T214DumpDeadline = 0;
         SdhcExtension->T214DumpPioStarted = FALSE;
         SdhcExtension->T214DumpWriteFailures = 0;
+        SdhcExtension->T214DumpWrites = 0;
+        SdhcExtension->T214DumpLastCmd = T214_STAGE_NO_CMD;
+        T214StageMark(SdhcExtension, T214StageSlot, 0);
         SdhcExtension->T214DmaActive = SdhcExtension->T214DmaComplete = FALSE;
         SdhcExtension->T214DmaFault = FALSE;
         SdhcExtension->T214Voltage18 = SdhcExtension->T214CardOn = FALSE;
@@ -2032,6 +2041,7 @@ Return value:
         } else if (Request->Type == SdRequestTypeStartTransfer && !Request->Command.BlockCount &&
                    !Request->RequiredEvents && (Events & SDHC_IS_TRANSFER_COMPLETE)) {
             SdhcExtension->T214DumpWriteFailures = 0;
+            T214StageWriteComplete(SdhcExtension);
         }
     }
 #endif
@@ -2448,6 +2458,10 @@ Return value:
     if (SdhcExtension->T214DmaFault) Mask |= SDHC_RESET_DAT;
 #endif
     Retries = 100;
+#if NV_T214_CRASHDUMP
+    if (SdhcExtension->CrashdumpMode && ResetType == SdResetTypeAll)
+        T214StageMark(SdhcExtension, T214StageResetAll, 0);
+#endif
     SdhcWriteRegisterUchar(SdhcExtension, SDHC_RESET, Mask);
     do {
         Retries -= 1;
@@ -4005,6 +4019,9 @@ Return value:
     }
 #endif
     CommandReg |= dumpStop ? SDHC_CMD_TYPE_ABORT : CommandType;
+#if NV_T214_CRASHDUMP
+    if (SdhcExtension->CrashdumpMode) T214StageCommand(SdhcExtension, Command);
+#endif
     SdhcWriteRegisterUshort(SdhcExtension, SDHC_COMMAND, CommandReg);
 
     //

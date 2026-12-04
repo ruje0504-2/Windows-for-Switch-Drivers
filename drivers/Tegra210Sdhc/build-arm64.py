@@ -28,6 +28,7 @@ def main():
     parser.add_argument("profile", choices=PROFILES)
     parser.add_argument("out", type=Path)
     parser.add_argument("--target", type=Path, help="generated per-card winarm-target.h")
+    parser.add_argument("--scratch-number", type=int, help="explicit owner-reserved regular PMC scratch number")
     args = parser.parse_args()
     defines = list(PROFILES[args.profile])
     if ("NV_T210_LITE_WINARM_WRITE=1" in defines) != bool(args.target):
@@ -46,6 +47,10 @@ def main():
     cc = os.environ.get("CLANG_CL") or shutil.which("clang-cl") or "/opt/homebrew/opt/llvm/bin/clang-cl"
     ld = os.environ.get("LLD_LINK") or shutil.which("lld-link") or "/opt/homebrew/bin/lld-link"
     obj, image = out / "nvtsdhc.obj", out / "nvtsdhc.sys"
+    if args.scratch_number is not None:
+        if "NV_T214_SDR104=1" not in defines or not 0 <= args.scratch_number <= 299:
+            parser.error("scratch-number requires a dump profile and a regular scratch number in 0..299")
+        defines += [f"NV_T214_DUMP_STAGE_SCRATCH={args.scratch_number}"]
     if "NV_T214_SDR104=1" in defines:
         defines += [f"NV_T214_BUILD_ID={build_id}", f"NV_T214_BUILD_TIME_UTC={utc}ULL"]
     flags = [cc, "--target=aarch64-pc-windows-msvc", "/nologo", "/c", "/kernel", "/GS-", "/Gy",

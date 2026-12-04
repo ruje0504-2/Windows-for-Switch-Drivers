@@ -31,6 +31,14 @@ static PUCHAR T214Map(ULONG Address, ULONG Length)
     return (PUCHAR)MmMapIoSpaceEx(pa, Length, PAGE_READWRITE | PAGE_NOCACHE);
 }
 
+#define T214_MISC_BASE 0x70000000u
+#define T214_PMC_BASE  0x7000e000u
+
+static BOOLEAN T214SupportedChip(PUCHAR misc)
+{
+    return (T214Read(misc, 0x804) & 0xfff0u) == 0x2120u;
+}
+
 static ULONG T214InheritedClockKhz(ULONG Source)
 {
     ULONG parent;
@@ -126,6 +134,9 @@ static NTSTATUS T214Ldo2(PSDHC_EXTENSION s, ULONG Millivolts, BOOLEAN On)
      * cleanly to normal mode without CAR-resetting or injecting BusClear clocks
      * onto PWR_I2C unless CAR gated I2C5 or the bus is genuinely stuck. */
     if (s->CrashdumpMode) {
+#if NV_T214_CRASHDUMP
+        T214StageMark(s, T214StageLdo2, On);
+#endif
         NTSTATUS st;
         const ULONG i2c5 = 1u << 15;
         BOOLEAN carUnavailable = s->T214Car != NULL &&
@@ -295,6 +306,9 @@ static NTSTATUS T214Power(PSDHC_EXTENSION s, BOOLEAN On)
 {
     T214_DUMP_PADS savedPads;
     BOOLEAN restorePads = FALSE, cardControlValid = TRUE;
+#if NV_T214_CRASHDUMP
+    T214StageMark(s, T214StagePower, On);
+#endif
     LiteForgetCard(s);
     s->T214DumpFreshPower = FALSE;
     USHORT clock = SdhcReadRegisterUshort(s, SDHC_CLOCK_CONTROL);
@@ -721,13 +735,13 @@ static NTSTATUS T214Initialize(PSDHC_EXTENSION s)
 {
     NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
     s->T214Car = T214Map(0x60006000, 0x1000);
-    s->T214Misc = T214Map(0x70000000, 0x4000);
-    s->T214Pmc = T214Map(0x7000e000, 0x1000);
+    s->T214Misc = T214Map(T214_MISC_BASE, 0x4000);
+    s->T214Pmc = T214Map(T214_PMC_BASE, 0x1000);
     s->T214I2c = T214Map(0x7000d000, 0x1000);
     s->T214Gpio = T214Map(0x6000d000, 0x1000);
     s->T214Gate = TegraI2c5OpenGate(&s->T214GateHandle);
     if (!s->T214Car || !s->T214Misc || !s->T214Pmc || !s->T214I2c || !s->T214Gpio || !s->T214Gate) goto fail;
-    if ((T214Read(s->T214Misc, 0x804) & 0xfff0u) != 0x2120u) { st = STATUS_NOT_SUPPORTED; goto fail; }
+    if (!T214SupportedChip(s->T214Misc)) { st = STATUS_NOT_SUPPORTED; goto fail; }
     USHORT clock = SdhcReadRegisterUshort(s, SDHC_CLOCK_CONTROL);
     SdhcWriteRegisterUshort(s, SDHC_CLOCK_CONTROL, clock & ~SDHC_CC_CLOCK_ENABLE);
     st = T214ParentClock(s);

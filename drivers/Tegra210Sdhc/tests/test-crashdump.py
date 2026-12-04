@@ -142,7 +142,8 @@ typedef struct {
  void *OutstandingRequests[1];
  ULONGLONG T214DumpDeadline;
  BOOLEAN T214DumpPioStarted;
- UCHAR T214DumpWriteFailures;
+ UCHAR T214DumpWriteFailures,T214DumpLastCmd;
+ USHORT T214DumpWrites;
  PUCHAR BaseAddress,T214Car,T214Misc,T214Pmc,T214I2c,T214Gpio;
  HANDLE T214Gate,T214GateHandle;
  UCHAR regs[512];
@@ -442,6 +443,7 @@ static void SdhcWriteRegisterBufferUchar(PSDHC_EXTENSION s,ULONG off,PUCHAR p,UL
 # Use the production register constants, avoiding a second SDHCI definition.
 header = (root / 'src/nvtsdhc.h').read_text().replace('\\\n', ' ')
 prefix += '\n'.join(re.findall(r'^#define[ \t]+SDHC_\w+[ \t]+[^\n]+', header, re.M)) + '\n'
+prefix += '\n'.join(re.findall(r'^#define T214_(?:MISC|PMC)_BASE[^\n]+', board, re.M)) + '\n'
 prefix += re.search(r'^#define T214_IO_BIT[^\n]+', board, re.M).group(0) + '\n'
 prefix += board[board.index('#define T214_PE_CNF'):board.index('static BOOLEAN T214CardPower')]
 prefix += board[board.index('#define T214_SDMMC1_CLK_PAD'):board.index('static NTSTATUS T214PadCalibrate')]
@@ -455,7 +457,7 @@ static void T214ArmDumpWait(PSDHC_EXTENSION s, ULONG required);
 static USHORT T214DumpTimeoutError(PSDHC_EXTENSION s, PSDPORT_REQUEST request, ULONG events);
 '''
 
-body = ''
+body = '#include "t214_dump_stage.h"\n'
 for name, result in [('LiteForgetCard', 'void'), ('LiteObserveRead', 'void'), ('LiteBlocksInExtent', 'BOOLEAN'), ('LiteAllowRequest', 'BOOLEAN'),
                      ('SdhcEnableInterrupt', 'void'), ('SdhcDisableInterrupt', 'void'),
                      ('SdhcGetInterruptStatus', 'USHORT'), ('SdhcGetErrorStatus', 'USHORT'),
@@ -467,7 +469,7 @@ for name, result in [('LiteForgetCard', 'void'), ('LiteObserveRead', 'void'), ('
                      ('SdhcSetTransferMode', 'NTSTATUS')]:
     definition = source[source.index('\n' + name + '(\n'):] if name.startswith('Sdhc') else source
     body += function(definition, name, result)
-for name, result in [('T214WaitClear', 'BOOLEAN'), ('T214InheritedClockKhz', 'ULONG'),
+for name, result in [('T214WaitClear', 'BOOLEAN'), ('T214SupportedChip', 'BOOLEAN'), ('T214InheritedClockKhz', 'ULONG'),
                      ('T214Release', 'void'), ('T214ResetI2c5ForDump', 'NTSTATUS'),
                      ('T214Ldo2', 'NTSTATUS'), ('T214ParentClock', 'NTSTATUS'),
                      ('T214CardPower', 'BOOLEAN'), ('T214PadCalibrate', 'NTSTATUS'),
@@ -475,6 +477,19 @@ for name, result in [('T214WaitClear', 'BOOLEAN'), ('T214InheritedClockKhz', 'UL
                      ('T214SetBusVoltage', 'NTSTATUS'), ('T214BuildDma', 'BOOLEAN')]:
     definition = board[re.search(r'static (?:VOID|NTSTATUS|BOOLEAN|ULONG) ' + name + r'\([^;]+?\)\s*\{', board).start():]
     body += function(definition, name, result)
+body += r"""
+#ifdef NV_T214_DUMP_STAGE_SCRATCH
+#define REG_DWORD 4u
+static ULONG saved_stage;
+static NTSTATUS registry_status;
+static NTSTATUS T214WriteDumpValue(const wchar_t *name, ULONG type, void *value, ULONG size)
+{
+ assert(name[0]=='L' && type==REG_DWORD && size==4 && current_irql==PASSIVE_LEVEL);
+ if (registry_status==STATUS_SUCCESS) saved_stage=*(ULONG*)value;
+ return registry_status;
+}
+#endif
+"""
 body += dump
 body += r'''
 static void T214HostDumpPrepReceipt(const void *raw){
@@ -525,6 +540,17 @@ int main(void){
  assert(free_calls==0&&close_calls==0);
 
  /* Exported DumpPreInitialize / DumpUninitialize + HIGH_LEVEL takeover without MmMapIoSpaceEx. */
+#ifdef NV_T214_DUMP_STAGE_SCRATCH
+ current_irql=PASSIVE_LEVEL;s.T214Pmc=maps[2];
+ ULONG word=T214StageWord(T214StageLost,25,T214LossDataTimeout);
+ put32(s.T214Pmc,T214_SCRATCH_OFFSET,word);
+ registry_status=STATUS_IO_DEVICE_ERROR;T214RecoverDumpStage(s.T214Pmc);
+ assert(raw32(s.T214Pmc,T214_SCRATCH_OFFSET)==word && !saved_stage);
+ registry_status=0;T214RecoverDumpStage(s.T214Pmc);
+ assert(!raw32(s.T214Pmc,T214_SCRATCH_OFFSET) && saved_stage==word);
+ put32(s.T214Pmc,T214_SCRATCH_OFFSET,0x11223344u);T214RecoverDumpStage(s.T214Pmc);
+ assert(raw32(s.T214Pmc,T214_SCRATCH_OFFSET)==0x11223344u && saved_stage==word);
+#endif
  current_irql=HIGH_LEVEL;map_calls=unmap_calls=receipt_calls=0;
  assert(DumpPreInitialize()==STATUS_DEVICE_NOT_READY);
  slot(&s);assert(T214InitializeDump(&s)==STATUS_DEVICE_NOT_READY&&map_calls==0);
@@ -1028,6 +1054,11 @@ subprocess.run(['python3', str(root / 'tests/test-deployment.py')], check=True)
 
 with tempfile.TemporaryDirectory(prefix='lite-crashdump-') as temp:
     path = Path(temp)
+    for scratch in ([], ['-DNV_T214_DUMP_STAGE_SCRATCH=63']):
+        subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                        *scratch, '-I', str(root / 'src'), str(root / 'tests/test-dump-logic.c'),
+                        '-o', str(path / 'logic')], check=True)
+        subprocess.run([str(path / 'logic')], check=True)
     for visible in (False, True):
         target, tail = target_header(visible)
         constants = '\nstatic const UCHAR physical_tail[70]={' + ','.join(str(v) for v in tail) + '};\n'
@@ -1035,8 +1066,9 @@ with tempfile.TemporaryDirectory(prefix='lite-crashdump-') as temp:
         for enabled, ddr, buffered in ((1, 0, 0), (1, 1, 0), (1, 1, 1)):
             subprocess.run(['clang', '-std=c11', '-Wall', '-Werror', '-Wno-unused-function',
                             '-Wno-unused-but-set-variable', '-Wno-unknown-pragmas',
-                            '-fsanitize=address,undefined', '-g', f'-DNV_T214_CRASHDUMP={enabled}',
+                            '-fsanitize=address,undefined', '-g', '-I', str(root / 'src'), f'-DNV_T214_CRASHDUMP={enabled}',
                             f'-DNV_T214_DDR200={ddr}', f'-DNV_PIO_BUFFERED={buffered}',
+                            *(['-DNV_T214_DUMP_STAGE_SCRATCH=63'] if buffered else []),
                             str(path / 'test.c'), '-o', str(path / 'test')], check=True)
             subprocess.run([str(path / 'test')], check=True)
         # Existing DMA/filter/power tests also run against both partition views.

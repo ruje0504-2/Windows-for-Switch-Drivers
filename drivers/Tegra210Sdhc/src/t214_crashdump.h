@@ -37,6 +37,8 @@ static USHORT T214DumpTimeoutError(PSDHC_EXTENSION s, PSDPORT_REQUEST request, U
             SDHC_PS_BUFFER_READ_ENABLE : SDHC_PS_BUFFER_WRITE_ENABLE;
         if (SdhcReadRegisterUlong(s, SDHC_PRESENT_STATE) & ready) return 0;
     }
+    T214StageMark(s, T214StageLost, (required & SDHC_IS_CMD_COMPLETE) ?
+                  T214LossCommandTimeout : T214LossDataTimeout);
     return (required & SDHC_IS_CMD_COMPLETE) ? SDHC_ES_CMD_TIMEOUT : SDHC_ES_DATA_TIMEOUT;
 }
 
@@ -99,6 +101,75 @@ static VOID T214UnmapDumpPrepared(VOID)
     }
 }
 
+#ifdef _NTDDK_
+static NTSTATUS T214WriteDumpValue(PCWSTR valueName, ULONG type, PVOID data, ULONG bytes)
+{
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    HANDLE svcKey = NULL, paramKey = NULL, prepKey = NULL;
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attr;
+    RtlInitUnicodeString(&name, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\nvtsdhc");
+    InitializeObjectAttributes(&attr, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (NT_SUCCESS(ZwOpenKey(&svcKey, KEY_CREATE_SUB_KEY | KEY_QUERY_VALUE, &attr))) {
+        RtlInitUnicodeString(&name, L"Parameters");
+        InitializeObjectAttributes(&attr, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, svcKey, NULL);
+        if (NT_SUCCESS(ZwCreateKey(&paramKey, KEY_CREATE_SUB_KEY | KEY_QUERY_VALUE, &attr, 0, NULL,
+                                   REG_OPTION_NON_VOLATILE, NULL))) {
+            RtlInitUnicodeString(&name, L"DumpPreparation");
+            InitializeObjectAttributes(&attr, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, paramKey, NULL);
+            if (NT_SUCCESS(ZwCreateKey(&prepKey, KEY_SET_VALUE | KEY_QUERY_VALUE, &attr, 0, NULL,
+                                       REG_OPTION_NON_VOLATILE, NULL))) {
+                RtlInitUnicodeString(&name, valueName);
+                status = ZwSetValueKey(prepKey, &name, 0, type, data, bytes);
+                if (NT_SUCCESS(status)) status = ZwFlushKey(prepKey);
+            }
+        }
+    }
+    if (prepKey != NULL) ZwClose(prepKey);
+    if (paramKey != NULL) ZwClose(paramKey);
+    if (svcKey != NULL) ZwClose(svcKey);
+    return status;
+}
+#endif
+
+#ifdef NV_T214_DUMP_STAGE_SCRATCH
+static PUCHAR T214PreparedDumpPmc(VOID)
+{
+    LONG64 state = InterlockedCompareExchange64(&g_DumpPrepState, 0, 0);
+    return ((state & (LONG64)NV_T214_DUMP_READY_BIT) && (ULONG)state) ? g_DumpMaps[2] : NULL;
+}
+
+/* Keep the previous word until it is durable. A newer word must survive
+ * even if it arrives while the hive is being flushed. */
+static VOID T214RecoverDumpStage(PUCHAR pmc)
+{
+    ULONG word = T214Read(pmc, T214_SCRATCH_OFFSET);
+    if (T214_STAGE_VALID(word) &&
+        NT_SUCCESS(T214WriteDumpValue(L"LastDumpStage", REG_DWORD, &word, sizeof(word))) &&
+        T214Read(pmc, T214_SCRATCH_OFFSET) == word)
+        T214Write(pmc, T214_SCRATCH_OFFSET, 0);
+}
+
+#ifdef _NTDDK_
+/* Normal driver reinitialization at PASSIVE. Own both mappings locally so
+ * slot cleanup can release its maps while registry I/O is in progress. */
+static VOID T214RecoverBootStage(VOID)
+{
+    PUCHAR misc = T214Map(T214_MISC_BASE, 0x4000);
+    if (!misc) return;
+    BOOLEAN supported = T214SupportedChip(misc);
+    MmUnmapIoSpace(misc, 0x4000);
+    if (supported) {
+        PUCHAR pmc = T214Map(T214_PMC_BASE, 0x1000);
+        if (pmc) {
+            T214RecoverDumpStage(pmc);
+            MmUnmapIoSpace(pmc, 0x1000);
+        }
+    }
+}
+#endif
+#endif
+
 static VOID T214RecordDumpPrepReceipt(ULONG Action, NTSTATUS Status, ULONG Seq)
 {
     LONG64 state = InterlockedCompareExchange64(&g_DumpPrepState, 0, 0);
@@ -124,30 +195,8 @@ static VOID T214RecordDumpPrepReceipt(ULONG Action, NTSTATUS Status, ULONG Seq)
     receipt.PerfCounter = (ULONGLONG)KeQueryPerformanceCounter(&perfFreq).QuadPart;
     receipt.PerfFreq = (ULONGLONG)perfFreq.QuadPart;
 
-    HANDLE svcKey = NULL, paramKey = NULL, prepKey = NULL;
-    UNICODE_STRING name;
-    OBJECT_ATTRIBUTES attr;
-    RtlInitUnicodeString(&name, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\nvtsdhc");
-    InitializeObjectAttributes(&attr, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    if (NT_SUCCESS(ZwOpenKey(&svcKey, KEY_CREATE_SUB_KEY | KEY_QUERY_VALUE, &attr))) {
-        RtlInitUnicodeString(&name, L"Parameters");
-        InitializeObjectAttributes(&attr, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, svcKey, NULL);
-        if (NT_SUCCESS(ZwCreateKey(&paramKey, KEY_CREATE_SUB_KEY | KEY_QUERY_VALUE, &attr, 0, NULL,
-                                   REG_OPTION_NON_VOLATILE, NULL))) {
-            RtlInitUnicodeString(&name, L"DumpPreparation");
-            InitializeObjectAttributes(&attr, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, paramKey, NULL);
-            if (NT_SUCCESS(ZwCreateKey(&prepKey, KEY_SET_VALUE, &attr, 0, NULL,
-                                       REG_OPTION_NON_VOLATILE, NULL))) {
-                RtlInitUnicodeString(&name, Action == 0 ? L"Runtime" : Action == 1 ? L"LastPrepare" : L"LastRelease");
-                if (NT_SUCCESS(ZwSetValueKey(prepKey, &name, 0, REG_BINARY, &receipt, sizeof(receipt)))) {
-                    ZwFlushKey(prepKey);
-                }
-            }
-        }
-    }
-    if (prepKey != NULL) ZwClose(prepKey);
-    if (paramKey != NULL) ZwClose(paramKey);
-    if (svcKey != NULL) ZwClose(svcKey);
+    (VOID)T214WriteDumpValue(Action == 0 ? L"Runtime" : Action == 1 ? L"LastPrepare" : L"LastRelease",
+                             REG_BINARY, &receipt, sizeof(receipt));
 #else
     T214HostDumpPrepReceipt(&receipt);
 #endif
@@ -178,12 +227,12 @@ DumpPreInitialize(
     } else {
         status = STATUS_INSUFFICIENT_RESOURCES;
         g_DumpMaps[0] = T214Map(0x60006000, 0x1000);
-        g_DumpMaps[1] = T214Map(0x70000000, 0x4000);
-        g_DumpMaps[2] = T214Map(0x7000e000, 0x1000);
+        g_DumpMaps[1] = T214Map(T214_MISC_BASE, 0x4000);
+        g_DumpMaps[2] = T214Map(T214_PMC_BASE, 0x1000);
         g_DumpMaps[3] = T214Map(0x7000d000, 0x1000);
         g_DumpMaps[4] = T214Map(0x6000d000, 0x1000);
         if (g_DumpMaps[0] && g_DumpMaps[1] && g_DumpMaps[2] && g_DumpMaps[3] && g_DumpMaps[4]) {
-            if ((T214Read(g_DumpMaps[1], 0x804) & 0xfff0u) == 0x2120u) {
+            if (T214SupportedChip(g_DumpMaps[1])) {
                 status = STATUS_SUCCESS;
             } else {
                 status = STATUS_NOT_SUPPORTED;
@@ -273,6 +322,7 @@ static BOOLEAN T214DumpEventsAccessible(PSDHC_EXTENSION s)
 static NTSTATUS T214DumpTakeoverClock(PSDHC_EXTENSION s)
 {
     const ULONG sdmmc1 = 1u << 14;
+    T214StageMark(s, T214StageClock, 0);
     /* dumpsdport can return the last reset's status after exhausting writes.
      * An unconfirmed last write must still fail at that recovery boundary. */
     if (s->T214DumpWriteFailures >= T214_DUMP_WRITE_ATTEMPTS) return STATUS_IO_TIMEOUT;
@@ -321,6 +371,8 @@ static NTSTATUS T214ReadIdentitySector(PSDHC_EXTENSION s, ULONG Lba, PUCHAR Buff
     SdhcWriteRegisterUshort(s, SDHC_BLOCK_COUNT, 1);
     SdhcWriteRegisterUshort(s, SDHC_TRANSFER_MODE, SDHC_TM_TRANSFER_READ | SDHC_TM_BLKCNT_ENABLE);
     SdhcWriteRegisterUlong(s, SDHC_ARGUMENT, Lba);
+    s->T214DumpLastCmd = 17;
+    T214StageMark(s, T214StageValidate, 0);
     SdhcWriteRegisterUshort(s, SDHC_COMMAND, (17u << 8) | SDHC_CMD_RESPONSE_48BIT_NOBUSY |
         SDHC_CMD_CRC_CHECK_ENABLE | SDHC_CMD_INDEX_CHECK_ENABLE | SDHC_CMD_DATA_PRESENT);
     BOOLEAN received = FALSE, commandDone = FALSE, transferDone = FALSE;
@@ -348,6 +400,7 @@ static NTSTATUS T214ReadIdentitySector(PSDHC_EXTENSION s, ULONG Lba, PUCHAR Buff
  * identity as runtime I/O before allowing its first CMD24/25. */
 static NTSTATUS T214ValidateDumpTarget(PSDHC_EXTENSION s)
 {
+    T214StageMark(s, T214StageValidate, 0);
     if (!(s->TargetFacts & LiteSdxc) || s->AppPrefixAccepted)
         return STATUS_MEDIA_WRITE_PROTECTED;
     if (s->T214DmaActive || s->OutstandingRequests[0]) return STATUS_DEVICE_BUSY;

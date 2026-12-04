@@ -497,3 +497,21 @@ the active and DriverStore SYS hashes, both loaded identities and preparation
 state against the signed Lite package. The optional `--disable-hibernation`
 switch runs powercfg before checking. Use `--read-receipt FILE` to read a
 saved v1 or v2 receipt.
+
+### Dump stage log
+
+The dump image keeps the last 64 32-bit stage words in
+`g_T214DumpStageLog.Words`. Next is the next write index, modulo 64.
+Bits 31–28 contain 0xD, bits 27–20 the stage from `t214_dump_stage.h`,
+bits 19–12 the last on-wire CMD (0xFF before the first), and bits 11–0
+a reason or saturating completed-write count. Reset-all follows clock
+takeover and precedes the physical power cycle on this controller.
+
+The default build writes the ring in RAM. An owner-confirmed regular
+PMC_SCRATCH **number** can be supplied as `NV_T214_DUMP_STAGE_SCRATCH`.
+Confirm its reservation against the board TRM, bootloader, firmware and OS.
+No register has been selected for the development packages. When enabled,
+the normal driver reinitialization callback verifies HIDREV and persists a recognized word as
+REG_DWORD LastDumpStage under DumpPreparation at PASSIVE, then clears
+the scratch only after the registry flush succeeds. Warm/cold reset
+retention requires measurement. The RAM ring is local to the current boot.
