@@ -37,11 +37,12 @@ typedef int32_t NTSTATUS;
 #define USBC_POLL_MS 500
 #define WDF_REL_TIMEOUT_IN_MS(x) (x)
 #define VOID void
-struct device { void *Charger, *Pd, *Timer, *UsbcTimer; unsigned Lock, Stopping, PdConfigured; };
+struct device { void *Charger, *Pd, *Timer, *UsbcTimer; unsigned Lock, Stopping, PdConfigured; unsigned long long BatteryDue; };
 typedef struct device *PSWBAT_DEVICE, *WDFDEVICE;
 static uint8_t regs[256], before[256];
 static unsigned ops, writes, fail_at, corrupt, timers, pd_calls;
 static uint32_t trace_before, trace_after, trace_status;
+static void SwBatSchedule(PSWBAT_DEVICE d,unsigned ms){assert(d->Timer && ms);++timers;}
 static void SwBatTrace(const wchar_t *n, ULONG v) {
     if (!wcscmp(n,L"ChargeTimerBefore")) trace_before=v;
     if (!wcscmp(n,L"ChargeTimerAfter")) trace_after=v;

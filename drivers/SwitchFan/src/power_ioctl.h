@@ -40,6 +40,7 @@ typedef struct { unsigned int Version, BusyPermille; } SWFAN_CPU_LOAD;
 #define SWFAN_POWER_FLAG_GPU_BRIDGE_SEEN 0x04u
 #define SWFAN_POWER_FLAG_SCREEN_OFF      0x08u
 #define SWFAN_POWER_FLAG_LIVE_GPU_COUNTER 0x10u
+#define SWFAN_POWER_FLAG_EVENT_GPU_SAMPLE 0x20u /* change-only counter, age zero while current */
 
 typedef struct _SWFAN_POWER_STATUS {
     unsigned int Version;          /* SWFAN_POWER_STATUS_VERSION (2) */

@@ -84,6 +84,10 @@ static inline void SioCommand(uint8_t command, uint8_t header[SioHeaderBytes])
  * The header CRC is the one checked by Hekate's SIO input path. */
 static inline int SioPush(SIO_STREAM *s, uint8_t byte)
 {
+    if (s->used >= sizeof s->bytes) {
+        s->used = 0;
+        return 0;
+    }
     if (!s->used && byte != 0x92) return 0;
     s->bytes[s->used++] = byte;
     if (s->used == SioHeaderBytes) {
@@ -110,6 +114,18 @@ static inline int16_t SioAxis(int raw)
     if (delta >= 1024) return 32767;
     if (delta <= -1024) return -32767;
     return (int16_t)(delta * 32767 / 1024);
+}
+
+enum { SioFastMs = 8, SioIdleMs = 40, SioRxFcr = 0x87 };
+static inline unsigned SioPollInterval(const SIO_PAD *pad, int home, int reader, uint64_t idle_ms)
+{
+    if (reader || home || pad->buttons || pad->dpad || pad->hat != SioNeutralHat || idle_ms < 500)
+        return SioFastMs;
+    /* Allow a stable offset inside the existing pointer dead zone. Any
+     * raw HID change resets idle_ms in Frame, including a one-count move. */
+    for (unsigned i=0; i<4; ++i)
+        if (pad->axis[i] < -3500 || pad->axis[i] > 3500) return SioFastMs;
+    return SioIdleMs;
 }
 
 static inline int SioSigned16(const uint8_t *p)

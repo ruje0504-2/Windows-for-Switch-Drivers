@@ -46,7 +46,8 @@
 #define GAUGE_CURRENT  0x0A
 #define CHARGER_SYSSTAT 0x08
 #define BATTERY_TAG    1
-#define POLL_MS        2000
+#define POLL_MS        5000
+#define IDLE_POLL_MS   30000
 
 /* BM92T (Linux bm92txx / UEFI R288-R363) */
 #define BM_STATUS1       0x03
@@ -89,6 +90,7 @@
 #define BQ_SAFETY_TIMER_8H 0x02u
 #define BQ_FORCE_20_PERCENT 0x01u
 #define USBC_POLL_MS     500
+#define TELEMETRY_RETRY_MS 1000u
 #define USBC_STREAK      3
 #define BQ_FAULT         0x09
 #define BQ_BOOST_FAULT   0x40u
@@ -113,7 +115,9 @@ typedef struct _SWBAT_DEVICE {
     WDFTIMER Timer;
     WDFTIMER UsbcTimer;
     volatile BOOLEAN Stopping;
-    volatile LONG TimerRuns;
+    BATTERY_NOTIFY Notify;
+    BOOLEAN NotifyEnabled, NotifyOutside;
+    ULONGLONG BatteryDue;
     BATTERY_STATUS Last;
     USBC_STATE Usbc;
     ULONG HostStreak, SinkStreak, GoneStreak;
@@ -124,9 +128,9 @@ typedef struct _SWBAT_DEVICE {
     BOOLEAN ChargeInhibited;
     BOOLEAN ChargeLimitInitialized;
     BOOLEAN SuspendChargeDisabled;
-    NTSTATUS LastLimitStatus;
+    NTSTATUS LastLimitStatus, LastGaugeError;
     SWBAT_TELEMETRY_STATUS Telemetry;
-    ULONGLONG TelemetryTime;
+    ULONGLONG TelemetryTime, TelemetryAttemptTime;
 } SWBAT_DEVICE, *PSWBAT_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SWBAT_DEVICE, SwBatGetDevice)
 
@@ -469,7 +473,18 @@ static VOID SwBatCheckBoost(PSWBAT_DEVICE Dev, UCHAR Sys)
 }
 
 /* One 500 ms step of the role state machine. Caller holds Dev->Lock. */
-static VOID SwBatUsbcPoll(PSWBAT_DEVICE Dev)
+/* Caller holds Lock. A HUD read or a new notification window can advance
+ * the next sample without postponing an already armed, earlier deadline. */
+static VOID SwBatSchedule(PSWBAT_DEVICE dev, ULONG ms)
+{
+    ULONGLONG due = KeQueryInterruptTime() + ms * 10000ULL;
+    if (!dev->Stopping && dev->Timer && (!dev->BatteryDue || due < dev->BatteryDue)) {
+        dev->BatteryDue = due;
+        WdfTimerStart(dev->Timer,WDF_REL_TIMEOUT_IN_MS(ms));
+    }
+}
+
+static ULONG SwBatUsbcPoll(PSWBAT_DEVICE Dev)
 {
     USHORT S1 = 0, S2 = 0;
     UCHAR Sys = 0;
@@ -479,11 +494,11 @@ static VOID SwBatUsbcPoll(PSWBAT_DEVICE Dev)
 
     if (!NT_SUCCESS(SwBatRead16(Dev->Pd, BM_STATUS1, &S1)) || !NT_SUCCESS(SwBatRead16(Dev->Pd, BM_STATUS2, &S2))) {
         Dev->HostStreak = Dev->SinkStreak = 0;
-        return;
+        return USBC_POLL_MS;
     }
     if (!NT_SUCCESS(SwBatReadRegs(Dev->Charger, CHARGER_SYSSTAT, &Sys, 1))) {
         Dev->HostStreak = Dev->SinkStreak = 0;
-        return;
+        return USBC_POLL_MS;
     }
     Inserted = (S1 & BM_INSERT) != 0;
     HostSeen = (S1 & (BM_INSERT | BM_SRC_MODE)) == (BM_INSERT | BM_SRC_MODE) && (S2 & BM_OTG_INSERT) != 0;
@@ -556,11 +571,17 @@ static VOID SwBatUsbcPoll(PSWBAT_DEVICE Dev)
         break;
     }
     if (Dev->Usbc != Old) {
+        SwBatSchedule(Dev,1);
         SwBatTrace(L"UsbcState", Dev->Usbc);
         SwBatTrace(L"UsbcStatus1", S1);
         SwBatTrace(L"UsbcStatus2", S2);
         SwBatTrace(L"UsbcChanges", ++Dev->UsbcChanges);
     }
+    /* Host is sourcing VBUS. Keep the original safety cadence until the
+     * boost is confirmed off, including errors and detach debounce. */
+    if ((Dev->Usbc == UsbcIdle && !Inserted) ||
+        (Dev->Usbc == UsbcSink && SinkSeen && !HostSeen)) return 2000;
+    return USBC_POLL_MS;
 }
 
 /* Windows owns the Lite PD controller. The Lite loader initializes XUSB
@@ -626,15 +647,24 @@ VOID SwBatEvtUsbcTimer(WDFTIMER Timer)
     PSWBAT_DEVICE Dev = SwBatGetDevice(SwBatGetTimer(Timer)->Device);
     WdfWaitLockAcquire(Dev->Lock, NULL);
     if (!Dev->Stopping) {
-        SwBatUsbcPoll(Dev);
-        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(USBC_POLL_MS));
+        ULONG period = SwBatUsbcPoll(Dev);
+        WdfTimerStart(Timer,WDF_REL_TIMEOUT_IN_MS(period));
     }
     WdfWaitLockRelease(Dev->Lock);
 }
 
+/* A slow failed transfer also leaves a full second for other lock users. */
+static VOID SwBatFinishTelemetry(PSWBAT_DEVICE d, NTSTATUS status)
+{
+    d->TelemetryAttemptTime = KeQueryInterruptTime();
+    d->Telemetry.LastStatus = (ULONG)status;
+    if (NT_SUCCESS(status)) d->TelemetryTime = d->TelemetryAttemptTime;
+    else d->Telemetry.Flags = 0;
+}
+
 /* Read-only telemetry piggybacks on the existing battery poll. A failure
  * invalidates power measurements without breaking charge/status management.
- * Caller holds Dev->Lock; public telemetry reads never issue I2C requests. */
+ * Caller holds Dev->Lock. HUD refreshes and battery polls share this conversion. */
 static VOID SwBatSampleTelemetry(PSWBAT_DEVICE Dev, USHORT Vcell)
 {
     USHORT Current=0, Gain=0, Gauge=0;
@@ -646,8 +676,27 @@ static VOID SwBatSampleTelemetry(PSWBAT_DEVICE Dev, USHORT Vcell)
     if (NT_SUCCESS(Status) &&
         !sw_bat_convert_telemetry(Gauge,Gain,Vcell,Current,&Dev->Telemetry))
         Status=STATUS_NOT_SUPPORTED;
-    Dev->Telemetry.LastStatus=(ULONG)Status;
-    if (NT_SUCCESS(Status)) Dev->TelemetryTime=KeQueryInterruptTime();
+    SwBatFinishTelemetry(Dev,Status);
+}
+
+/* HUD reads refresh only the gauge. Leave charge policy, battc notification
+ * state and the independently armed 30 s battery poll untouched. */
+static VOID SwBatGetTelemetryLocked(PSWBAT_DEVICE d, SWBAT_TELEMETRY_STATUS *out)
+{
+    ULONGLONG now = KeQueryInterruptTime();
+    BOOLEAN mayRetry = d->TelemetryAttemptTime == MAXULONGLONG ||
+        now - d->TelemetryAttemptTime >= TELEMETRY_RETRY_MS*10000ULL;
+    if (!d->Stopping && mayRetry && (!d->TelemetryTime || !(d->Telemetry.Flags & SWBAT_TELEMETRY_VALID) ||
+        now - d->TelemetryTime > SWBAT_TELEMETRY_MAX_AGE_MS*10000ULL)) {
+        USHORT vcell = 0;
+        NTSTATUS status = SwBatRead16(d->Gauge,GAUGE_VCELL,&vcell);
+        if (NT_SUCCESS(status)) SwBatSampleTelemetry(d,vcell);
+        else SwBatFinishTelemetry(d,status);
+    }
+    *out = d->Telemetry;
+    ULONGLONG age = d->TelemetryTime ? (KeQueryInterruptTime()-d->TelemetryTime)/10000ULL : MAXULONG;
+    out->SampleAgeMs = age > MAXULONG ? MAXULONG : (ULONG)age;
+    if (d->Stopping || age > SWBAT_TELEMETRY_MAX_AGE_MS) out->Flags &= ~SWBAT_TELEMETRY_VALID;
 }
 
 /* Read gauge + charger into a BATTERY_STATUS. Caller holds Dev->Lock. */
@@ -663,10 +712,12 @@ static NTSTATUS SwBatReadStatus(PSWBAT_DEVICE Dev, PBATTERY_STATUS Out)
     if (NT_SUCCESS(Status)) {
         Status = SwBatRead16(Dev->Gauge, GAUGE_VCELL, &Vcell);
     }
-    if (!NT_SUCCESS(Status)) {
+    if (Status != Dev->LastGaugeError) {
+        Dev->LastGaugeError = Status;
         SwBatTrace(L"LastGaugeError", (ULONG)Status);
-        Dev->Telemetry.Flags=0;
-        Dev->Telemetry.LastStatus=(ULONG)Status;
+    }
+    if (!NT_SUCCESS(Status)) {
+        SwBatFinishTelemetry(Dev,Status);
         return Status;
     }
     SwBatSampleTelemetry(Dev,Vcell);
@@ -789,6 +840,9 @@ NTSTATUS SwBatSetInformation(PVOID Context, ULONG BatteryTag, BATTERY_SET_INFORM
     return STATUS_NOT_SUPPORTED;
 }
 
+static BOOLEAN SwBatOutside(const BATTERY_NOTIFY *n, const BATTERY_STATUS *s);
+static ULONG SwBatInterval(PSWBAT_DEVICE d);
+
 NTSTATUS SwBatQueryStatus(PVOID Context, ULONG BatteryTag, PBATTERY_STATUS BatteryStatus)
 {
     PSWBAT_DEVICE Dev = (PSWBAT_DEVICE)Context;
@@ -803,48 +857,88 @@ NTSTATUS SwBatQueryStatus(PVOID Context, ULONG BatteryTag, PBATTERY_STATUS Batte
         SwBatReadStatus(Dev, BatteryStatus);
     if (NT_SUCCESS(Status)) {
         Dev->Last = *BatteryStatus;
+        if (Dev->NotifyEnabled && SwBatOutside(&Dev->Notify,BatteryStatus) && !Dev->NotifyOutside)
+            SwBatSchedule(Dev,1);
+        else SwBatSchedule(Dev,SwBatInterval(Dev));
     }
     WdfWaitLockRelease(Dev->Lock);
     return Status;
 }
 
-/* Status changes are found by the poll timer, which calls BatteryClassStatusNotify. */
+/* Capacity is BATTERY_CAPACITY_RELATIVE (0..100) on these gauges. */
+static BOOLEAN SwBatOutside(const BATTERY_NOTIFY *n, const BATTERY_STATUS *s)
+{
+    return s->PowerState != n->PowerState ||
+           (n->LowCapacity != BATTERY_UNKNOWN_CAPACITY && s->Capacity < n->LowCapacity) ||
+           (n->HighCapacity != BATTERY_UNKNOWN_CAPACITY && s->Capacity > n->HighCapacity);
+}
+
+static BOOLEAN SwBatNear(ULONG value, ULONG threshold)
+{
+    if (threshold > 100 || value > 100) return FALSE;
+    return value >= threshold ? value-threshold <= 2 : threshold-value <= 2;
+}
+
+static ULONG SwBatInterval(PSWBAT_DEVICE d)
+{
+    ULONG soc = d->Last.Capacity, low, high;
+    if ((d->Last.PowerState & BATTERY_CHARGING) || !d->Last.PowerState || soc <= 5) return POLL_MS;
+    if (d->NotifyEnabled && (SwBatNear(soc,d->Notify.LowCapacity) || SwBatNear(soc,d->Notify.HighCapacity)))
+        return POLL_MS;
+    if (d->ChargeLimit != SWBAT_CHARGE_LIMIT_OFF) {
+        SwBatChargeLimitBands(d->ChargeLimit,&low,&high);
+        if (SwBatNear(soc,low) || SwBatNear(soc,high)) return POLL_MS;
+    }
+    return IDLE_POLL_MS;
+}
+
 NTSTATUS SwBatSetStatusNotify(PVOID Context, ULONG BatteryTag, PBATTERY_NOTIFY BatteryNotify)
 {
-    UNREFERENCED_PARAMETER(Context);
-    UNREFERENCED_PARAMETER(BatteryNotify);
-    return (BatteryTag == BATTERY_TAG) ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
+    PSWBAT_DEVICE d = Context;
+    if (BatteryTag != BATTERY_TAG) return STATUS_NO_SUCH_DEVICE;
+    if (!BatteryNotify) return STATUS_INVALID_PARAMETER;
+    WdfWaitLockAcquire(d->Lock,NULL);
+    d->Notify = *BatteryNotify;
+    d->NotifyEnabled = TRUE;
+    d->NotifyOutside = FALSE;
+    SwBatSchedule(d, SwBatOutside(&d->Notify,&d->Last) ? 1 : SwBatInterval(d));
+    WdfWaitLockRelease(d->Lock);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS SwBatDisableStatusNotify(PVOID Context)
 {
-    UNREFERENCED_PARAMETER(Context);
+    PSWBAT_DEVICE d = Context;
+    WdfWaitLockAcquire(d->Lock,NULL);
+    d->NotifyEnabled = FALSE;
+    d->NotifyOutside = FALSE;
+    WdfWaitLockRelease(d->Lock);
     return STATUS_SUCCESS;
 }
 
 VOID SwBatEvtTimer(WDFTIMER Timer)
 {
-    PSWBAT_DEVICE Dev = SwBatGetDevice(SwBatGetTimer(Timer)->Device);
-    BATTERY_STATUS Now;
-    BOOLEAN Changed = FALSE;
-
-    WdfWaitLockAcquire(Dev->Lock, NULL);
-    if (Dev->Stopping) {
-        WdfWaitLockRelease(Dev->Lock);
-        return;
+    PSWBAT_DEVICE d = SwBatGetDevice(SwBatGetTimer(Timer)->Device);
+    BATTERY_STATUS now;
+    BOOLEAN notify = FALSE;
+    WdfWaitLockAcquire(d->Lock,NULL);
+    d->BatteryDue = 0;
+    if (!d->Stopping) {
+        NTSTATUS status = SwBatReadStatus(d,&now);
+        if (NT_SUCCESS(status)) {
+            if (d->NotifyEnabled) {
+                BOOLEAN outside = SwBatOutside(&d->Notify,&now);
+                notify = outside && !d->NotifyOutside;
+                d->NotifyOutside = outside;
+            } else {
+                notify = now.PowerState != d->Last.PowerState || now.Capacity != d->Last.Capacity;
+            }
+            d->Last = now;
+        }
+        SwBatSchedule(d,NT_SUCCESS(status) ? SwBatInterval(d) : POLL_MS);
     }
-    if (NT_SUCCESS(SwBatReadStatus(Dev, &Now))) {
-        Changed = (Now.PowerState != Dev->Last.PowerState) || (Now.Capacity != Dev->Last.Capacity);
-        SwBatTrace(L"LastPowerState", Now.PowerState);
-        SwBatTrace(L"LastCapacity", Now.Capacity);
-        SwBatTrace(L"LastVoltage", Now.Voltage);
-    }
-    WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(POLL_MS));
-    WdfWaitLockRelease(Dev->Lock);
-    SwBatTrace(L"TimerRuns", (ULONG)InterlockedIncrement(&Dev->TimerRuns));
-    if (Changed && Dev->ClassHandle != NULL) {
-        (VOID)BatteryClassStatusNotify(Dev->ClassHandle);
-    }
+    WdfWaitLockRelease(d->Lock);
+    if (notify && d->ClassHandle) (VOID)BatteryClassStatusNotify(d->ClassHandle);
 }
 
 /* ------------------------------------------------------------------- PnP */
@@ -883,6 +977,7 @@ NTSTATUS SwBatEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIS
     Dev->Telemetry.Version=SWBAT_TELEMETRY_VERSION;
     Dev->Telemetry.LastStatus=(ULONG)STATUS_DEVICE_NOT_READY;
     Dev->TelemetryTime=0;
+    Dev->TelemetryAttemptTime=MAXULONGLONG; /* no gauge attempt since prepare */
     if (!SwBatChargeLimitValid(Dev->ChargeLimit)) {
         Dev->ChargeLimit = SWBAT_CHARGE_LIMIT_HIGH;
     }
@@ -998,14 +1093,15 @@ NTSTATUS SwBatEvtSelfManagedIoRestart(WDFDEVICE Device)
      */
     (VOID)SwBatConfigureChargePolicy(Dev);
     Dev->Stopping = FALSE;
-    if (Dev->Timer != NULL) WdfTimerStart(Dev->Timer, WDF_REL_TIMEOUT_IN_MS(POLL_MS));
+    Dev->BatteryDue = 0;
+    SwBatSchedule(Dev,1);
     if (Dev->Pd != NULL && Dev->UsbcTimer != NULL) {
         NTSTATUS Status = SwBatConfigurePd(Device, Dev);
         Dev->PdConfigured = NT_SUCCESS(Status);
         SwBatTrace(L"UsbcSetupStatus", (ULONG)Status);
         if (Dev->PdConfigured) {
             SwBatUsbcStart(Dev);
-            WdfTimerStart(Dev->UsbcTimer, WDF_REL_TIMEOUT_IN_MS(USBC_POLL_MS));
+            WdfTimerStart(Dev->UsbcTimer, WDF_REL_TIMEOUT_IN_MS(1));
         }
     }
     WdfWaitLockRelease(Dev->Lock);
@@ -1017,6 +1113,7 @@ NTSTATUS SwBatEvtSelfManagedIoSuspend(WDFDEVICE Device)
     PSWBAT_DEVICE Dev = SwBatGetDevice(Device);
     WdfWaitLockAcquire(Dev->Lock, NULL);
     Dev->Stopping = TRUE;
+    Dev->BatteryDue = 0;
     WdfWaitLockRelease(Dev->Lock);
     if (Dev->Timer != NULL) {
         WdfTimerStop(Dev->Timer, TRUE);
@@ -1064,12 +1161,7 @@ VOID SwBatEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputBu
         Status=WdfRequestRetrieveOutputBuffer(Request,sizeof(*Out),(PVOID *)&Out,NULL);
         if (!NT_SUCCESS(Status)) break;
         WdfWaitLockAcquire(Dev->Lock,NULL);
-        *Out=Dev->Telemetry;
-        ULONGLONG Age=Dev->TelemetryTime ?
-            (KeQueryInterruptTime()-Dev->TelemetryTime)/10000u : MAXULONG;
-        Out->SampleAgeMs=Age>MAXULONG ? MAXULONG : (ULONG)Age;
-        if (Dev->Stopping || Out->SampleAgeMs>SWBAT_TELEMETRY_MAX_AGE_MS)
-            Out->Flags&=~SWBAT_TELEMETRY_VALID;
+        SwBatGetTelemetryLocked(Dev,Out);
         WdfWaitLockRelease(Dev->Lock);
         Bytes=sizeof(*Out);
         break;
@@ -1218,7 +1310,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlCopyMemory(&SwBatParamsPath[RegistryPath->Length / sizeof(WCHAR)], L"\\Parameters", sizeof(L"\\Parameters"));
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, SwBatParamsPath);
     }
-    SwBatTrace(L"DriverVersion", 15);
+    SwBatTrace(L"DriverVersion", 16);
 
     WDF_DRIVER_CONFIG_INIT(&Config, SwBatEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);

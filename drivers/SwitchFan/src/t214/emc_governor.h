@@ -41,4 +41,36 @@ static inline uint32_t sw_emc_panel_bw_floor(uint32_t pixel_khz, uint32_t bytes_
     if (!pixel_khz || !bytes_per_pixel || peak>560000u) return 0;
     return (uint32_t)((peak*110u + 16u*56u-1u)/(16u*56u));
 }
+/* The two recognized ABIs have separate heartbeat windows. With no
+ * accepting parked WAIT, schedule the first tick outside their shared
+ * lifetime or the three-second delivery grace, whichever ends later. */
+static inline uint64_t sw_emc_live_due(uint64_t now, uint64_t gpu, uint64_t emc,
+                                       int accepting, int parked, uint64_t delivered)
+{
+    if (!gpu || !emc || (accepting && parked)) return 0;
+    uint64_t gpu_end = gpu + 20000000ULL, emc_end = emc + 60000000ULL;
+    uint64_t last = gpu_end < emc_end ? gpu_end : emc_end;
+    if (accepting && delivered && last < delivered + 30000000ULL)
+        last = delivered + 30000000ULL;
+    return last >= now ? last + 1 : 0;
+}
+
+/* Milliseconds until the next transition step. Stable and ineligible
+ * governors leave the one-shot timer disarmed. */
+static inline uint32_t sw_emc_step_delay(int enabled, int pending, int not_ready, unsigned *retries)
+{
+    const uint32_t backoff[] = {500, 1000, 2000, 5000};
+    if (!enabled || !pending) { *retries = 0; return 0; }
+    if (!not_ready) { *retries = 0; return 100; }
+    uint32_t ms = backoff[*retries];
+    if (*retries < 3) ++*retries;
+    return ms;
+}
+/* Zero selects event-driven operation. The periodic override is in ms. */
+static inline uint32_t sw_emc_poll_override_ms(uint32_t ms)
+{
+    if (!ms) return 0;
+    if (ms < 20) return 20;
+    return ms > 10000 ? 10000 : ms;
+}
 #endif

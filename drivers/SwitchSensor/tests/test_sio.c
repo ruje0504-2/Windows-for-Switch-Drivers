@@ -136,6 +136,32 @@ int main(void)
     assert(Feed(&stream,header,8) == 0);
     assert(Feed(&stream,data,127) == 0);
     assert(Feed(&stream,data+127,sizeof(data)-127) == 1);
+    /* The same full IMU frame delivered in four- and eight-byte RX bursts,
+     * including the final timeout interrupt for a partial FIFO. */
+    uint8_t wire[sizeof(header)+sizeof(data)];
+    memcpy(wire,header,sizeof(header)); memcpy(wire+sizeof(header),data,sizeof(data));
+    unsigned irq[2]={0};
+    for(unsigned n=0;n<2;++n) {
+        SIO_STREAM chunked={0};
+        unsigned trigger=n?8:4,built=0;
+        for(unsigned off=0;off<sizeof(wire);off+=trigger) {
+            unsigned bytes=(unsigned)sizeof(wire)-off;
+            built+=Feed(&chunked,wire+off,bytes<trigger?bytes:trigger);
+            ++irq[n];
+        }
+        assert(built==1 && chunked.total==stream.total && !memcmp(stream.bytes,chunked.bytes,stream.total));
+    }
+    assert(SioRxFcr==0x87 && irq[0]==51 && irq[1]==26);
+    SIO_STREAM bounded={0};bounded.used=sizeof bounded.bytes;
+    bounded.bytes[0]=0xa5;assert(!SioPush(&bounded,0x92) && !bounded.used && bounded.bytes[0]==0xa5);
+    bounded.used=UINT16_MAX;assert(!SioPush(&bounded,0x92) && !bounded.used);
+    assert(Feed(&bounded,wire,sizeof(wire))==1);
+    SIO_PAD idle={.hat=SioNeutralHat};
+    assert(SioPollInterval(&idle,0,0,500)==40 && SioPollInterval(&idle,0,1,900)==8);
+    assert(SioPollInterval(&idle,1,0,900)==8 && SioPollInterval(&idle,0,0,499)==8);
+    idle.axis[3]=1; assert(SioPollInterval(&idle,0,0,0)==8);
+    assert(SioPollInterval(&idle,0,0,900)==40);
+    idle.axis[3]=-3501; assert(SioPollInterval(&idle,0,0,900)==8);
     assert(SioInputReport(stream.bytes+8,stream.total-8,&pad,&motion));
     assert(motion.count == 15 && motion.accelMg[0] == 1000 &&
            motion.accelMg[1] == 1000 && motion.accelMg[2] == 500);

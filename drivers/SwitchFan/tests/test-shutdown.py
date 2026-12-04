@@ -83,6 +83,7 @@ typedef struct {
     WDFTIMER Timer, EmcTimer;
     WDFDPC EmcDpc;
     WDFWORKITEM EmcWorkItem;
+    struct { WDFWORKITEM Work; } GpuEvt;
     WDFWAITLOCK EmcLock;
     volatile UCHAR *Pwm;
     unsigned TimerLock;
@@ -160,6 +161,12 @@ static NTSTATUS SwFanEmcStopLoad(PSWFAN_DEVICE d)
     if (d->Emc.ActmonOwned && SwEmcIrqRequest(&d->Emc, &restore))
         return STATUS_DEVICE_HARDWARE_ERROR;
     return emc_stop_status;
+}
+#define TG_GPU_EVT_PROVIDER_DOWN 64
+static void SwFanGpuEvtSignal(PSWFAN_DEVICE d, ULONG reason)
+{
+    assert(reason == TG_GPU_EVT_PROVIDER_DOWN && d->TimerStopping && stop_calls);
+    assert(!emc_locked && !cpu_locked && timer_stops && work_flushes);
 }
 static NTSTATUS SwCpuApply(PSWFAN_DEVICE d, BOOLEAN overclock)
 { (void)d; assert(!overclock); ++cpu_calls; return cpu_status; }

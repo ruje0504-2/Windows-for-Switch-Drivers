@@ -40,6 +40,7 @@
 #define JITTER_UNITS         12       /* ~1.2 mm on the 720 x 1280 grid */
 #define ABS_DIFF(a, b)       ((a) > (b) ? (ULONG)((a) - (b)) : (ULONG)((b) - (a)))
 #define POLL_SLOW_MS         250
+#define TOUCH_WATCHDOG_MS    1000
 #define REPORT_ID_TOUCH      1
 #define REPORT_ID_MAX_COUNT  2
 
@@ -99,7 +100,9 @@ typedef struct _SWTOUCH_DEVICE {
     VHFHANDLE Vhf;
     volatile BOOLEAN VhfReady;
     volatile BOOLEAN Stopping;
-    BOOLEAN ReportPending;
+    BOOLEAN ReportPending, LevelIrq, SeenLevelIrq, ScanResumePending;
+    ULONGLONG D0Time, WatchdogDue;
+    LONG IrqBase; /* lifetime IRQ count when this confirmation generation began */
     USHORT LastLandscapeX;
     USHORT LastLandscapeY;
     ULONGLONG TraceTime;
@@ -235,12 +238,48 @@ static USHORT SwTouchScale(ULONG Raw, ULONG RealMax, ULONG Size)
     return (USHORT)((Raw >= Size) ? Size - 1 : Raw);
 }
 
-static BOOLEAN SwTouchParse(PSWTOUCH_DEVICE Dev, const UCHAR *Ev)
+static VOID SwTouchEnableIrq(PSWTOUCH_DEVICE d)
+{
+    if (d->Interrupt && d->IntReg <= 0xff) {
+        UCHAR cmd[] = {0xb6, 0, (UCHAR)d->IntReg, INT_ENABLE_VALUE};
+        NTSTATUS status = SwTouchXfer(d,cmd,sizeof(cmd),NULL,0);
+        SwTouchTrace(L"IntEnableStatus",(ULONG)status);
+    }
+}
+
+/* CONTROLLER_READY resets the scan engine as well as the interrupt enable. */
+static NTSTATUS SwTouchResumeScan(PSWTOUCH_DEVICE Dev)
+{
+    UCHAR Mode[] = {0xc3, 1}, Sense = 0x93, Clear = CMD_CLEAR_STACK;
+    Dev->SeenLevelIrq = FALSE;
+    Dev->IrqBase = Dev->Irqs;
+    NTSTATUS Status = SwTouchXfer(Dev, Mode, sizeof(Mode), NULL, 0);
+    if (NT_SUCCESS(Status)) Status = SwTouchXfer(Dev, &Sense, 1, NULL, 0);
+    if (NT_SUCCESS(Status)) Status = SwTouchXfer(Dev, &Clear, 1, NULL, 0);
+    Dev->ScanResumePending = !NT_SUCCESS(Status);
+    if (NT_SUCCESS(Status)) SwTouchEnableIrq(Dev);
+    return Status;
+}
+
+static BOOLEAN SwTouchParse(PSWTOUCH_DEVICE Dev, const UCHAR *Ev, BOOLEAN *reset)
 {
     ULONG Type = Ev[0] & 0x0F, Id = Ev[0] >> 4;
     USHORT Lx, Ly, X, Y;
     TOUCH_CONTACT *C;
 
+    if (Ev[0] == 0x10 && Ev[1] == 0x00) {
+        *reset = TRUE; /* The pre-reset FIFO count expires here. */
+        (VOID)SwTouchResumeScan(Dev);
+        BOOLEAN release = FALSE;
+        for (ULONG i = 0; i < TOUCH_MAX_CONTACTS; ++i) {
+            if (Dev->Contacts[i].Active) {
+                Dev->Contacts[i].Active = FALSE;
+                Dev->Contacts[i].Released = TRUE;
+                release = TRUE;
+            }
+        }
+        return release;
+    }
     if ((Type != EV_ENTER && Type != EV_MOTION && Type != EV_LEAVE) || Id >= TOUCH_MAX_CONTACTS) {
         return FALSE;
     }
@@ -323,24 +362,29 @@ static BOOLEAN SwTouchSendReport(PSWTOUCH_DEVICE Dev)
 }
 
 /* Drain the controller's event stack and report what changed. PASSIVE_LEVEL. */
-static VOID SwTouchService(PSWTOUCH_DEVICE Dev)
+static BOOLEAN SwTouchServiceLocked(PSWTOUCH_DEVICE Dev, BOOLEAN watchdog)
 {
     UCHAR CountCmd[3] = { 0xB6, 0x00, 0x23 }, ReadCmd = CMD_READ_ONE_EVENT;
     UCHAR CountBuf[2] = { 0, 0 }, Ev[8];
     ULONG Count, Index;
     NTSTATUS Status;
 
-    WdfWaitLockAcquire(Dev->Lock, NULL);
     if (Dev->Stopping || !Dev->VhfReady || (Dev->ReportPending && !SwTouchSendReport(Dev))) {
-        goto Done;
+        return FALSE;
     }
+    if (Dev->ScanResumePending) return NT_SUCCESS(SwTouchResumeScan(Dev));
     Status = SwTouchXfer(Dev, CountCmd, sizeof(CountCmd), CountBuf, sizeof(CountBuf));
     if (!NT_SUCCESS(Status)) {
         InterlockedIncrement(&Dev->Errors);
         SwTouchTrace(L"LastI2cError", (ULONG)Status);
-        goto Done;
+        return FALSE;
     }
     Count = CountBuf[1] >> 1;
+    if (watchdog && Count) {
+        /* FIFO work arrived without the previously confirmed level IRQ. */
+        Dev->SeenLevelIrq = FALSE;
+        Dev->IrqBase = Dev->Irqs;
+    }
     if (Count > 32) {
         Count = 32;
     }
@@ -353,42 +397,78 @@ static VOID SwTouchService(PSWTOUCH_DEVICE Dev)
         }
         InterlockedIncrement(&Dev->Events);
         // Preserve the down/up edges of a short tap even in a single FIFO drain.
-        if (SwTouchParse(Dev, Ev) && !SwTouchSendReport(Dev)) {
+        BOOLEAN reset = FALSE;
+        if (SwTouchParse(Dev, Ev, &reset) && !SwTouchSendReport(Dev)) {
             break;
         }
+        if (reset) break;
     }
-Done:
-    WdfWaitLockRelease(Dev->Lock);
+    /* The startup timer may have drained this same IRQ. A successful
+     * count read still establishes the level-triggered interrupt path. */
+    return NT_SUCCESS(Status);
+}
+
+static BOOLEAN SwTouchActive(PSWTOUCH_DEVICE d)
+{
+    for (ULONG i=0; i<TOUCH_MAX_CONTACTS; ++i)
+        if (d->Contacts[i].Active) return TRUE;
+    return FALSE;
+}
+
+/* No confirmed level IRQ uses the original no-IRQ/edge fallback. With
+ * a confirmed IRQ, report repeats share an absolute one-second FIFO check. */
+static VOID SwTouchScheduleLocked(PSWTOUCH_DEVICE d, BOOLEAN touching)
+{
+    if (d->Stopping || !d->Timer) return;
+    ULONG ms;
+    if (!d->SeenLevelIrq) {
+        ms = touching || d->Irqs == d->IrqBase ? POLL_FAST_MS : POLL_SLOW_MS;
+    } else {
+        ULONGLONG now = KeQueryInterruptTime();
+        ms = d->WatchdogDue > now ? (ULONG)((d->WatchdogDue-now+9999)/10000) : 1;
+        if (touching || d->ReportPending) {
+            ULONG repeat = now-d->D0Time < (2000u-POLL_FAST_MS)*10000ULL ? POLL_FAST_MS : 33u;
+            if (repeat < ms) ms = repeat;
+        }
+    }
+    WdfTimerStart(d->Timer,WDF_REL_TIMEOUT_IN_MS(ms));
 }
 
 BOOLEAN SwTouchEvtIsr(WDFINTERRUPT Interrupt, ULONG MessageId)
 {
-    PSWTOUCH_DEVICE Dev = SwTouchGetDevice(WdfInterruptGetDevice(Interrupt));
+    PSWTOUCH_DEVICE d = SwTouchGetDevice(WdfInterruptGetDevice(Interrupt));
     UNREFERENCED_PARAMETER(MessageId);
-    InterlockedIncrement(&Dev->Irqs);
-    SwTouchService(Dev);
+    WdfWaitLockAcquire(d->Lock,NULL);
+    InterlockedIncrement(&d->Irqs);
+    if (!SwTouchServiceLocked(d,FALSE)) {
+        d->SeenLevelIrq = FALSE;
+        d->IrqBase = d->Irqs;
+    } else if (d->LevelIrq && d->Irqs != d->IrqBase) {
+        d->SeenLevelIrq = TRUE;
+        d->WatchdogDue = KeQueryInterruptTime() + TOUCH_WATCHDOG_MS*10000ULL;
+    }
+    SwTouchScheduleLocked(d,SwTouchActive(d));
+    WdfWaitLockRelease(d->Lock);
     return TRUE;
 }
 
 VOID SwTouchEvtTimer(WDFTIMER Timer)
 {
     PSWTOUCH_DEVICE Dev = SwTouchGetDevice(SwTouchGetTimer(Timer)->Device);
-    LONG Irqs = Dev->Irqs, Polls;
-    BOOLEAN Touching = FALSE;
+    LONG Irqs, Polls;
     ULONGLONG Now;
-    ULONG Id;
-
-    SwTouchService(Dev);
-    /* The FTM4 sends nothing while a finger rests still, but Windows needs a
-     * steady report stream to see press-and-hold (right click): repeat the
-     * current contacts every POLL_FAST_MS while any finger is down. */
     WdfWaitLockAcquire(Dev->Lock, NULL);
-    for (Id = 0; Id < TOUCH_MAX_CONTACTS; ++Id) {
-        Touching = Touching || Dev->Contacts[Id].Active;
+    if (Dev->Stopping) { WdfWaitLockRelease(Dev->Lock); return; }
+    if (!Dev->SeenLevelIrq || KeQueryInterruptTime() >= Dev->WatchdogDue) {
+        if (!SwTouchServiceLocked(Dev,Dev->SeenLevelIrq)) {
+            Dev->SeenLevelIrq = FALSE;
+            Dev->IrqBase = Dev->Irqs;
+        }
+        Dev->WatchdogDue = KeQueryInterruptTime() + TOUCH_WATCHDOG_MS*10000ULL;
     }
-    if (Touching && !Dev->Stopping && !Dev->ReportPending) {
-        SwTouchSendReport(Dev);
-    }
+    BOOLEAN Touching = SwTouchActive(Dev);
+    if (Dev->ReportPending || Touching) (VOID)SwTouchSendReport(Dev);
+    Irqs = Dev->Irqs;
     Polls = InterlockedIncrement(&Dev->Polls);
     Now = KeQueryInterruptTime();
     if (Polls == 1 || (Now - Dev->TraceTime >= 10000000 &&
@@ -405,9 +485,7 @@ VOID SwTouchEvtTimer(WDFTIMER Timer)
         SwTouchTrace(L"Errors", (ULONG)Dev->Errors);
         SwTouchTrace(L"Held", (ULONG)Dev->Held);
     }
-    if (!Dev->Stopping) {
-        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS((Irqs != 0 && !Touching) ? POLL_SLOW_MS : POLL_FAST_MS));
-    }
+    SwTouchScheduleLocked(Dev,Touching);
     WdfWaitLockRelease(Dev->Lock);
 }
 
@@ -434,8 +512,11 @@ NTSTATUS SwTouchEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
     NTSTATUS Status;
     UNREFERENCED_PARAMETER(Raw);
 
+    Dev->LevelIrq = FALSE;
     for (Index = 0; Index < Count; ++Index) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR Desc = WdfCmResourceListGetDescriptor(Translated, Index);
+        if (Desc && Desc->Type == CmResourceTypeInterrupt)
+            Dev->LevelIrq = (Desc->Flags & CM_RESOURCE_INTERRUPT_LATCHED) == 0;
         if (Desc != NULL && Desc->Type == CmResourceTypeConnection && !HaveI2c &&
             Desc->u.Connection.Class == CM_RESOURCE_CONNECTION_CLASS_SERIAL &&
             Desc->u.Connection.Type == CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C) {
@@ -481,8 +562,6 @@ static NTSTATUS SwTouchStartPanel(PSWTOUCH_DEVICE Dev)
     UCHAR IdCmd[] = {0xb6, 0, 4}, Info[7] = {0};
     UCHAR Reset[] = {0xb6, 0, 0x28, 0x80}, CountCmd[] = {0xb6, 0, 0x23};
     UCHAR Read = CMD_READ_ONE_EVENT, Event[8], Count[2];
-    UCHAR Mode[] = {0xc3, 1}, Sense = 0x93, Clear = CMD_CLEAR_STACK;
-    UCHAR IntCmd[] = {0xb6, 0, 0, INT_ENABLE_VALUE};
     ULONG Chip, Tries, Index;
     BOOLEAN Ready = FALSE;
     NTSTATUS Status;
@@ -516,17 +595,23 @@ static NTSTATUS SwTouchStartPanel(PSWTOUCH_DEVICE Dev)
     if (!Ready) return STATUS_IO_TIMEOUT;
 
     SwTouchTrace(L"ProbeStage", 3);
-    Status = SwTouchXfer(Dev, Mode, sizeof(Mode), NULL, 0);
-    if (NT_SUCCESS(Status)) Status = SwTouchXfer(Dev, &Sense, 1, NULL, 0);
-    if (NT_SUCCESS(Status)) Status = SwTouchXfer(Dev, &Clear, 1, NULL, 0);
+    Status = SwTouchResumeScan(Dev);
     if (!NT_SUCCESS(Status)) return Status;
-    if (Dev->Interrupt != NULL && Dev->IntReg <= 0xff) {
-        IntCmd[2] = (UCHAR)Dev->IntReg;
-        // A failed interrupt-enable write leaves periodic FIFO polling available.
-        Status = SwTouchXfer(Dev, IntCmd, sizeof(IntCmd), NULL, 0);
-        SwTouchTrace(L"IntEnableStatus", (ULONG)Status);
-    }
     SwTouchTrace(L"ProbeStage", 4);
+    return STATUS_SUCCESS;
+}
+
+static EVT_WDF_DEVICE_D0_ENTRY SwTouchD0Entry;
+static NTSTATUS SwTouchD0Entry(WDFDEVICE device,WDF_POWER_DEVICE_STATE previous)
+{
+    PSWTOUCH_DEVICE d=SwTouchGetDevice(device);
+    UNREFERENCED_PARAMETER(previous);
+    WdfWaitLockAcquire(d->Lock,NULL);
+    d->D0Time=KeQueryInterruptTime();
+    d->SeenLevelIrq=FALSE;
+    d->IrqBase=d->Irqs;
+    d->Stopping=TRUE;
+    WdfWaitLockRelease(d->Lock);
     return STATUS_SUCCESS;
 }
 
@@ -539,7 +624,7 @@ NTSTATUS SwTouchEvtRestart(WDFDEVICE Device)
     SwTouchTrace(L"ProbeStatus", (ULONG)Status);
     if (NT_SUCCESS(Status)) {
         Dev->Stopping = FALSE;
-        WdfTimerStart(Dev->Timer, WDF_REL_TIMEOUT_IN_MS(12));
+        SwTouchScheduleLocked(Dev,FALSE);
     }
     WdfWaitLockRelease(Dev->Lock);
     return Status;
@@ -646,6 +731,7 @@ NTSTATUS SwTouchEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     UNREFERENCED_PARAMETER(Driver);
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Pnp);
+    Pnp.EvtDeviceD0Entry = SwTouchD0Entry;
     Pnp.EvtDevicePrepareHardware = SwTouchEvtPrepareHardware;
     Pnp.EvtDeviceReleaseHardware = SwTouchEvtReleaseHardware;
     Pnp.EvtDeviceSelfManagedIoInit = SwTouchEvtSelfManagedIoInit;
@@ -686,7 +772,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlCopyMemory(&SwTouchParamsPath[RegistryPath->Length / sizeof(WCHAR)], L"\\Parameters", sizeof(L"\\Parameters"));
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, SwTouchParamsPath);
     }
-    SwTouchTrace(L"DriverVersion", 5);
+    SwTouchTrace(L"DriverVersion", 7);
     WDF_DRIVER_CONFIG_INIT(&Config, SwTouchEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
 }

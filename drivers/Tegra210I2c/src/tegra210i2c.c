@@ -16,6 +16,7 @@
 #include <ntstrsafe.h>
 #include <wdf.h>
 #include <spbcx.h>
+#include "transaction_stats.h"
 
 #include "../../common/tegra_i2c5_gate.h"
 
@@ -81,6 +82,9 @@ typedef struct _RH_QUERY_CONNECTION_PROPERTIES_OUTPUT_BUFFER {
 typedef struct _TEGRA_I2C_DEVICE {
     volatile UCHAR *Base;
     ULONG Length;
+    /* SpbCx dispatches this controller sequentially, including sequences. */
+    UCHAR Bounce[I2C_MAX_TRANSFER];
+    TEGRA_I2C_STATS Stats;
     PKEVENT SdGate;
     HANDLE SdGateHandle;
     ULONG PhysLow;              /* low 32 bits of the MMIO base, for logging */
@@ -200,17 +204,27 @@ static VOID TegraI2cBusClear(PTEGRA_I2C_DEVICE Dev)
     WrReg(Dev, I2C_INT_STATUS, 0xFFFFFFFF);
 }
 
+/* Approximate 80% of nine SCL clocks per byte. Limit stalls to 50 us so a
+ * FIFO can be serviced and errors sampled promptly even at low bus speeds. */
+static ULONG TegraI2cInitialDelay(ULONG bytes, ULONG speed)
+{
+    if (!speed) return 0;
+    ULONGLONG us = (ULONGLONG)bytes * 7200000u / speed;
+    return us < 50u ? (ULONG)us : 50u;
+}
+
 /* One I2C message as one packet. Buffer is a kernel buffer of Length bytes.
  * On I2C5 (0x7000d000), the hardware CL-DVFS DFLL master shares PWR_I2C for
  * autonomous CPU rail updates. Pure INT_ARB_LOST there means DFLL won the bus:
  * flush local FIFOs and let the caller back off and replay from message 0
  * instead of injecting 9 SCL BusClear clocks onto DFLL's live transfer. */
 static NTSTATUS TegraI2cTransfer(PTEGRA_I2C_DEVICE Dev, USHORT Address, BOOLEAN Read, PUCHAR Buffer,
-                                 ULONG Length, BOOLEAN RepeatStart, BOOLEAN AllowArbRetry,
+                                 ULONG Length, ULONG Speed, BOOLEAN RepeatStart, BOOLEAN AllowArbRetry,
                                  BOOLEAN *ArbLostRetry)
 {
     ULONG Done = 0, Waited = 0, Timeout = 20000 + Length * 200, Status, Word, Index;
 
+    ULONG pause = 5;
     if (ArbLostRetry != NULL) {
         *ArbLostRetry = FALSE;
     }
@@ -221,10 +235,15 @@ static NTSTATUS TegraI2cTransfer(PTEGRA_I2C_DEVICE Dev, USHORT Address, BOOLEAN 
         goto RecoverBusTimeout;
     }
 
+    ++Dev->Stats.Packets;
     WrReg(Dev, I2C_TX_FIFO, HDR0_I2C_PACKET1);
     WrReg(Dev, I2C_TX_FIFO, Length - 1);
     WrReg(Dev, I2C_TX_FIFO, ((ULONG)(Address & 0x7F) << 1) | (Read ? HDR_READ : 0) | (RepeatStart ? HDR_REPEAT_START : 0));
 
+    if (Read) {
+        Waited = TegraI2cInitialDelay(Length < 4 ? Length : 4, Speed);
+        if (Waited) KeStallExecutionProcessor(Waited);
+    }
     while (Done < Length) {
         Status = RdReg(Dev, I2C_INT_STATUS);
         if ((Status & INT_ERR_MASK) != 0) {
@@ -237,6 +256,7 @@ static NTSTATUS TegraI2cTransfer(PTEGRA_I2C_DEVICE Dev, USHORT Address, BOOLEAN 
                 for (Index = 0; Index < 4 && Done < Length; ++Index) {
                     Buffer[Done++] = (UCHAR)(Word >> (8 * Index));
                 }
+                pause = 5;
                 continue;
             }
         } else {
@@ -247,16 +267,23 @@ static NTSTATUS TegraI2cTransfer(PTEGRA_I2C_DEVICE Dev, USHORT Address, BOOLEAN 
                     Word |= (ULONG)Buffer[Done++] << (8 * Index);
                 }
                 WrReg(Dev, I2C_TX_FIFO, Word);
+                pause = 5;
                 continue;
             }
         }
         if (Waited >= Timeout) {
             goto Timeout;
         }
-        KeStallExecutionProcessor(5);
-        Waited += 5;
+        KeStallExecutionProcessor(pause);
+        Waited += pause;
+        if (pause < 20) pause *= 2;
     }
 
+    if (!Read) {
+        ULONG us = TegraI2cInitialDelay(Length, Speed);
+        if (us) KeStallExecutionProcessor(us);
+        Waited += us;
+    }
     for (;;) {
         Status = RdReg(Dev, I2C_INT_STATUS);
         if ((Status & INT_ERR_MASK) != 0) {
@@ -264,13 +291,16 @@ static NTSTATUS TegraI2cTransfer(PTEGRA_I2C_DEVICE Dev, USHORT Address, BOOLEAN 
         }
         if ((Status & (INT_PACKET_DONE | INT_ALL_PACKETS)) != 0) {
             WrReg(Dev, I2C_INT_STATUS, Status);
+            if (Read) Dev->Stats.ReadBytes += Length;
+            else Dev->Stats.WriteBytes += Length;
             return STATUS_SUCCESS;
         }
         if (Waited >= Timeout) {
             goto Timeout;
         }
-        KeStallExecutionProcessor(5);
-        Waited += 5;
+        KeStallExecutionProcessor(pause);
+        Waited += pause;
+        if (pause < 20) pause *= 2;
     }
 
 Error:
@@ -430,6 +460,7 @@ static VOID TegraI2cRunRequest(WDFDEVICE Controller, SPBTARGET Target, SPBREQUES
     SIZE_T Total = 0;
     ULONG Attempt, Index;
     BOOLEAN AllowSequenceRetry = TegraI2cIsSafeI2c5Retry(Dev, Tgt->Address, Request, Count);
+    ++Dev->Stats.Requests;
     Status = TegraI2c5Acquire(Dev->SdGate);
     if (!NT_SUCCESS(Status)) {
         SpbRequestComplete(Request, Status);
@@ -442,7 +473,7 @@ static VOID TegraI2cRunRequest(WDFDEVICE Controller, SPBTARGET Target, SPBREQUES
         for (Index = 0; Index < Count && NT_SUCCESS(Status); ++Index) {
             SPB_TRANSFER_DESCRIPTOR Desc;
             PMDL Mdl = NULL;
-            PUCHAR Bounce;
+            PUCHAR Bounce = Dev->Bounce;
             BOOLEAN Read;
             BOOLEAN AllowRetry;
 
@@ -456,17 +487,12 @@ static VOID TegraI2cRunRequest(WDFDEVICE Controller, SPBTARGET Target, SPBREQUES
             if (Desc.DelayInUs != 0) {
                 KeStallExecutionProcessor(Desc.DelayInUs > 1000 ? 1000 : Desc.DelayInUs);
             }
-            Bounce = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, Desc.TransferLength, 'c2iT');
-            if (Bounce == NULL) {
-                Status = STATUS_INSUFFICIENT_RESOURCES;
-                break;
-            }
             if (!Read) {
                 Status = TegraI2cMdlCopy(Mdl, Bounce, Desc.TransferLength, TRUE);
             }
             AllowRetry = (BOOLEAN)(AllowSequenceRetry && Attempt < I2C5_ARB_MAX_RETRIES);
             if (NT_SUCCESS(Status)) {
-                Status = TegraI2cTransfer(Dev, Tgt->Address, Read, Bounce, (ULONG)Desc.TransferLength,
+                Status = TegraI2cTransfer(Dev, Tgt->Address, Read, Bounce, (ULONG)Desc.TransferLength, Tgt->Speed,
                                           (BOOLEAN)(Index + 1 < Count), AllowRetry, &ArbRetry);
             }
             if (NT_SUCCESS(Status) && Read) {
@@ -475,7 +501,6 @@ static VOID TegraI2cRunRequest(WDFDEVICE Controller, SPBTARGET Target, SPBREQUES
             if (NT_SUCCESS(Status)) {
                 Total += Desc.TransferLength;
             }
-            ExFreePoolWithTag(Bounce, 'c2iT');
             if (ArbRetry) {
                 break;
             }
@@ -486,7 +511,8 @@ static VOID TegraI2cRunRequest(WDFDEVICE Controller, SPBTARGET Target, SPBREQUES
             }
             break;
         }
-        KeStallExecutionProcessor(I2C5_ARB_BACKOFF_US * (Attempt + 1u));
+        ULONG backoff = I2C5_ARB_BACKOFF_US * (Attempt + 1u);
+        KeStallExecutionProcessor(backoff < 200u ? backoff : 200u);
     }
     TegraI2c5Release(Dev->SdGate);
     WdfRequestSetInformation((WDFREQUEST)Request, Total);
@@ -555,6 +581,28 @@ VOID TegraI2cEvtWrite(WDFDEVICE Controller, SPBTARGET Target, SPBREQUEST Request
 VOID TegraI2cEvtSequence(WDFDEVICE Controller, SPBTARGET Target, SPBREQUEST Request, ULONG TransferCount)
 {
     TegraI2cRunRequest(Controller, Target, Request, TransferCount);
+}
+
+static EVT_SPB_CONTROLLER_OTHER TegraI2cIoOther;
+static VOID TegraI2cIoOther(WDFDEVICE controller, SPBTARGET target, SPBREQUEST request,
+                            size_t outLength, size_t inLength, ULONG code)
+{
+    PTEGRA_I2C_DEVICE dev = TegraI2cGetDevice(controller);
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    UNREFERENCED_PARAMETER(target);
+    UNREFERENCED_PARAMETER(outLength);
+    if (code == IOCTL_TEGRA_I2C_GET_STATS && !inLength) {
+        TEGRA_I2C_STATS *out;
+        status = WdfRequestRetrieveOutputBuffer((WDFREQUEST)request,sizeof(*out),(PVOID *)&out,NULL);
+        if (NT_SUCCESS(status)) {
+            *out = dev->Stats;
+            out->Version = 1;
+            out->Size = sizeof(*out);
+            out->ControllerBase = dev->PhysLow;
+            WdfRequestSetInformation((WDFREQUEST)request,sizeof(*out));
+        }
+    }
+    SpbRequestComplete(request,status);
 }
 
 /* ------------------------------------------------------------------- PnP */
@@ -633,10 +681,10 @@ static VOID TegraI2cSelfTest(PTEGRA_I2C_DEVICE Dev, USHORT Address, UCHAR Regist
     for (Attempt = 0; Attempt <= I2C5_ARB_MAX_RETRIES; ++Attempt) {
         BOOLEAN ArbRetry = FALSE;
         UCHAR RegByte = Register;
-        Status = TegraI2cTransfer(Dev, Address, FALSE, &RegByte, 1, TRUE,
+        Status = TegraI2cTransfer(Dev, Address, FALSE, &RegByte, 1, 0, TRUE,
                                   (BOOLEAN)(Attempt < I2C5_ARB_MAX_RETRIES), &ArbRetry);
         if (NT_SUCCESS(Status)) {
-            Status = TegraI2cTransfer(Dev, Address, TRUE, &Value, 1, FALSE,
+            Status = TegraI2cTransfer(Dev, Address, TRUE, &Value, 1, 0, FALSE,
                                       (BOOLEAN)(Attempt < I2C5_ARB_MAX_RETRIES), &ArbRetry);
         }
         if (!ArbRetry) {
@@ -645,7 +693,8 @@ static VOID TegraI2cSelfTest(PTEGRA_I2C_DEVICE Dev, USHORT Address, UCHAR Regist
             }
             break;
         }
-        KeStallExecutionProcessor(I2C5_ARB_BACKOFF_US * (Attempt + 1u));
+        ULONG backoff = I2C5_ARB_BACKOFF_US * (Attempt + 1u);
+        KeStallExecutionProcessor(backoff < 200u ? backoff : 200u);
     }
     TegraI2cTrace(Dev, Name, NT_SUCCESS(Status) ? (0x100u | Value) : (ULONG)Status);
 }
@@ -701,6 +750,7 @@ NTSTATUS TegraI2cEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     }
 
     SPB_CONTROLLER_CONFIG_INIT(&SpbConfig);
+    SpbConfig.ControllerDispatchType = WdfIoQueueDispatchSequential;
     SpbConfig.PowerManaged = WdfTrue;
     SpbConfig.EvtSpbTargetConnect = TegraI2cEvtTargetConnect;
     SpbConfig.EvtSpbIoRead = TegraI2cEvtRead;
@@ -713,6 +763,7 @@ NTSTATUS TegraI2cEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, TEGRA_I2C_TARGET);
     SpbControllerSetTargetAttributes(Device, &Attributes);
+    SpbControllerSetIoOtherCallback(Device, TegraI2cIoOther, NULL);
     return STATUS_SUCCESS;
 }
 
@@ -725,7 +776,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlCopyMemory(&TegraI2cParamsPath[RegistryPath->Length / sizeof(WCHAR)], L"\\Parameters", sizeof(L"\\Parameters"));
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, TegraI2cParamsPath);
     }
-    TegraI2cTrace(NULL, L"DriverVersion", 7);
+    TegraI2cTrace(NULL, L"DriverVersion", 10);
 
     WDF_DRIVER_CONFIG_INIT(&Config, TegraI2cEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);

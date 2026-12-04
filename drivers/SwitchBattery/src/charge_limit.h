@@ -57,15 +57,16 @@ static NTSTATUS SwBatApplyChargeLimit(PSWBAT_DEVICE Dev, ULONG SocPercent)
             Dev->LastLimitStatus = STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
+        if (Dev->LastLimitStatus != STATUS_DEVICE_NOT_READY)
+            SwBatTrace(L"ChargeLimitStatus", (ULONG)STATUS_DEVICE_NOT_READY);
         Dev->LastLimitStatus = STATUS_DEVICE_NOT_READY;
-        SwBatTrace(L"ChargeLimitStatus", (ULONG)Dev->LastLimitStatus);
         return Dev->LastLimitStatus;
     }
 
     Status = SwBatReadRegs(Dev->Charger, BQ_PWR_ON, &Pwr, 1);
     if (!NT_SUCCESS(Status)) {
+        if (Dev->LastLimitStatus != Status) SwBatTrace(L"ChargeLimitStatus", (ULONG)Status);
         Dev->LastLimitStatus = Status;
-        SwBatTrace(L"ChargeLimitStatus", (ULONG)Status);
         return Status;
     }
 
@@ -102,18 +103,19 @@ static NTSTATUS SwBatApplyChargeLimit(PSWBAT_DEVICE Dev, ULONG SocPercent)
     if ((Pwr & BQ_MODE_MASK) != DesiredMode) {
         Status = SwBatSetBqMode(Dev, DesiredMode);
         if (!NT_SUCCESS(Status)) {
+            if (Dev->LastLimitStatus != Status) SwBatTrace(L"ChargeLimitStatus", (ULONG)Status);
             Dev->LastLimitStatus = Status;
-            SwBatTrace(L"ChargeLimitStatus", (ULONG)Status);
             return Status;
         }
     }
 
+    if (!Dev->ChargeLimitInitialized || Dev->ChargeInhibited != NextInhibited)
+        SwBatTrace(L"ChargeInhibited", NextInhibited);
+    if (!NT_SUCCESS(Dev->LastLimitStatus)) SwBatTrace(L"ChargeLimitStatus", (ULONG)STATUS_SUCCESS);
     Dev->ChargeInhibited = NextInhibited;
     Dev->ChargeLimitInitialized = TRUE;
     Dev->SuspendChargeDisabled = FALSE;
     Dev->LastLimitStatus = STATUS_SUCCESS;
-    SwBatTrace(L"ChargeInhibited", Dev->ChargeInhibited);
-    SwBatTrace(L"ChargeLimitStatus", (ULONG)STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 

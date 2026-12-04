@@ -13,6 +13,8 @@
 #include "t214/dfll_windows_types.h"
 #include "t214/emc_windows_types.h"
 #include "integration/switch-lite/windows/SwitchFan/src/t214/emc_gpu_vote.h"
+#define SWFAN_HAVE_GPU_EVENTS 1
+#include "gpu_event_types.h"
 #endif
 
 #define PWM_CSR_0        0x00
@@ -37,7 +39,7 @@ typedef struct _SWBL_STATUS {
 #define TMP451_LOCAL     0x00
 #define TMP451_REMOTE    0x01
 #include "fan_profile.h"
-#define POLL_MS          2000
+#include "fan_cadence.h"
 #define FAILSAFE_DUTY    153u
 
 typedef struct _SWFAN_DEVICE {
@@ -66,6 +68,9 @@ typedef struct _SWFAN_DEVICE {
     volatile LONG GpuDvfsPolicy;
     ULONG GpuReportedKhz, GpuReportedUv, GpuStatusWord;
 #ifdef SWITCH_LITE_GPU
+    SWFAN_GPU_EVT GpuEvt;
+    ULONG EmcPollMs;
+    KEVENT EmcGpuAckEvent;
     SWFAN_DFLL Dfll;
     SWFAN_EMC Emc;
     struct tg_emc_gpu_vote EmcGpuVote;
@@ -98,7 +103,12 @@ typedef struct _SWFAN_DEVICE {
     ULONG LastTemp;
     ULONG TempSeq;
     BOOLEAN TempValid;
-    LONG Runs;
+    struct sw_fan_cadence Cadence;
+    UCHAR SensorRate;
+    BOOLEAN SamplePending, InTimer;
+    BOOLEAN CpuLoadUpdate; /* CpuLock, propagates the source of DFLL rate callbacks */
+    ULONGLONG LastThermalSample; /* TimerLock */
+    NTSTATUS LastSensorError;
 } SWFAN_DEVICE, *PSWFAN_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SWFAN_DEVICE, SwFanGetDevice)
 
@@ -129,6 +139,12 @@ static VOID SwFanTrace(PCWSTR Name, ULONG Value)
         (VOID)RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, SwFanParamsPath, Name, REG_DWORD, &Value, sizeof(Value));
     }
 }
+
+#ifdef SWITCH_LITE_GPU
+static VOID SwFanQueueEmc(PSWFAN_DEVICE d);
+static VOID SwFanCheckGpuLiveness(PSWFAN_DEVICE d);
+#include "gpu_event.h"
+#endif
 
 /* ------------------------------------------------------------------- I2C */
 
@@ -182,26 +198,43 @@ static NTSTATUS SwFanReadReg(WDFIOTARGET Target, UCHAR Register, PUCHAR Value)
     return Status;
 }
 
-/* Same TMP451 configuration as Hekate: normal range, Mariko -12.5 C
- * remote offset, 4-second conversion period. All transfers run at PASSIVE_LEVEL. */
+static NTSTATUS SwFanWriteSensor(WDFIOTARGET target, UCHAR reg, UCHAR value)
+{
+    UCHAR data[] = {reg, value};
+    WDF_MEMORY_DESCRIPTOR memory;
+    WDF_REQUEST_SEND_OPTIONS options;
+    ULONG_PTR bytes = 0;
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&memory, data, sizeof(data));
+    WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    options.Timeout = WDF_REL_TIMEOUT_IN_MS(500);
+    NTSTATUS status = WdfIoTargetSendWriteSynchronously(target, NULL, &memory, NULL, &options, &bytes);
+    if (!NT_SUCCESS(status)) return status;
+    return bytes == sizeof(data) ? STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
+}
+
+/* Only Mariko Lite uses this remote offset. All four models use TMP451. */
 static NTSTATUS SwFanConfigureSensor(WDFIOTARGET Target)
 {
-    static const UCHAR Setup[][2] = {{0x09, 0x80}, {0x11, 0xF3}, {0x12, 0x80}, {0x0A, 0x02}};
-    ULONG Index;
-    for (Index = 0; Index < RTL_NUMBER_OF(Setup); ++Index) {
-        UCHAR Buffer[2] = {Setup[Index][0], Setup[Index][1]};
-        WDF_MEMORY_DESCRIPTOR Memory;
-        WDF_REQUEST_SEND_OPTIONS Options;
-        ULONG_PTR Bytes = 0;
-        NTSTATUS Status;
-        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Memory, Buffer, sizeof(Buffer));
-        WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
-        Options.Timeout = WDF_REL_TIMEOUT_IN_MS(500);
-        Status = WdfIoTargetSendWriteSynchronously(Target, NULL, &Memory, NULL, &Options, &Bytes);
-        if (!NT_SUCCESS(Status)) return Status;
-        if (Bytes != sizeof(Buffer)) return STATUS_DEVICE_PROTOCOL_ERROR;
+    static const UCHAR setup[][2] = {{0x09,0x80}, {0x11,0xF3}, {0x12,0x80}, {0x0A,0x02}};
+    for (ULONG i = 0; i < RTL_NUMBER_OF(setup); ++i) {
+        NTSTATUS status = SwFanWriteSensor(Target, setup[i][0], setup[i][1]);
+        if (!NT_SUCCESS(status)) return status;
     }
     return STATUS_SUCCESS;
+}
+
+static VOID SwFanKickThermal(PSWFAN_DEVICE d, BOOLEAN loadHint)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&d->TimerLock,&irql);
+    ULONGLONG now = KeQueryInterruptTime();
+    BOOLEAN recent = d->LastThermalSample && now - d->LastThermalSample < 2500000ULL;
+    if (d->IsLite && d->Timer && !d->Stopping && !d->TimerStopping && !d->SamplePending &&
+        !(loadHint && (d->InTimer || recent))) {
+        d->SamplePending = TRUE;
+        if (!d->InTimer) WdfTimerStart(d->Timer,WDF_REL_TIMEOUT_IN_MS(1));
+    }
+    KeReleaseSpinLock(&d->TimerLock,irql);
 }
 
 #define SWFAN_HAVE_PMIC_LOCK 1
@@ -239,6 +272,10 @@ static NTSTATUS SwFanSampleTemp(PSWFAN_DEVICE Dev, PULONG OutTemp)
     UCHAR Local = 0, Remote = 0;
     ULONG Temp;
     NTSTATUS Status;
+    BOOLEAN urgent = FALSE;
+#ifdef SWITCH_LITE_GPU
+    BOOLEAN thermalNotify = FALSE;
+#endif
 
     if (Dev->Stopping || Dev->Sensor == NULL) {
         return STATUS_DEVICE_NOT_READY;
@@ -258,6 +295,7 @@ static NTSTATUS SwFanSampleTemp(PSWFAN_DEVICE Dev, PULONG OutTemp)
          * so an older TMP451 read can never publish after a newer read. */
         SwFanCpuLock(Dev);
         if (!Dev->Stopping) {
+            urgent = Temp >= 75 && (!Dev->TempValid || Dev->LastTemp < 75);
             Dev->LastTemp = Temp;
             Dev->TempValid = TRUE;
             ++Dev->TempSeq;
@@ -269,9 +307,29 @@ static NTSTATUS SwFanSampleTemp(PSWFAN_DEVICE Dev, PULONG OutTemp)
         } else {
             Status = STATUS_DEVICE_NOT_READY;
         }
+#ifdef SWITCH_LITE_GPU
+        thermalNotify = SwFanGpuEvtTemperature(Dev);
+#endif
         SwFanCpuUnlock(Dev);
+    } else if (!Dev->Stopping) {
+        SwFanCpuLock(Dev);
+        Dev->TempValid = FALSE;
+        ++Dev->TempSeq;
+#ifdef SWITCH_LITE_GPU
+        thermalNotify = SwFanGpuEvtTemperature(Dev);
+#endif
+        SwFanCpuUnlock(Dev);
+        urgent = TRUE;
     }
     SwFanSensorUnlock(Dev);
+#ifdef SWITCH_LITE_GPU
+    if (thermalNotify) SwFanGpuEvtThermalChanged(Dev);
+#endif
+    KIRQL irql;
+    KeAcquireSpinLock(&Dev->TimerLock,&irql);
+    Dev->LastThermalSample = KeQueryInterruptTime();
+    KeReleaseSpinLock(&Dev->TimerLock,irql);
+    if (urgent) SwFanKickThermal(Dev,FALSE);
     if (NT_SUCCESS(Status) && OutTemp != NULL) {
         *OutTemp = Temp;
     }
@@ -324,33 +382,63 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
     UCHAR Local = 0, Remote = 0;
     NTSTATUS Status, ClockStatus = STATUS_SUCCESS;
     BOOLEAN ScreenOff, ClockRestored;
-    ULONG DisplayState, BacklightDuty;
+    BOOLEAN kicked, busy, coolAllowed;
+#ifdef SWITCH_LITE_GPU
+    BOOLEAN thermalNotify = FALSE;
+#endif
+    KIRQL irql;
+    KeAcquireSpinLock(&Dev->TimerLock, &irql);
+    if (Dev->Stopping || Dev->TimerStopping || Dev->InTimer) {
+        if (Dev->IsLite && Dev->InTimer && !Dev->TimerStopping) Dev->SamplePending = TRUE;
+        KeReleaseSpinLock(&Dev->TimerLock, irql);
+        return;
+    }
+    Dev->InTimer = TRUE;
+    kicked = Dev->SamplePending;
+    Dev->SamplePending = FALSE;
+    KeReleaseSpinLock(&Dev->TimerLock, irql);
 
-    if (Dev->Stopping || Dev->TimerStopping) return;
     WdfWaitLockAcquire(Dev->BacklightLock, NULL);
     ScreenOff = Dev->IsLite && Dev->BacklightReady && Dev->DisplayState == 0;
-    DisplayState = Dev->DisplayState;
-    BacklightDuty = SwBacklightDuty(Dev->Brightness, DisplayState);
     WdfWaitLockRelease(Dev->BacklightLock);
-    SwFanTrace(L"DisplayState", DisplayState);
-    SwFanTrace(L"BacklightDuty", BacklightDuty);
     /* Screen-off can remain in S0. Keep temperature polling, but release the
        optional CPU overclock before allowing the fan to stop. */
     if (ScreenOff) {
         ClockStatus = SwCpuApply(Dev, FALSE);
-        SwFanTrace(L"CpuLastError", (ULONG)ClockStatus);
     }
     /* DFLL sampling writes MON_CTRL, so even this cooling snapshot belongs
        to the same CPU transaction lock as load hints and rate changes. */
     SwFanCpuLock(Dev);
     ClockRestored = Dev->CpuConfigured && !Dev->CpuApplied &&
                     NT_SUCCESS(ClockStatus) && SwCpuKhz(Dev) == Dev->BootCpuKhz;
+    busy = kicked || Dev->CpuApplied;
+    coolAllowed = TRUE;
+#ifdef SWITCH_LITE_GPU
+    if (Dev->IsLite) {
+        ULONG minKhz = TG_GPU_DVFS_POLICY_MIN_KHZ((ULONG)Dev->GpuDvfsPolicy);
+        if (!minKhz) minKhz = Dev->PowerMode < SwNvpCount ? 76800u : 460800u;
+        busy |= Dev->GpuReportedKhz > minKhz ||
+                (Dev->Dfll.Control.active && Dev->Dfll.Control.requested_khz > Dev->BootCpuKhz) ||
+                (Dev->Dfll.LoadPermille >= 700 && Dev->Dfll.LoadTime &&
+                 KeQueryInterruptTime() - Dev->Dfll.LoadTime <= 20000000ULL);
+        coolAllowed = Dev->GpuReportedKhz != 0 && !Dev->Dfll.FaultLatched;
+    }
+#endif
     SwFanCpuUnlock(Dev);
-    SwFanTrace(L"ScreenOffCooling", ScreenOff);
     SwFanSensorLock(Dev);
     Status = SwFanReadReg(Dev->Sensor, TMP451_REMOTE, &Remote);
     if (NT_SUCCESS(Status)) {
         Status = SwFanReadReg(Dev->Sensor, TMP451_LOCAL, &Local);
+    }
+    ULONGLONG sampledAt = KeQueryInterruptTime();
+    if (Dev->IsLite) {
+        ULONG raw = Remote > Local ? Remote : Local;
+        sw_fan_cadence_sample(&Dev->Cadence,raw,NT_SUCCESS(Status),busy,coolAllowed && Dev->Duty == 0);
+        UCHAR rate = sw_fan_conversion(Dev->Cadence.band);
+        if (NT_SUCCESS(Status) && rate != Dev->SensorRate) {
+            NTSTATUS rateStatus = SwFanWriteSensor(Dev->Sensor,0x0A,rate);
+            if (NT_SUCCESS(rateStatus)) Dev->SensorRate = rate;
+        }
     }
     if (NT_SUCCESS(Status)) {
         ULONG Temp = (Remote > Local) ? Remote : Local;
@@ -362,9 +450,12 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
 #ifdef SWITCH_LITE_GPU
             Dev->SocTempC = Remote;
             Dev->BoardTempC = Local;
-            Dev->TempSampleTime = KeQueryInterruptTime();
+            Dev->TempSampleTime = sampledAt;
 #endif
         }
+#ifdef SWITCH_LITE_GPU
+        thermalNotify = SwFanGpuEvtTemperature(Dev);
+#endif
         SwFanCpuUnlock(Dev);
         SwFanSensorUnlock(Dev);
         Dev->Failures = 0;
@@ -383,15 +474,15 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
         SwFanSetDuty(Dev, Duty);
         WdfWaitLockRelease(Dev->FanLock);
         if (!ScreenOff) SwCpuTemperature(Dev, Temp, TRUE);
-        SwFanTrace(L"TempSoC", Remote);
-        SwFanTrace(L"TempBoard", Local);
     } else {
         SwFanCpuLock(Dev);
         Dev->TempValid = FALSE;
         ++Dev->TempSeq;
+#ifdef SWITCH_LITE_GPU
+        thermalNotify = SwFanGpuEvtTemperature(Dev);
+#endif
         SwFanCpuUnlock(Dev);
         SwFanSensorUnlock(Dev);
-        SwFanTrace(L"LastSensorError", (ULONG)Status);
         /* A stopped fan needs cooling on the first lost temperature sample. */
         WdfWaitLockAcquire(Dev->FanLock, NULL);
         Dev->FanProfileFlags=SWFAN_PROFILE_FAILSAFE;
@@ -400,22 +491,41 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
         const BOOLEAN FailCooling=++Dev->Failures >= 3 || Dev->Duty == 0;
         if (FailCooling || Dev->IsLite) SwFanSetDuty(Dev, Dev->IsLite ? PWM_DUTY_MAX : FAILSAFE_DUTY);
         WdfWaitLockRelease(Dev->FanLock);
+        /* Engage cooling before attempting another SPB transfer on a failed bus. */
+        if (Dev->IsLite && Dev->SensorRate != sw_fan_conversion(SwFanCritical)) {
+            SwFanSensorLock(Dev);
+            if (NT_SUCCESS(SwFanWriteSensor(Dev->Sensor, 0x0A, sw_fan_conversion(SwFanCritical))))
+                Dev->SensorRate = sw_fan_conversion(SwFanCritical);
+            SwFanSensorUnlock(Dev);
+        }
         if (FailCooling) {
             SwCpuTemperature(Dev, 0, FALSE);
         }
     }
-    SwFanTrace(L"Duty", Dev->Duty);
-    SwFanTrace(L"SensorFailures", Dev->Failures);
-    SwFanCpuLock(Dev);
-    if (Dev->Car != NULL) SwFanTrace(L"CpuActualKhz", SwCpuKhz(Dev));
-    SwFanCpuUnlock(Dev);
-    SwFanTrace(L"Runs", (ULONG)InterlockedIncrement(&Dev->Runs));
-    {
-        KIRQL irql;
-        KeAcquireSpinLock(&Dev->TimerLock, &irql);
-        if (!Dev->Stopping && !Dev->TimerStopping) WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(POLL_MS));
-        KeReleaseSpinLock(&Dev->TimerLock, irql);
+#ifdef SWITCH_LITE_GPU
+    if (thermalNotify) SwFanGpuEvtThermalChanged(Dev);
+#endif
+    if (Status != Dev->LastSensorError) {
+        Dev->LastSensorError = Status;
+        SwFanTrace(L"LastSensorError", (ULONG)Status);
     }
+#ifdef SWITCH_LITE_GPU
+    SwFanCheckGpuLiveness(Dev);
+#endif
+    KeAcquireSpinLock(&Dev->TimerLock, &irql);
+    if (sampledAt > Dev->LastThermalSample) Dev->LastThermalSample = sampledAt;
+    Dev->InTimer = FALSE;
+    if (!Dev->Stopping && !Dev->TimerStopping) {
+        ULONG period = Dev->IsLite ? sw_fan_period(Dev->Cadence.band) : 2000u;
+        if (Dev->IsLite) {
+            /* Charge post-read SPB/DFLL time to this period, so a 4 s
+             * conversion/collection cycle stays inside the frozen 5 s window. */
+            ULONGLONG elapsed = (KeQueryInterruptTime()-sampledAt+9999)/10000;
+            period = elapsed < period ? period - (ULONG)elapsed : 1;
+        }
+        WdfTimerStart(Timer,WDF_REL_TIMEOUT_IN_MS(Dev->SamplePending ? 1 : period));
+    }
+    KeReleaseSpinLock(&Dev->TimerLock, irql);
 }
 
 /* ------------------------------------------------------------- backlight */
@@ -455,11 +565,17 @@ NTSTATUS SwFanDisplayStateCallback(LPCGUID Setting, PVOID Value, ULONG Length, P
     PSWFAN_DEVICE Dev = (PSWFAN_DEVICE)Context;
     if (Length >= sizeof(ULONG) && IsEqualGUID(Setting, &SwFanDisplayStateGuid)) {
         WdfWaitLockAcquire(Dev->BacklightLock, NULL);
-        Dev->DisplayState = *(PULONG)Value;
-        /* Power notification must not wait for registry/storage I/O. The
-           existing temperature timer records this snapshot after the lock. */
+        ULONG prior = Dev->DisplayState;
+        ULONG state = *(PULONG)Value;
+        Dev->DisplayState = state;
         (VOID)SwFanApplyBacklight(Dev);
         WdfWaitLockRelease(Dev->BacklightLock);
+        if (prior != state) {
+            if (state == 1 || (!prior && state)) SwFanKickThermal(Dev,FALSE);
+#ifdef SWITCH_LITE_GPU
+            SwFanQueueEmc(Dev);
+#endif
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -525,8 +641,12 @@ VOID SwFanEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLengt
         WdfRequestCompleteWithInformation(Request, Status, Info);
         return;
     }
+    if (Code == TG_GPU_IOCTL_PMIC_WAIT_EVENT) {
+        SwFanGpuEvtWait(Dev, Request, InLength, OutLength);
+        return;
+    }
     if (Code == TG_GPU_IOCTL_PMIC) {
-        Status = SwFanGpuPmic(Dev, Request, &Info);
+        Status = SwFanGpuDispatch(Dev, Request, &Info);
         WdfRequestCompleteWithInformation(Request, Status, Info);
         return;
     }
@@ -534,6 +654,7 @@ VOID SwFanEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLengt
         SWFAN_POWER_STATUS *Out;
         Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*Out), (PVOID *)&Out, NULL);
         if (NT_SUCCESS(Status)) {
+            SwFanGpuEvtHud(Dev, TRUE);
             SwFanGetPowerStatus(Dev, Out);
             Info = sizeof(*Out);
         }
@@ -559,6 +680,8 @@ VOID SwFanEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLengt
             else {
                 BOOLEAN ScreenOff;
                 SwFanCpuLock(Dev);
+                Dev->CpuLoadUpdate = TRUE;
+                if (Dev->Dfll.LoadPermille < 700 && In->BusyPermille >= 700) SwFanKickThermal(Dev,TRUE);
                 Dev->Dfll.LoadPermille = In->BusyPermille;
                 Dev->Dfll.LoadTime = KeQueryInterruptTime();
                 WdfWaitLockAcquire(Dev->BacklightLock, NULL);
@@ -567,6 +690,7 @@ VOID SwFanEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLengt
                 if (!Dev->Stopping && !ScreenOff && Dev->PowerMode < SwNvpCount)
                     Status = SwFanDvfsUpdateLocked(Dev, Dev->LastTemp, Dev->TempValid);
                 else Status = STATUS_SUCCESS;
+                Dev->CpuLoadUpdate = FALSE;
                 SwFanCpuUnlock(Dev);
             }
         }
@@ -610,7 +734,16 @@ NTSTATUS SwFanEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
     PSWFAN_DEVICE Dev = SwFanGetDevice(Device);
     UNREFERENCED_PARAMETER(PreviousState);
+    SwFanCpuLock(Dev);
     Dev->TempValid = FALSE;
+    ++Dev->TempSeq;
+#ifdef SWITCH_LITE_GPU
+    BOOLEAN thermalNotify = SwFanGpuEvtTemperature(Dev);
+#endif
+    SwFanCpuUnlock(Dev);
+#ifdef SWITCH_LITE_GPU
+    if (thermalNotify) SwFanGpuEvtThermalChanged(Dev);
+#endif
     Dev->FanProfileFlags = 0;
     Dev->FanFilter.initialized = 0;
     /* Cooling resumes before the passive timer can restore CPU overclock. */
@@ -646,6 +779,7 @@ NTSTATUS SwFanEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIS
     Dev->SuspendCompleted = FALSE;
     Dev->SuspendStatus = STATUS_SUCCESS;
 #ifdef SWITCH_LITE_GPU
+    InterlockedExchange(&Dev->GpuEvt.CpuPrepareStatus,STATUS_DEVICE_NOT_READY);
     Dev->Emc.Device = Device;
     InterlockedExchange(&Dev->Emc.InterruptOnline, 0);
     Dev->Emc.MailResources = 0;
@@ -791,6 +925,16 @@ NTSTATUS SwFanEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIS
         address.QuadPart = Dev->Emc.Handoff.MailAddress;
         Dev->Emc.Mail = (volatile UCHAR *)MmMapIoSpaceEx(address, 128, PAGE_READWRITE | PAGE_NOCACHE);
         if (!Dev->Emc.Mail) return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (Dev->IsLite) {
+        /* This platform provider must be available throughout S0, including
+         * when its only client owns a WAIT on the non-power-managed queue. */
+        WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS idle;
+        WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&idle,IdleCannotWakeFromS0);
+        idle.Enabled = WdfFalse;
+        idle.UserControlOfIdleSettings = IdleDoNotAllowUserControl;
+        NTSTATUS idleStatus = WdfDeviceAssignS0IdleSettings(Device,&idle);
+        if (!NT_SUCCESS(idleStatus)) return idleStatus;
     }
     if (actmonRaw && Dev->IsLite) {
         WDF_INTERRUPT_CONFIG config;
@@ -1014,6 +1158,8 @@ NTSTATUS SwFanEvtSuspend(WDFDEVICE Device)
     }
     EmcStatus = Dev->Emc.StopStatus;
     WdfWaitLockRelease(Dev->EmcLock);
+    SwFanGpuEvtSignal(Dev, TG_GPU_EVT_PROVIDER_DOWN);
+    if (Dev->GpuEvt.Work) WdfWorkItemFlush(Dev->GpuEvt.Work);
     KeAcquireSpinLock(&Dev->TimerLock, &irql);
     Dev->Stopping = TRUE;
     KeReleaseSpinLock(&Dev->TimerLock, irql);
@@ -1065,6 +1211,16 @@ NTSTATUS SwFanEvtRestart(WDFDEVICE Device)
     }
     if (Dev->IsLite) {
 #ifdef SWITCH_LITE_GPU
+        /* No ABI or counter sample survives this D0 generation. The UP
+         * completion at the end causes the event client to advertise both
+         * ABIs again. A legacy client publishes its ordinary heartbeat. */
+        SwFanCpuLock(Dev);
+        (VOID)InterlockedExchange64((volatile LONG64 *)&Dev->GpuAbiTime,0);
+        Dev->GpuSampleTime = 0;
+        SwFanCpuUnlock(Dev);
+        SwFanPmicLock(Dev);
+        Dev->EmcGpuAbiTime = 0;
+        SwFanPmicUnlock(Dev);
         /* A driver rebind need not reset DRAM to the firmware's boot rate.
          * Until BPMP supplies the live rate, retain the CPU floor required
          * at the characterized 3200-MHz maximum (process0: 620 mV). */
@@ -1074,22 +1230,32 @@ NTSTATUS SwFanEvtRestart(WDFDEVICE Device)
             uint32_t gpu_uv=tg_gpu_emc_floor_policy_uv(Dev->Emc.Handoff.GpuSpeedo,SW_EMC_CHARACTERIZED_MAX_KHZ);
             if (gpu_uv!=UINT32_MAX) {
                 SwFanPmicLock(Dev);
+                BOOLEAN requested = FALSE;
                 if (!Dev->EmcGpuVote.released) {
                     Dev->EmcGpuVote.guard_uv=gpu_uv;
-                    (VOID)tg_emc_gpu_request(&Dev->EmcGpuVote,gpu_uv,FALSE);
+                    requested = tg_emc_gpu_request(&Dev->EmcGpuVote,gpu_uv,FALSE);
                 }
                 SwFanPmicUnlock(Dev);
+                if (requested) SwFanGpuEvtSignal(Dev, TG_GPU_EVT_EMC_VOTE);
             }
         }
+        Dev->Emc.ResumeTime = KeQueryInterruptTime();
+        Dev->Emc.StepDue = Dev->Emc.InitDue = 0;
+        Dev->Emc.RetryStep = Dev->Emc.InitRetries = 0;
         Dev->Emc.Active = TRUE;
         Dev->Emc.StopStatus = STATUS_SUCCESS;
 #endif
-        SwCpuPrepare(Device);
+        Status = SwCpuPrepare(Device);
 #ifdef SWITCH_LITE_GPU
+        InterlockedExchange(&Dev->GpuEvt.CpuPrepareStatus,Status);
         SwFanEmcCpuRateChanged(Dev,Dev->BootCpuKhz);
 #endif
     }
     Dev->Failures = 0;
+    if (Dev->IsLite) {
+        Dev->Cadence = (struct sw_fan_cadence){.band = SwFanNormal};
+        Dev->SensorRate = sw_fan_conversion(SwFanNormal);
+    }
     KeAcquireSpinLock(&Dev->TimerLock, &irql);
     Dev->Stopping = FALSE;
     Dev->TimerStopping = FALSE;
@@ -1099,12 +1265,16 @@ NTSTATUS SwFanEvtRestart(WDFDEVICE Device)
     }
     KeAcquireSpinLock(&Dev->TimerLock, &irql);
     if (!Dev->Stopping && !Dev->TimerStopping) {
-        WdfTimerStart(Dev->Timer, WDF_REL_TIMEOUT_IN_MS(500));
+        Dev->SamplePending = Dev->IsLite;
+        WdfTimerStart(Dev->Timer,WDF_REL_TIMEOUT_IN_MS(Dev->IsLite ? 1 : 500));
 #ifdef SWITCH_LITE_GPU
-        if (Dev->EmcTimer) WdfTimerStart(Dev->EmcTimer,WDF_REL_TIMEOUT_IN_MS(500));
+        if (Dev->EmcTimer) WdfWorkItemEnqueue(Dev->EmcWorkItem);
 #endif
     }
     KeReleaseSpinLock(&Dev->TimerLock, irql);
+#ifdef SWITCH_LITE_GPU
+    SwFanGpuEvtSignal(Dev, TG_GPU_EVT_PROVIDER_UP);
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -1115,6 +1285,9 @@ VOID SwFanEvtSelfManagedIoCleanup(WDFDEVICE Device)
     /* WDF can destroy this device after a failed power callback. Never leave
        the Po callback pointing at a device context that is being freed. */
     SwFanTrace(L"CpuCleanupStatus", (ULONG)Status);
+#ifdef SWITCH_LITE_GPU
+    InterlockedExchange(&Dev->GpuEvt.CpuPrepareStatus,STATUS_DEVICE_NOT_READY);
+#endif
     if (Dev->Pmic != NULL) { WdfObjectDelete(Dev->Pmic); Dev->Pmic = NULL; }
     Dev->CpuConfigured = FALSE;
     if (Dev->DisplayCallback != NULL) {
@@ -1133,6 +1306,19 @@ VOID SwFanEvtSelfManagedIoCleanup(WDFDEVICE Device)
         Dev->Sensor = NULL;
     }
 }
+
+#ifdef SWITCH_LITE_GPU
+static ULONG SwFanGpuInstanceEpoch(VOID)
+{
+    /* Generate a new nonzero seed even across driver unload/rebind. The
+     * epoch advances independently on each successful restart. */
+    GUID instanceId;
+    LARGE_INTEGER counter = KeQueryPerformanceCounter(NULL);
+    ULONG seed = counter.LowPart ^ (ULONG)counter.HighPart;
+    if (NT_SUCCESS(ExUuidCreate(&instanceId))) seed ^= instanceId.Data1;
+    return seed ? seed : 1;
+}
+#endif
 
 NTSTATUS SwFanEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
@@ -1165,6 +1351,8 @@ NTSTATUS SwFanEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         return Status;
     }
     KeInitializeSpinLock(&SwFanGetDevice(Device)->TimerLock);
+    SwFanGetDevice(Device)->TimerStopping = TRUE;
+    SwFanGetDevice(Device)->LastSensorError = (NTSTATUS)SwFanReadParam(L"LastSensorError", STATUS_SUCCESS);
     Status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &SwFanGetDevice(Device)->BacklightLock);
     if (!NT_SUCCESS(Status)) {
         return Status;
@@ -1210,7 +1398,29 @@ NTSTATUS SwFanEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     Attributes.ExecutionLevel = WdfExecutionLevelPassive;
     Status = WdfIoQueueCreate(Device, &QueueConfig, &Attributes, WDF_NO_HANDLE);
 #ifdef SWITCH_LITE_GPU
-    if (NT_SUCCESS(Status)) Status = SwFanHost1xCreateQueue(Device);
+    if (!NT_SUCCESS(Status)) return Status;
+    PSWFAN_DEVICE dev = SwFanGetDevice(Device);
+    dev->GpuEvt.Epoch = SwFanGpuInstanceEpoch();
+    dev->GpuEvt.CpuPrepareStatus = STATUS_DEVICE_NOT_READY;
+    KeInitializeEvent(&dev->EmcGpuAckEvent, SynchronizationEvent, FALSE);
+    WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
+    Attributes.ParentObject = Device;
+    Status = WdfSpinLockCreate(&Attributes, &dev->GpuEvt.Lock);
+    if (!NT_SUCCESS(Status)) return Status;
+    WDF_WORKITEM_CONFIG_INIT(&work,SwFanGpuEvtWorkItem);
+    work.AutomaticSerialization = FALSE;
+    Status = WdfWorkItemCreate(&work,&Attributes,&dev->GpuEvt.Work);
+    if (!NT_SUCCESS(Status)) return Status;
+    WDF_IO_QUEUE_CONFIG_INIT(&QueueConfig, WdfIoQueueDispatchManual);
+    QueueConfig.PowerManaged = WdfFalse;
+    QueueConfig.EvtIoCanceledOnQueue = SwFanGpuEvtCanceled;
+    WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
+    Attributes.SynchronizationScope = WdfSynchronizationScopeNone;
+    Status = WdfIoQueueCreate(Device, &QueueConfig, &Attributes, &dev->GpuEvt.Queue);
+    if (!NT_SUCCESS(Status)) return Status;
+    dev->EmcPollMs = sw_emc_poll_override_ms(SwFanReadParam(L"EmcPollMs", 0));
+    dev->GpuEvt.Enabled = SwFanReadParam(L"GpuEventQueue", 1) != 0;
+    Status = SwFanHost1xCreateQueue(Device);
 #endif
     return Status;
 }
@@ -1224,7 +1434,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         RtlCopyMemory(&SwFanParamsPath[RegistryPath->Length / sizeof(WCHAR)], L"\\Parameters", sizeof(L"\\Parameters"));
         (VOID)RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, SwFanParamsPath);
     }
-    SwFanTrace(L"DriverVersion", 36);
+    SwFanTrace(L"DriverVersion", 37);
     WDF_DRIVER_CONFIG_INIT(&Config, SwFanEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
 }

@@ -34,4 +34,12 @@ static inline uint32_t sw_emc_client_target(const struct sw_emc_control *c,
     uint32_t target=activity_khz>cpu_floor ? activity_khz : cpu_floor;
     return sw_emc_select(c,target,sw_emc_runtime_floor(display_floor_khz),0);
 }
+/* Interrupt-time units. An ACK/FAILURE wakes immediately; the fallback
+ * expires no later than the remaining two-second transaction budget. */
+static inline uint32_t sw_emc_gpu_ack_slice(uint64_t elapsed)
+{
+    if (elapsed >= 20000000ULL) return 0;
+    uint64_t remaining = 20000000ULL - elapsed;
+    return remaining < 100000 ? (uint32_t)remaining : 100000u;
+}
 #endif

@@ -13,6 +13,7 @@
 #define SWFAN_EMC_ACTMON_VALID 64u
 #define SWFAN_EMC_TRANSITION_FAULT 128u
 #define SWFAN_EMC_WATERMARK_IRQ 256u /* at least one real MC_ALL interrupt handled */
+#define SWFAN_EMC_EVENT_DRIVEN 512u /* age is time since last clock readback */
 typedef struct {
     unsigned int Version, Flags, ActualKhz, BootKhz, SampleAgeMs;
     int LastError, EnumerationError;
