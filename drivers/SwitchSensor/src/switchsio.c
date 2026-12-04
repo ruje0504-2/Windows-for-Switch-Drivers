@@ -52,8 +52,9 @@ typedef struct {
     WDFDEVICE Device;
     WDFINTERRUPT Interrupt;
     HANDLE Thread;
-    PEX_TIMER Timer;        /* worker-owned one-shot, including sub-ms receive waits */
-    KEVENT StopEvent, WorkReady;
+    KTIMER DeadlineTimer;   /* ordinary cadence, handshake, watchdog and IRQ waits */
+    PEX_TIMER SliceTimer;   /* high-resolution one-shot for masked RX slices only */
+    KEVENT StopEvent, WorkReady, SliceElapsed;
     WDFIOTARGET Home;
     WDFSPINLOCK SnapshotLock;
     KSPIN_LOCK HidLock;
@@ -487,17 +488,41 @@ static ULONGLONG Now100ns(VOID)
     return KeQueryInterruptTimePrecise(&counter);
 }
 
-/* The timer has no callback. Its synchronization object and the stop event
- * wake the same PASSIVE thread. An RX notification is only a hint to parse. */
+/* Only documented dispatcher types enter the wait array. The ordinary timer
+ * has no DPC, and a work/stop wake disarms it before returning to the caller. */
 static NTSTATUS WaitUntil(SIO_DEVICE *d, ULONGLONG due, BOOLEAN listen)
 {
-    PVOID objects[] = {&d->StopEvent, d->Timer, &d->WorkReady};
+    PVOID objects[] = {&d->StopEvent, &d->DeadlineTimer, &d->WorkReady};
     ULONGLONG now = Now100ns();
     if (KeReadStateEvent(&d->StopEvent)) return STATUS_WAIT_0;
     if (now >= due) return STATUS_WAIT_1;
-    ExSetTimer(d->Timer, -(LONGLONG)(due - now), 0, NULL);
-    return KeWaitForMultipleObjects(listen ? 3 : 2, objects, WaitAny, Executive,
-                                    KernelMode, FALSE, NULL, NULL);
+    LARGE_INTEGER delay;
+    delay.QuadPart = -(LONGLONG)(due - now);
+    KeSetTimer(&d->DeadlineTimer, delay, NULL);
+    NTSTATUS status = KeWaitForMultipleObjects(listen ? 3 : 2, objects, WaitAny, Executive,
+                                               KernelMode, FALSE, NULL, NULL);
+    if (status != STATUS_WAIT_1) KeCancelTimer(&d->DeadlineTimer);
+    return status;
+}
+
+static EXT_CALLBACK SliceExpired;
+static VOID SliceExpired(PEX_TIMER timer, PVOID context)
+{
+    UNREFERENCED_PARAMETER(timer);
+    KeSetEvent((PKEVENT)context, IO_NO_INCREMENT, FALSE);
+}
+
+/* An early exit is possible only on Stop. In that case the worker exits and
+ * ExDeleteTimer waits for the final callback before this event is reused. */
+static VOID WaitSlice(SIO_DEVICE *d, ULONGLONG deadline)
+{
+    PVOID objects[] = {&d->StopEvent, &d->SliceElapsed};
+    ULONGLONG now = Now100ns();
+    if (now >= deadline || KeReadStateEvent(&d->StopEvent)) return;
+    ULONGLONG ticks = min(deadline - now, RxSliceUs * 10ULL);
+    KeClearEvent(&d->SliceElapsed);
+    ExSetTimer(d->SliceTimer, -(LONGLONG)ticks, 0, NULL);
+    (VOID)KeWaitForMultipleObjects(2, objects, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
 }
 
 static VOID ParseRing(SIO_DEVICE *d)
@@ -578,8 +603,7 @@ static VOID ReceiveWindow(SIO_DEVICE *d, ULONG period)
                 while (Now100ns() < end && !KeReadStateEvent(&d->StopEvent)) YieldProcessor();
                 coarse = FALSE;
             } else {
-                ULONGLONG next = now + RxSliceUs * 10ULL;
-                (VOID)WaitUntil(d, min(deadline, next), FALSE);
+                WaitSlice(d, deadline);
                 coarse = Now100ns() - now >= CoarseWaitUs * 10ULL;
             }
         }
@@ -755,8 +779,10 @@ static NTSTATUS Start(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     OBJECT_ATTRIBUTES attributes;
     UNREFERENCED_PARAMETER(Previous);
     KeClearEvent(&D->StopEvent);
-    D->Timer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
-    if (!D->Timer) return STATUS_INSUFFICIENT_RESOURCES;
+    KeInitializeTimerEx(&D->DeadlineTimer, SynchronizationTimer);
+    KeInitializeEvent(&D->SliceElapsed, SynchronizationEvent, FALSE);
+    D->SliceTimer = ExAllocateTimer(SliceExpired, &D->SliceElapsed, EX_TIMER_HIGH_RESOLUTION);
+    if (!D->SliceTimer) return STATUS_INSUFFICIENT_RESOURCES;
     KIRQL irql;
     KeAcquireSpinLock(&D->HidLock, &irql);
     D->Running = TRUE;
@@ -767,8 +793,8 @@ static NTSTATUS Start(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
         KeAcquireSpinLock(&D->HidLock, &irql);
         D->Running = FALSE;
         KeReleaseSpinLock(&D->HidLock, irql);
-        ExDeleteTimer(D->Timer, TRUE, TRUE, NULL);
-        D->Timer = NULL;
+        ExDeleteTimer(D->SliceTimer, TRUE, TRUE, NULL);
+        D->SliceTimer = NULL;
         D->Thread = NULL;
         return status;
     }
@@ -790,8 +816,8 @@ static NTSTATUS Stop(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
         (VOID)ZwWaitForSingleObject(D->Thread, FALSE, NULL);
         ZwClose(D->Thread);
         D->Thread = NULL;
-        ExDeleteTimer(D->Timer, TRUE, TRUE, NULL);
-        D->Timer = NULL;
+        ExDeleteTimer(D->SliceTimer, TRUE, TRUE, NULL);
+        D->SliceTimer = NULL;
     }
     /* Both readers are quiescent. Drop automatic RTS, deassert manual RTS
      * and flush the receive FIFO before powering the peer down. */

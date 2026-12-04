@@ -20,13 +20,18 @@ typedef uint64_t ULONGLONG;
 typedef int WDF_POWER_DEVICE_STATE, KIRQL, OBJECT_ATTRIBUTES;
 typedef pthread_mutex_t KSPIN_LOCK;
 typedef atomic_int KEVENT;
-typedef struct { uint64_t due; } *PEX_TIMER;
+typedef KEVENT *PKEVENT;
+typedef struct { int64_t QuadPart; } LARGE_INTEGER;
+typedef struct { uint64_t due; int armed; } KTIMER;
+typedef struct EX_TIMER_MODEL *PEX_TIMER;
+typedef void (*TIMER_CALLBACK)(PEX_TIMER,void *);
+struct EX_TIMER_MODEL { uint64_t due; int armed; TIMER_CALLBACK cb; void *context; };
 typedef struct { unsigned Flags, Samples; int AccelX, AccelY, AccelZ; } SWSENS_STATUS;
 typedef struct { UCHAR *reportBuffer; unsigned reportBufferLen, reportId; } HID_XFER_PACKET;
 enum { FALSE, TRUE, STATUS_SUCCESS=0, STATUS_WAIT_0=0, STATUS_WAIT_1, STATUS_WAIT_2,
        STATUS_DEVICE_BUSY=-1, STATUS_INSUFFICIENT_RESOURCES=-2, STATUS_INVALID_BUFFER_SIZE=-3,
        WaitAny=0, KernelMode=0, Executive=0, IO_NO_INCREMENT=0, SENS_IMU_VALID=2,
-       OBJ_KERNEL_HANDLE=1, SYNCHRONIZE=2, EX_TIMER_HIGH_RESOLUTION=4 };
+       SynchronizationTimer=1, SynchronizationEvent=1, OBJ_KERNEL_HANDLE=1, SYNCHRONIZE=2, EX_TIMER_HIGH_RESOLUTION=4 };
 #define min(a,b) ((a)<(b)?(a):(b))
 #define C_ASSERT(c) _Static_assert(c,#c)
 #define UNREFERENCED_PARAMETER(x) (void)(x)
@@ -55,7 +60,8 @@ typedef struct {
     unsigned silentTail, noRxTimeout, badRequest, truncateTo, flipHeaderAt, flipPayloadAt, latePeer, busyPeerRequests, holdDrag;
     unsigned readOnlyHome, failSubmit, inlineCredit, count, txBusy, maxReplies;
     int ignoreRts, corrupt, sendReplies, passive, power, ier, lcr, fcr, mcr, error;
-    unsigned priority;
+    uint64_t normalQuantum, longestSlice;
+    unsigned priority, normalArms, sliceArms, callbacks, canceledSlices, callbackAtDelete;
     uint8_t passiveAtTx[MaxTx];
     uint8_t tx[8], wire[216], fifo[32], reports[128][12];
 } MODEL;
@@ -101,30 +107,71 @@ static uint64_t KeQueryInterruptTimePrecise(uint64_t *counter)
 {
     assert(!irql); *counter=m.now; return m.now;
 }
-static PEX_TIMER ExAllocateTimer(void *cb,void *ctx,unsigned flags)
+static void KeInitializeEvent(KEVENT *event,int type,int state)
 {
-    assert(!irql && !cb && !ctx && flags==EX_TIMER_HIGH_RESOLUTION);
+    assert(!irql && type==SynchronizationEvent); atomic_init(event,state);
+}
+static void KeInitializeTimerEx(KTIMER *timer,int type)
+{
+    assert(!irql && type==SynchronizationTimer); *timer=(KTIMER){0};
+}
+static int KeSetTimer(KTIMER *timer,LARGE_INTEGER delay,void *dpc)
+{
+    assert(!irql && timer==&m.d.DeadlineTimer && delay.QuadPart<0 && !dpc);
+    assert(!timer->armed && !m.d.SliceTimer->armed);
+    timer->due=m.now+(uint64_t)-delay.QuadPart;
+    if (m.normalQuantum) {
+        uint64_t rem=timer->due%m.normalQuantum;
+        if (rem) timer->due+=m.normalQuantum-rem;
+    }
+    timer->armed=1; ++m.normalArms; ++m.waits; return 0;
+}
+static int KeCancelTimer(KTIMER *timer)
+{
+    assert(!irql && timer==&m.d.DeadlineTimer);
+    int old=timer->armed; timer->armed=0; return old;
+}
+static PEX_TIMER ExAllocateTimer(TIMER_CALLBACK cb,void *ctx,unsigned flags)
+{
+    assert(!irql && cb && ctx==&m.d.SliceElapsed && flags==EX_TIMER_HIGH_RESOLUTION);
     if (m.failTimer) return NULL;
-    assert(!m.liveTimer++); return calloc(1,sizeof(*m.d.Timer));
+    assert(!m.liveTimer++); PEX_TIMER timer=calloc(1,sizeof(*timer));
+    assert(timer); timer->cb=cb; timer->context=ctx; return timer;
 }
 static void ExSetTimer(PEX_TIMER timer,int64_t due,int period,void *params)
 {
-    assert(!irql && timer && due<0 && !period && !params);
+    assert(!irql && timer==m.d.SliceTimer && due<0 && !period && !params);
     uint64_t delay=(uint64_t)-due;
-    timer->due=m.now+(delay<m.timerFloor?m.timerFloor:delay);
-    if (!m.ier && m.late) { timer->due+=m.late; m.late=0; }
-    ++m.waits;
+    assert(!m.ier && m.d.Awaiting && m.d.Command==SioInput && delay<=RxSliceUs*10);
+    assert(!timer->armed && !m.d.DeadlineTimer.armed);
+    if (delay>m.longestSlice) m.longestSlice=delay;
+    timer->armed=1; timer->due=m.now+(delay<m.timerFloor?m.timerFloor:delay);
+    if (m.late) { timer->due+=m.late; m.late=0; }
+    ++m.sliceArms; ++m.waits;
+}
+static void fire_slice(PEX_TIMER timer)
+{
+    irql=2; timer->armed=0; ++m.callbacks; timer->cb(timer,timer->context); irql=0;
 }
 static void ExDeleteTimer(PEX_TIMER timer,int cancel,int wait,void *params)
 {
-    assert(!irql && m.liveTimer && cancel && wait && !params);
-    assert(m.joined || m.failThread); --m.liveTimer; free(timer);
+    assert(!irql && m.liveTimer && cancel && wait && !params && !m.d.DeadlineTimer.armed);
+    assert(m.joined || m.failThread);
+    if (timer->armed) {
+        ++m.canceledSlices;
+        if (m.callbackAtDelete) fire_slice(timer); /* queued at Stop, joined before deletion returns */
+    }
+    --m.liveTimer; free(timer);
 }
 static int KeWaitForMultipleObjects(unsigned count,void **objects,int type,int reason,int mode,
                                     int alert,void *timeout,void *blocks)
 {
     assert(!irql && (count==2 || count==3) && !type && !reason && !mode && !alert && !timeout && !blocks);
-    assert(objects[0]==&m.d.StopEvent && objects[1]==m.d.Timer);
+    assert(objects[0]==&m.d.StopEvent);
+    int slice=objects[1]==&m.d.SliceElapsed;
+    assert(slice ? count==2 : objects[1]==&m.d.DeadlineTimer);
+    assert(count!=3 || objects[2]==&m.d.WorkReady);
+    uint64_t due=slice?m.d.SliceTimer->due:m.d.DeadlineTimer.due;
     if ((m.stopInWait==1 && !m.ier) ||
         (m.stopInWait==2 && m.d.FirstBurst) ||
         (m.stopInWait==3 && !m.d.PassiveEnabled && m.d.Awaiting)) {
@@ -137,9 +184,15 @@ static int KeWaitForMultipleObjects(unsigned count,void **objects,int type,int r
     for (;;) {
         advance();
         if (atomic_load(&m.d.StopEvent)) return STATUS_WAIT_0;
-        if (m.now>=m.d.Timer->due) { ++m.expiries; return STATUS_WAIT_1; }
+        if (m.now>=due) {
+            if (slice) {
+                assert(m.d.SliceTimer->armed); fire_slice(m.d.SliceTimer);
+                assert(atomic_exchange(&m.d.SliceElapsed,0));
+            } else { assert(m.d.DeadlineTimer.armed); m.d.DeadlineTimer.armed=0; }
+            ++m.expiries; return STATUS_WAIT_1;
+        }
         if (count==3 && atomic_exchange(&m.d.WorkReady,0)) return STATUS_WAIT_2;
-        m.now=min(m.now+CharTicks,m.d.Timer->due);
+        m.now=min(m.now+CharTicks,due);
     }
 }
 static void *KeGetCurrentThread(void) { return &m.thread; }
@@ -322,7 +375,7 @@ static void simulate(unsigned durationMs)
     m.stopAt=m.now+MS_TO_100NS(durationMs);
     assert(!Start(&m.d,0)); assert(!pthread_join(m.thread,NULL)); m.joined=1;
     /* The time-limited simulation has already joined this handle. */
-    m.d.Thread=NULL; ExDeleteTimer(m.d.Timer,TRUE,TRUE,NULL); m.d.Timer=NULL;
+    m.d.Thread=NULL; ExDeleteTimer(m.d.SliceTimer,TRUE,TRUE,NULL); m.d.SliceTimer=NULL;
 }
 static void stop_sim(void) { assert(!Stop(&m.d,0)); finish(); }
 
@@ -465,6 +518,34 @@ static void adverse(void)
     puts("PASS RTS backpressure, delayed scheduling, peer ignoring RTS, timeout recovery, partial/invalid/late and unsolicited frames");
 }
 
+static void timer_scope(void)
+{
+    for (int passive=0;passive<=1;++passive) {
+        setup(passive); m.d.Command=SioInput; m.now+=MS_TO_100NS(600); m.d.Cadence.neutral=1;
+        simulate(1000);
+        assert(m.inputs==50 && m.complete==50 && m.normalArms && !m.d.DeadlineTimer.armed);
+        assert(passive ? m.sliceArms==m.callbacks && m.longestSlice==2000 : !m.sliceArms);
+        printf("PASS P2-1 idle %s: %u ordinary arms, %u RX slices, max %llu us, zero high-res arms during cadence\n",
+               passive?"PASSIVE":"PIO",m.normalArms,m.sliceArms,(unsigned long long)(m.longestSlice/10));
+        stop_sim();
+    }
+    for (int active=0;active<=1;++active) {
+        setup(1); m.d.Command=SioInput; m.now+=MS_TO_100NS(600); m.d.Cadence.neutral=!active;
+        if (active) { m.activityAt=1; m.releaseAt=UINT64_MAX; }
+        m.normalQuantum=156250; simulate(1000);
+        unsigned target=active?125:50;
+        assert(m.complete && m.complete<target && m.inputs-m.complete<=1 && !m.d.RxLosses);
+        for (unsigned n=1;n<m.inputs;++n)
+            assert(m.inputAt[n]-m.inputAt[n-1]>=MS_TO_100NS(active?8:20));
+        printf("MODEL ordinary timer at 15.625 ms boundaries: %s requests=%u valid=%u per second\n",
+               active?"active":"idle",m.inputs,m.complete);
+        stop_sim();
+    }
+    setup(1); m.d.Command=SioInput; m.sendReplies=0; simulate(305);
+    assert(!m.sliceArms && m.normalArms && m.inits==1);
+    stop_sim();
+}
+
 static void recover_passive(void)
 {
     for (unsigned damaged=0;damaged<=1;++damaged) {
@@ -579,16 +660,17 @@ static void threaded_stop(void)
 {
     for (unsigned i=0;i<48;++i) {
         unsigned phase=1+i%3;
-        setup(phase!=3); m.d.Command=SioInput; m.stopInWait=phase;
+        setup(phase!=3); m.d.Command=SioInput; m.stopInWait=phase; m.callbackAtDelete=1;
         assert(!Start(&m.d,0));
         pthread_mutex_lock(&m.gate);
         while (!m.atWait) pthread_cond_wait(&m.changed,&m.gate);
         pthread_mutex_unlock(&m.gate);
         /* Stop while masked, waiting for the first IRQ, or waiting in legacy PIO. */
         assert(!Stop(&m.d,0));
-        assert(m.joined && !m.d.Thread && !m.d.Timer && !m.ier && !m.d.IrqOn);
+        assert(m.joined && !m.d.Thread && !m.d.SliceTimer && !m.ier && !m.d.IrqOn);
         assert(!m.d.Stream.used && !m.d.RxCount && !m.d.Awaiting && m.inputs==1);
         assert(m.mcr==0x20 && m.fcr==0x83 && !m.fifoCount);
+        if (phase==1) assert(m.canceledSlices==1 && atomic_load(&m.d.SliceElapsed));
         WdfInterruptAcquireLock(&m.d); Disable(&m.d,&m.d); WdfInterruptReleaseLock(&m.d);
         assert(!ExitD0(&m.d,0) && !m.power);
         assert(!EnterD0(&m.d,0) && m.d.PassiveEnabled==(phase!=3));
@@ -638,5 +720,5 @@ int main(int argc,char **argv)
     assert(!strcmp(argv[1],"transport"));
     cadence(0); cadence(1);
     for (int p=0;p<=1;++p) for (int a=0;a<=1;++a) rates(p,a);
-    adverse(); recover_passive(); payload_crc(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
+    adverse(); timer_scope(); recover_passive(); payload_crc(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
 }
