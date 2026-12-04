@@ -9,7 +9,7 @@ extra=${WDK_EXTRA_LIB:-$WDK_LIB}
 cc=${CLANG_CL:-clang-cl}
 ld=${LLD_LINK:-lld-link}
 mkdir -p "$out"
-"$cc" --target=aarch64-pc-windows-msvc /nologo /c /kernel /GS- /Gy /Zl /O2 /W4 /GR- \
+"$cc" --target=aarch64-pc-windows-msvc /nologo /c /kernel /GS /Gy /Zl /O2 /W4 /WX /GR- \
     -Wno-nonportable-include-path -Wno-pragma-pack -Wno-microsoft-anon-tag \
     -Wno-ignored-pragma-intrinsic -Wno-unknown-pragmas -Wno-ignored-attributes \
     -Wno-invalid-token-paste /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE \
@@ -17,7 +17,8 @@ mkdir -p "$out"
     "/imsvc$WDK_INCLUDE/km/crt" "/imsvc$WDK_INCLUDE/km" \
     "/imsvc$WDK_INCLUDE/shared" "/imsvc$WDK_INCLUDE/km/spb/1.0" \
     "/Fo$out/switchaudio.obj" -- "$src/src/switchaudio.cpp"
-"$ld" /nologo /driver /subsystem:native,10.0 /machine:arm64 /entry:DriverEntry /nodefaultlib \
+# Publish the cookie to the kernel loader and run the WDK cookie initializer before DriverEntry.
+"$ld" /nologo /driver /subsystem:native,10.0 /machine:arm64 /entry:GsDriverEntry /include:_load_config_used /nodefaultlib \
     /release /opt:ref /opt:icf /tsaware:no /timestamp:0 \
     /section:.text,ERP /section:.rdata,RP /section:.data,RWP /section:.pdata,RP /section:INIT,ERD \
     "/out:$out/switchaudio.sys" "/map:$out/switchaudio.map" \
