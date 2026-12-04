@@ -18,9 +18,9 @@ def definition(name):
 
 def run(suite):
     functions = """DrainHid ReadReady AppendHidLocked QueueHid SubmitPad SendMouseReport
-        SubmitKeyboard SubmitDesktop Neutral FinishPioInput Frame MarkRxLost SetRxIrq DrainFifoLocked Receive NotifyRx
+        SubmitKeyboard SubmitDesktop Neutral FinishPioInput AcceptPayloadCrc Frame MarkRxLost SetRxIrq DrainFifoLocked Receive NotifyRx
         Enable Disable Now100ns WaitUntil SliceExpired WaitSlice ParseRing WaitForBurst ReceiveWindow ResetLink Transmit RequestDue NeedsRxGather WaitForWork Poll
-        EnterD0 Start Stop ExitD0""".split()
+        EnterD0 Start Stop ExitD0 ReadSensor""".split()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         device = src[src.index("#pragma pack(push"):src.index("WDF_DECLARE_CONTEXT_TYPE")]

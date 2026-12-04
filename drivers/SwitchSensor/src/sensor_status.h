@@ -11,6 +11,11 @@ typedef struct {
     ULONG Version, PassiveEnabled, FastRequests, IdleRequests;
     ULONG InputFrames, PassiveWindows, WindowTimeouts, CoarseFills;
 } SWSIO_TIMING_STATS;
+#define IOCTL_SWSIO_GET_CRC_STATS CTL_CODE(FILE_DEVICE_UNKNOWN,0x823,METHOD_BUFFERED,FILE_READ_ACCESS)
+enum { SioCrcLearning, SioCrcEnforced, SioCrcDisabled };
+typedef struct {
+    ULONG Version, State, FullFrames, Mismatches, Rejected, LearningFrames, MatchRun;
+} SWSIO_CRC_STATS; /* coherent per-D0 snapshot, 7 ULONGs */
 #define SENS_ALS_VALID    1u
 #define SENS_IMU_VALID    2u
 

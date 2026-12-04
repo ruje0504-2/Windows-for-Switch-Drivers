@@ -11,7 +11,8 @@
 enum { Data = 0, Ier, Fifo, Lcr, Mcr, Lsr, Msr, Scratch, Irda };
 enum { RxCapacity = 1024, ResponseMs = 300, RxStallMs = 2, HidDepth = 64, RxIer = 0x15,
        RxSliceBytes = 32, RxSliceUs = 200, RxWindowUs = 7500, IdleWindowUs = 12000, GatherUs = 2010,
-       CoarseWaitUs = 600, CoarseFillUs = 200, MaxFills = 4, RecoverPioFrames = 64, PollPriority = 12 };
+       CoarseWaitUs = 600, CoarseFillUs = 200, MaxFills = 4, RecoverPioFrames = 64, PollPriority = 12,
+       CrcLockRun = 8, CrcMissLimit = 8, CrcLearnLimit = 32 };
 #define MS_TO_100NS(ms) ((ULONGLONG)(ms) * 10000)
 
 static UCHAR InputDescriptor[] = {
@@ -47,6 +48,8 @@ typedef struct { UCHAR Id; USHORT Buttons; UCHAR Hat; SHORT Axis[4]; } PAD_REPOR
 C_ASSERT(sizeof(PAD_REPORT) == 12);
 C_ASSERT(sizeof(SIO_MOUSE_REPORT) == 6);
 C_ASSERT(sizeof(SIO_KEYBOARD_REPORT) == 9);
+C_ASSERT(sizeof(SWSIO_TIMING_STATS) == 32);
+C_ASSERT(sizeof(SWSIO_CRC_STATS) == 28);
 
 typedef struct {
     WDFDEVICE Device;
@@ -61,6 +64,7 @@ typedef struct {
     volatile ULONG *Uart;
     VHFHANDLE Vhf;
     SWSENS_STATUS Sensor;
+    SWSIO_CRC_STATS Crc;     /* SnapshotLock, reset once per D0 */
     UCHAR Rx[RxCapacity];
     ULONG RxHead, RxCount;  /* interrupt lock */
     BOOLEAN RxLost, IrqOn, FirstBurst, Stopping;  /* interrupt lock; IrqOn is also FIFO ownership */
@@ -351,6 +355,29 @@ static VOID FinishPioInput(SIO_DEVICE *d, BOOLEAN clean)
     WdfInterruptReleaseLock(d->Interrupt);
 }
 
+/* Only well-formed full input reports participate. Compute the CRC at PASSIVE
+ * before taking the snapshot lock. The lock publishes one coherent IOCTL sample. */
+static BOOLEAN AcceptPayloadCrc(SIO_DEVICE *d, BOOLEAN match)
+{
+    BOOLEAN accept = TRUE;
+    WdfSpinLockAcquire(d->SnapshotLock);
+    SWSIO_CRC_STATS *crc = &d->Crc;
+    ++crc->FullFrames;
+    if (!match) ++crc->Mismatches;
+    if (crc->State == SioCrcLearning) {
+        ++crc->LearningFrames;
+        crc->MatchRun = match ? crc->MatchRun + 1 : 0;
+        if (crc->MatchRun == CrcLockRun) crc->State = SioCrcEnforced;
+        else if (crc->Mismatches >= CrcMissLimit || crc->LearningFrames == CrcLearnLimit)
+            crc->State = SioCrcDisabled;
+    } else if (crc->State == SioCrcEnforced && !match) {
+        ++crc->Rejected;
+        accept = FALSE;
+    }
+    WdfSpinLockRelease(d->SnapshotLock);
+    return accept;
+}
+
 static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
 {
     const UCHAR *P = D->Stream.bytes;
@@ -372,8 +399,9 @@ static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
     SIO_MOTION Motion;
     ULONG length = D->Stream.total - SioHeaderBytes;
     const UCHAR *payload = P + SioHeaderBytes;
-    BOOLEAN crcOk = length != SioFullInputPayload || SioCrc8(payload, length) == P[6];
-    BOOLEAN valid = crcOk && SioInputReport(payload, length, &Pad, &Motion);
+    BOOLEAN valid = (BOOLEAN)SioInputReport(payload, length, &Pad, &Motion);
+    if (valid && length == SioFullInputPayload)
+        valid = AcceptPayloadCrc(D, SioCrc8(payload, length) == P[6]);
     FinishPioInput(D, valid);
     if (!valid) return;
     D->LastReply = Now;
@@ -784,6 +812,9 @@ static NTSTATUS EnterD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     D->Cadence.neutral = FALSE;
     D->RxLost = D->Delivered = D->HomeDown = FALSE;
     D->Command = SioInit;
+    WdfSpinLockAcquire(D->SnapshotLock);
+    D->Crc = (SWSIO_CRC_STATS){.Version = 1, .State = SioCrcLearning};
+    WdfSpinLockRelease(D->SnapshotLock);
     D->LastReply = D->LastRxProgress = D->SentAt = D->NextSend = D->NextVhf = D->LastMouseTime = 0;
     D->PioRequest = D->SentInput = D->Awaiting = FALSE;
     D->CleanPio = 0;
@@ -961,6 +992,17 @@ static VOID ReadSensor(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, siz
             out->PassiveWindows = (ULONG)InterlockedCompareExchange(&D->PassiveWindows, 0, 0);
             out->WindowTimeouts = (ULONG)InterlockedCompareExchange(&D->WindowTimeouts, 0, 0);
             out->CoarseFills = (ULONG)InterlockedCompareExchange(&D->CoarseFills, 0, 0);
+        }
+        WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? sizeof(*out) : 0);
+        return;
+    }
+    if (Code == IOCTL_SWSIO_GET_CRC_STATS) {
+        SWSIO_CRC_STATS *out;
+        NTSTATUS status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (NT_SUCCESS(status)) {
+            WdfSpinLockAcquire(D->SnapshotLock);
+            *out = D->Crc;
+            WdfSpinLockRelease(D->SnapshotLock);
         }
         WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? sizeof(*out) : 0);
         return;
