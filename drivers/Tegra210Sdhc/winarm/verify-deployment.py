@@ -34,22 +34,45 @@ def decode(data):
     return receipt
 
 
-def verify(system, store, runtime, prepared, hibernate, package):
+def verify(system, store, runtime, prepared, released, boot_time, hibernate, package):
     if hibernate != 0:
         raise ValueError("hibernation must be disabled: run powercfg /h off")
+    if type(boot_time) is not int or not 0 < boot_time <= 0x7fffffffffffffff:
+        raise ValueError("current boot time must be a positive Windows FILETIME")
     hashes = [hashlib.sha256(path.read_bytes()).hexdigest() for path in (system, store)]
     if hashes[0] != hashes[1] or hashes[0] != package["signed_package_sha256"]["nvtsdhc.sys"]:
         raise ValueError("System32, bound DriverStore or package manifest SHA-256 mismatch")
     for data, action in ((runtime, 0), (prepared, 1)):
         if data["Version"] != 2:
             raise ValueError("legacy v1 receipt has no build identity; full reboot required")
+        if data["SystemTime"] < boot_time:
+            raise ValueError(f"{'Runtime' if action == 0 else 'LastPrepare'} predates the current boot")
         if data["Action"] != action or data["Irql"] or data["Status"]:
             raise ValueError("receipt action, IRQL or preparation status invalid")
         if (data["BuildId"], data["BuildTimeUtc"]) != (package["build_id"], package["build_time_utc"]):
             raise ValueError("loaded build identity differs from package manifest")
     if runtime["ExtensionSize"] != prepared["ExtensionSize"] or prepared["Ready"] != 1 or not prepared["Refs"]:
         raise ValueError("extension size differs or dump stack is unprepared")
-    return dict(system=str(system), driver_store=str(store), sha256=hashes[0], Runtime=runtime, LastPrepare=prepared)
+    if released is not None and (released["Action"] != 2 or released["Seq"] >= prepared["Seq"]):
+        raise ValueError("LastRelease must be a release strictly earlier in sequence than LastPrepare")
+    return dict(system=str(system), driver_store=str(store), sha256=hashes[0], BootTimeUtc=boot_time,
+                Runtime=runtime, LastPrepare=prepared, LastRelease=released)
+
+
+def windows_boot_filetime():
+    from ctypes import wintypes
+
+    # SystemTimeOfDayInformation (3) begins with the kernel's BootTime LARGE_INTEGER.
+    # Both this value and KeQuerySystemTime in the receipt use 100 ns UTC FILETIME.
+    info = (ctypes.c_int64 * 6)()
+    length = wintypes.ULONG()
+    query = ctypes.WinDLL("ntdll").NtQuerySystemInformation
+    query.argtypes = (wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG))
+    query.restype = wintypes.LONG
+    status = query(3, ctypes.byref(info), ctypes.sizeof(info), ctypes.byref(length))
+    if status < 0 or length.value < ctypes.sizeof(ctypes.c_int64):
+        raise OSError(f"cannot query current boot FILETIME (NTSTATUS 0x{status & 0xffffffff:08x})")
+    return info[0]
 
 
 def live_inputs(disable):
@@ -93,9 +116,14 @@ def live_inputs(disable):
     bound = Path(buf.value).resolve(strict=True)
     if (sys32 / "DriverStore/FileRepository").resolve() not in bound.parents:
         raise ValueError("SetupAPI did not return a DriverStore INF")
-    return (sys32 / "drivers/nvtsdhc.sys", bound.with_name("nvtsdhc.sys"),
-            decode(reg(PREP, "Runtime", winreg.REG_BINARY)), decode(reg(PREP, "LastPrepare", winreg.REG_BINARY)),
-            hibernate)
+    boot_time = windows_boot_filetime()
+    runtime = decode(reg(PREP, "Runtime", winreg.REG_BINARY))
+    prepared = decode(reg(PREP, "LastPrepare", winreg.REG_BINARY))
+    try:
+        released = decode(reg(PREP, "LastRelease", winreg.REG_BINARY))
+    except FileNotFoundError:
+        released = None
+    return sys32 / "drivers/nvtsdhc.sys", bound.with_name("nvtsdhc.sys"), runtime, prepared, released, boot_time, hibernate
 
 
 def main():
@@ -116,7 +144,12 @@ def main():
             if args.snapshot:
                 capture = json.loads(args.snapshot.read_text())
                 paths = [args.snapshot.parent / capture[key] for key in ("system", "driver_store", "Runtime", "LastPrepare")]
-                inputs = (*paths[:2], *(decode(path.read_bytes()) for path in paths[2:]), capture["HibernateEnabled"])
+                release = capture["LastRelease"]  # null records an explicitly absent registry value
+                if release is not None and not isinstance(release, str):
+                    raise ValueError("LastRelease must be a receipt path or null")
+                released = None if release is None else decode((args.snapshot.parent / release).read_bytes())
+                inputs = (*paths[:2], *(decode(path.read_bytes()) for path in paths[2:]), released,
+                          capture["BootTimeUtc"], capture["HibernateEnabled"])
             else:
                 inputs = live_inputs(args.disable_hibernation)
             result = verify(*inputs, pkg)

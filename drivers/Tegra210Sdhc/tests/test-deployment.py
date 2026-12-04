@@ -11,10 +11,11 @@ import tempfile
 VERIFY = Path(__file__).resolve().parents[1] / "winarm/verify-deployment.py"
 BUILD = "abcd01234567"
 UTC = 134412345670000000
+BOOT = UTC + 10000000
 
 
-def receipt(action, version=2, build=BUILD, utc=UTC, size=512, ready=1):
-    prefix = struct.pack("<5Ii2I4Q", version, 0x5010B, action, 4, 0, 0, 1, ready, 1, 2, 3, 4)
+def receipt(action, version=2, build=BUILD, utc=UTC, size=512, ready=1, seq=4, system_time=BOOT):
+    prefix = struct.pack("<5Ii2I4Q", version, 0x5010B, action, seq, 0, 0, 1, ready, system_time, 2, 3, 4)
     return prefix if version == 1 else prefix + struct.pack("<24sQII", build.encode(), utc, size, 0)
 
 
@@ -28,7 +29,7 @@ def main():
         runtime.write_bytes(receipt(0))
         prepare.write_bytes(receipt(1))
         capture = dict(system="system", driver_store="store", Runtime="runtime", LastPrepare="prepare",
-                       HibernateEnabled=0)
+                       LastRelease=None, BootTimeUtc=BOOT, HibernateEnabled=0)
         snapshot = root / "snapshot.json"
         snapshot.write_text(json.dumps(capture))
         pkg = dict(build_id=BUILD, build_time_utc=UTC, signed_package_sha256={
@@ -42,14 +43,30 @@ def main():
             assert result.returncode == (0 if accepted else 1), (result.stdout, result.stderr)
             return result
 
-        check(True)
+        check(True)  # Receipt exactly at boot is fresh.
         for path, data in [(store, b"other"), (runtime, receipt(0, build="badc01234567")),
                            (prepare, receipt(1, utc=UTC - 1)), (prepare, receipt(1, size=128)),
-                           (prepare, receipt(1, ready=0)), (prepare, receipt(0)), (prepare, b"short")]:
+                           (prepare, receipt(1, ready=0)), (prepare, receipt(0)), (prepare, b"short"),
+                           (runtime, receipt(0, system_time=BOOT-1)), (prepare, receipt(1, system_time=BOOT-1))]:
             old = path.read_bytes()
             path.write_bytes(data)
             check(False)
             path.write_bytes(old)
+        release = root / "release"
+        snapshot.write_text(json.dumps(dict(capture, LastRelease=release.name)))
+        for seq, accepted in ((3, True), (4, False), (5, False)):
+            release.write_bytes(receipt(2, seq=seq))
+            check(accepted)
+        release.write_bytes(receipt(1, seq=3))
+        check(False)
+        release.write_bytes(b"bad")
+        check(False)
+        for key in ("BootTimeUtc", "LastRelease"):
+            snapshot.write_text(json.dumps({k: v for k, v in capture.items() if k != key}))
+            check(False)
+        snapshot.write_text(json.dumps(dict(capture, BootTimeUtc=0)))
+        check(False)
+        snapshot.write_text(json.dumps(capture))
         active.write_bytes(b"other")
         store.write_bytes(b"other")
         check(False)
@@ -62,7 +79,7 @@ def main():
         prepare.write_bytes(receipt(1))
         snapshot.write_text(json.dumps(dict(capture, HibernateEnabled=1)))
         assert "powercfg /h off" in check(False).stderr
-    print("PASS deployment CLI: v1 read, v2 identity, bound hashes, stale receipts, preparation, S4")
+    print("PASS deployment CLI: v1 read, v2 identity, bound hashes, boot FILETIME boundaries, absent/earlier/equal/later LastRelease, preparation, S4")
 
 
 if __name__ == "__main__":
