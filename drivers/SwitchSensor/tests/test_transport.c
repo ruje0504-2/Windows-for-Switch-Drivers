@@ -76,6 +76,7 @@ typedef struct {
     unsigned inputs, inits, versions, irqCount, dpcs, waits, expiries, blocked, maxFifo;
     unsigned txUsed, length, offset, fifoDepth, fifoCount, head, rtsAt, mtu;
     unsigned measurePeriod, sampleThisRequest, measured, irqBefore, restRaw;
+    unsigned changeAtInput, newRaw;
     uint64_t firstMeasured, lastMeasured;
     unsigned pendingDpc, overruns, complete, liveTimer, failTimer, failThread;
     unsigned replyDelay, stopInWait, atWait, joined;
@@ -330,6 +331,7 @@ static void on_command(void)
         m.passiveAtTx[m.inputs]=(UCHAR)m.d.FirstBurst;
         m.lastReplyAtTx[m.inputs]=m.d.LastReply;
         m.inputAt[m.inputs++]=m.now;
+        if (m.inputs==m.changeAtInput) m.restRaw=m.newRaw;
         m.sampleThisRequest=m.measurePeriod==SioPeriodMs(&m.d.Cadence,m.now);
         if (m.sampleThisRequest && !m.measured) m.irqBefore=m.irqCount;
         if (m.offset<m.length && m.latePeer) { ++m.busyPeerRequests; return; }
@@ -544,6 +546,65 @@ static void rates(int passive,int active)
     stop_sim();
 }
 
+static void desktop_cadence(void)
+{
+    const unsigned centers[]={1850,2250};
+    for (unsigned c=0;c<2;++c) for (unsigned mouse=0;mouse<=1;++mouse) {
+        setup(1); m.d.Command=SioInput; m.restRaw=centers[c]; m.d.Pointer.disabled=(UCHAR)!mouse;
+        simulate(1000);
+        assert(m.inputs==m.complete && m.d.LastPad.Axis[0]==SioAxis((int)m.restRaw));
+        assert(m.count<=sizeof(m.reports)/sizeof(m.reports[0]));
+        unsigned moving=0;
+        for (unsigned r=0;r<m.count;++r)
+            if (m.reports[r][0]==2 && (m.reports[r][2] || m.reports[r][3])) ++moving;
+        if (mouse) assert(moving>60 && m.d.FastRequests==125 && !m.d.IdleRequests);
+        else assert(!moving && m.d.IdleRequests>0);
+        for (unsigned n=1;n<m.inputs;++n) {
+            int settled=!mouse && m.inputAt[n-1]-m.inputAt[0]>=MS_TO_100NS(500);
+            assert(m.inputAt[n]-m.inputAt[n-1]==MS_TO_100NS(settled?20:8));
+        }
+        stop_sim();
+    }
+    /* Both positions fit the same anchor band. The first 20 ms of small
+     * deflection accumulates a fraction, the second emits a mouse count. */
+    setup(1); m.d.Command=SioInput; m.restRaw=2157; m.newRaw=2200; m.changeAtInput=70;
+    simulate(900);
+    assert(m.inputs>=72 && m.inputAt[69]-m.inputAt[68]==MS_TO_100NS(20));
+    assert(m.inputAt[70]-m.inputAt[69]==MS_TO_100NS(20));
+    assert(m.inputAt[71]-m.inputAt[70]==MS_TO_100NS(8));
+    stop_sim();
+
+    /* Exercise each component independently. Test the report before any
+     * change suppression in the HID queue, including an already-held button. */
+    const unsigned byteForAxis[]={2,3,5,4}; /* dx, dy, pan, wheel */
+    setup(1); m.d.Vhf=&m.d;
+    SIO_PAD pad={.hat=SioNeutralHat};
+    (void)SubmitDesktop(&m.d,&pad,m.now);
+    for (unsigned axis=0;axis<4;++axis) {
+        pad.axis[axis]=8000;
+        unsigned n;
+        for (n=0;n<150;++n) {
+            unsigned before=m.count;
+            m.now+=MS_TO_100NS(8);
+            if (SubmitDesktop(&m.d,&pad,m.now)) {
+                assert(m.count==before+1 && m.reports[before][0]==2 && m.reports[before][byteForAxis[axis]]);
+                break;
+            }
+            assert(m.count==before);
+        }
+        assert(n<150);
+        pad.axis[axis]=0;
+    }
+    pad.buttons=SioPadZr;
+    assert(SubmitDesktop(&m.d,&pad,m.now) && m.d.MouseButtons==1);
+    unsigned held=m.count;
+    assert(SubmitDesktop(&m.d,&pad,m.now) && m.count==held);
+    pad.buttons=0;
+    assert(!SubmitDesktop(&m.d,&pad,m.now) && !m.d.MouseButtons);
+    stop_sim();
+    puts("PASS P1-1 raw 1850/2250: gamepad-only settles at 500 ms; moving desktop stays at 8 ms for 1 s; dx/dy/wheel/pan/held button");
+}
+
 static unsigned hardware_matrix(void)
 {
     unsigned missed=0;
@@ -553,6 +614,8 @@ static unsigned hardware_matrix(void)
                 setup(1); m.d.Command=SioInput;
                 m.rtsAt=watermark; m.replyDelay=15000; m.timerFloor=floorUs*10u;
                 m.normalQuantum=156250; m.restRaw=idle?1850:2250;
+                /* This physical offset moves an enabled desktop pointer. */
+                m.d.Pointer.disabled=(UCHAR)idle;
                 m.measurePeriod=idle?SioIdleMs:SioFastMs;
                 if (!idle) { m.activityAt=1; m.releaseAt=UINT64_MAX; }
                 simulate(20000);
@@ -1097,6 +1160,7 @@ int main(int argc,char **argv)
     if (!strcmp(argv[1],"hid")) { hid(); return 0; }
     assert(!strcmp(argv[1],"transport"));
     cadence(0); cadence(1);
+    desktop_cadence();
     for (int p=0;p<=1;++p) for (int a=0;a<=1;++a) rates(p,a);
     hardware_matrix(); adverse(); hid_wake(); timer_scope(); coarse_transition(); recover_passive(); short_pio_recovery(); payload_crc(); crc_learning(); crc_fuse(); noise_backoff(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
 }

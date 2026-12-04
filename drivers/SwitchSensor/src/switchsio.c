@@ -310,11 +310,12 @@ static VOID SubmitKeyboard(SIO_DEVICE *D)
     }
 }
 
-static VOID SubmitDesktop(SIO_DEVICE *D, const SIO_PAD *Pad, ULONGLONG Now)
+static BOOLEAN SubmitDesktop(SIO_DEVICE *D, const SIO_PAD *Pad, ULONGLONG Now)
 {
     ULONGLONG delta = D->LastMouseTime ? Now - D->LastMouseTime : 0;
     unsigned ms = (unsigned)(min(delta, MS_TO_100NS(32)) / 10000);
     SIO_MOUSE_REPORT report = SioPointerReport(&D->Pointer, Pad, ms);
+    BOOLEAN active = report.dx || report.dy || report.wheel || report.pan || report.buttons;
     D->LastMouseTime = Now;
     /* MOUSE_INPUT_DATA has one ButtonData field for wheel deltas. Give a
      * diagonal scroll a packet per axis and include pointer motion only once. */
@@ -326,6 +327,7 @@ static VOID SubmitDesktop(SIO_DEVICE *D, const SIO_PAD *Pad, ULONGLONG Now)
     }
     SendMouseReport(D, &report);
     SubmitKeyboard(D);
+    return active;
 }
 
 static VOID Neutral(SIO_DEVICE *D)
@@ -420,22 +422,23 @@ static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
     D->Awaiting = FALSE;
     InterlockedIncrement(&D->InputFrames);
     SampleHome(D);
-    SioObserve(&D->Cadence, &Pad, D->HomeDown, Now);
-    if (D->SentInput && SioPeriodMs(&D->Cadence, Now) == SioFastMs) {
-        D->IdleSlot = 0;
-        D->NextSend = D->SentAt + MS_TO_100NS(SioFastMs);
-    } else if (D->SentInput && !D->IdleSlot) {
-        D->IdleSlot = D->NextSend = D->SentAt + MS_TO_100NS(SioIdleMs);
-    }
     if (!D->Vhf && Now >= D->NextVhf) {
         NTSTATUS Status = StartHid(D);
         if (!NT_SUCCESS(Status)) TraceState(D, (ULONG)Status);
         D->NextVhf = Now + MS_TO_100NS(1000);
     }
+    BOOLEAN mouseActive = FALSE;
     if (D->Vhf) {
         TraceState(D, SioInput | SioAck);
-        SubmitDesktop(D, &Pad, Now);
+        mouseActive = SubmitDesktop(D, &Pad, Now);
         SubmitPad(D, &Pad);
+    }
+    SioObserve(&D->Cadence, &Pad, D->HomeDown || mouseActive, Now);
+    if (D->SentInput && SioPeriodMs(&D->Cadence, Now) == SioFastMs) {
+        D->IdleSlot = 0;
+        D->NextSend = D->SentAt + MS_TO_100NS(SioFastMs);
+    } else if (D->SentInput && !D->IdleSlot) {
+        D->IdleSlot = D->NextSend = D->SentAt + MS_TO_100NS(SioIdleMs);
     }
     if (Motion.count) {
         WdfSpinLockAcquire(D->SnapshotLock);

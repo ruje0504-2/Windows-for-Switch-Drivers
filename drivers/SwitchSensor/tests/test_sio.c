@@ -114,8 +114,10 @@ static void TestRestCadence(void)
             pad.axis[axis] += (int16_t)sign;
             SioObserve(&cadence, &pad, 0, 5100000);
             assert(SioPeriodMs(&cadence,5100000)==8 && cadence.restAxis[axis]==pad.axis[axis]);
+            assert(SioPeriodMs(&cadence,10099999)==8);
             SioObserve(&cadence, &pad, 0, 10100000);
-            assert(SioPeriodMs(&cadence,10099999)==8 && SioPeriodMs(&cadence,10100000)==20);
+            int centered = pad.axis[axis] >= -8192 && pad.axis[axis] <= 8192;
+            assert(SioPeriodMs(&cadence,10100000)==(centered ? 20u : 8u));
         }
         for (unsigned key = 0; key < 4; ++key) {
             SIO_CADENCE cadence = {0};
@@ -131,6 +133,29 @@ static void TestRestCadence(void)
         }
     }
     puts("PASS raw centers 1850/2250, four axes +/-2048, cumulative motion, exact 500 ms, buttons/D-pad/hat/Home");
+}
+
+static void TestHeldAxes(void)
+{
+    for (unsigned axis = 0; axis < 4; ++axis) for (int sign = -1; sign <= 1; sign += 2) {
+        SIO_CADENCE cadence = {0};
+        SIO_PAD pad = {.hat = SioNeutralHat};
+        SioObserve(&cadence, &pad, 0, 0);
+        assert(SioPeriodMs(&cadence,5000000)==20);
+        for (unsigned n = 0; n <= 125; ++n) {
+            uint64_t now = 5000000 + n * 80000;
+            pad.axis[axis] = (int16_t)(sign * 16384 + ((int)(n % 3) - 1) * 300);
+            SioObserve(&cadence, &pad, 0, now);
+            assert(SioPeriodMs(&cadence,now)==8);
+        }
+        pad.axis[axis] = (int16_t)(sign * 8193);
+        SioObserve(&cadence, &pad, 0, 16000000);
+        assert(SioPeriodMs(&cadence,21000000)==8);
+        pad.axis[axis] = (int16_t)(sign * 8192);
+        SioObserve(&cadence, &pad, 0, 22000000);
+        assert(SioPeriodMs(&cadence,26999999)==8 && SioPeriodMs(&cadence,27000000)==20);
+    }
+    puts("PASS P1-1 four axes held at +/-16384 with +/-300 jitter for 1 s, zero idle samples; inclusive +/-8192");
 }
 
 int main(void)
@@ -193,6 +218,7 @@ int main(void)
     bounded.used=UINT16_MAX;assert(!SioPush(&bounded,0x92) && !bounded.used);
     assert(Feed(&bounded,wire,sizeof(wire))==1);
     TestRestCadence();
+    TestHeldAxes();
     assert(SioInputReport(stream.bytes+8,stream.total-8,&pad,&motion));
     assert(motion.count == 15 && motion.accelMg[0] == 1000 &&
            motion.accelMg[1] == 1000 && motion.accelMg[2] == 500);

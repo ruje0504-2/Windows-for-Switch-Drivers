@@ -117,7 +117,7 @@ static inline int16_t SioAxis(int raw)
 }
 
 enum { SioFastMs = 8, SioIdleMs = 20, SioNeutralMs = 500, SioRxFcr = 0x87,
-       SioRestJitter = 2048, SioPointerDeadZone = 3500, SioScrollDeadZone = 5000 };
+       SioRestJitter = 2048, SioRestCenterLimit = 8192, SioPointerDeadZone = 3500, SioScrollDeadZone = 5000 };
 
 typedef struct {
     uint64_t neutralSince;  /* interrupt time in 100 ns units */
@@ -125,18 +125,20 @@ typedef struct {
     int neutral;
 } SIO_CADENCE;
 
-static inline void SioObserve(SIO_CADENCE *cadence, const SIO_PAD *pad, int home, uint64_t now)
+static inline void SioObserve(SIO_CADENCE *cadence, const SIO_PAD *pad, int homeOrMouseActive, uint64_t now)
 {
-    int neutral = !home && !pad->buttons && !pad->dpad && pad->hat == SioNeutralHat;
+    int neutral = !homeOrMouseActive && !pad->buttons && !pad->dpad && pad->hat == SioNeutralHat;
     int reanchor = !neutral || !cadence->neutral;
     for (unsigned i = 0; i < 4; ++i) {
         int delta = (int)pad->axis[i] - cadence->restAxis[i];
         if (delta < -SioRestJitter || delta > SioRestJitter) reanchor = 1;
     }
-    if (reanchor) {
-        for (unsigned i = 0; i < 4; ++i) cadence->restAxis[i] = pad->axis[i];
-        cadence->neutralSince = now;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (reanchor) cadence->restAxis[i] = pad->axis[i];
+        int anchor = cadence->restAxis[i];
+        if (anchor < -SioRestCenterLimit || anchor > SioRestCenterLimit) neutral = 0;
     }
+    if (reanchor) cadence->neutralSince = now;
     cadence->neutral = neutral;
 }
 
