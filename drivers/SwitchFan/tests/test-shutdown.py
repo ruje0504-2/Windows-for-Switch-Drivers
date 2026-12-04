@@ -83,6 +83,7 @@ typedef struct {
     WDFTIMER Timer, EmcTimer;
     WDFDPC EmcDpc;
     WDFWORKITEM EmcWorkItem;
+    struct { WDFWORKITEM Work; } GpuEvt;
     WDFWAITLOCK EmcLock;
     volatile UCHAR *Pwm;
     unsigned TimerLock;

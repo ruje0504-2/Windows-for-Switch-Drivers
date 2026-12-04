@@ -334,6 +334,7 @@ static void SwFanQueueEmc(PSWFAN_DEVICE d) { (void)d; ++refreshes; }
 static ULONG policySignals;
 static void SwFanGpuEvtSignal(PSWFAN_DEVICE d, ULONG reason)
 { (void)d; assert(!pmic_locked); reasons |= reason; if (reason==TG_GPU_EVT_POLICY) ++policySignals; }
+#define SwFanGpuEvtPost SwFanGpuEvtSignal
 static void SwFanGpuEvtHud(PSWFAN_DEVICE d, BOOLEAN query) { (void)d; (void)query; }
 #define SWFAN_GPU_ACK_NOTIFY(d) ((void)(d), ++acknowledgments)
 #include "../src/t214/clock.h"

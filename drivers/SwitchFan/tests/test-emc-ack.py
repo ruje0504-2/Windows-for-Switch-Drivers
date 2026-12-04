@@ -30,7 +30,7 @@ static void SwFanPmicLock(Device *p){assert(p==&d&&!lock);lock=1;}
 static void SwFanPmicUnlock(Device *p){assert(p==&d&&lock);lock=0;}
 static int SwFanGpuConsumerLive(Device *p,ULONGLONG t,ULONGLONG w)
 { assert(p==&d&&lock&&t==now&&w==30000000);return 1; }
-static void SwFanGpuEvtSignal(Device *p,unsigned why)
+static void SwFanGpuEvtPost(Device *p,unsigned why)
 { assert(p==&d&&!lock&&why==TG_GPU_EVT_EMC_VOTE);++signals;}
 static NTSTATUS SwFanGpuApplyReleased(Device *p)
 { assert(lock);return tg_emc_gpu_ack(&p->EmcGpuVote,p->EmcGpuVote.request,740000,1)?0:-1; }

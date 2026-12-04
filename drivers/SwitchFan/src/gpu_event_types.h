@@ -4,6 +4,8 @@
 #define SWFAN_GPU_WAIT_LIMIT 4
 typedef struct {
     WDFQUEUE Queue;
+    WDFWORKITEM Work;
+    ULONG DeferredReasons;
     WDFSPINLOCK Lock;
     ULONG Seq, Reasons, Epoch, TelemetryMs;
     BOOLEAN Enabled, Accepting, TempValid, ConsumerLive;

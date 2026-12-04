@@ -489,7 +489,7 @@ static NTSTATUS SwFanEmcStopLoad(PSWFAN_DEVICE Dev)
         if (!requested) rail=STATUS_INVALID_DEVICE_STATE;
         else if (Dev->EmcGpuVote.released) rail=SwFanGpuApplyReleased(Dev);
         SwFanPmicUnlock(Dev);
-        if (requested) SwFanGpuEvtSignal(Dev, TG_GPU_EVT_EMC_VOTE);
+        if (requested) SwFanGpuEvtPost(Dev, TG_GPU_EVT_EMC_VOTE);
         /* Zero is the memory requirement at this confirmed clock, not a
          * fabricated GPU completion. A live GPU consumes the pending vote. */
         if (NT_SUCCESS(rail)) e->Control.gpu_floor_mv=0;
@@ -616,7 +616,7 @@ static int SwEmcGpuFloor(PSWFAN_DEVICE Dev, ULONG Uv, BOOLEAN MemoryDownComplete
     }
     word = Dev->EmcGpuVote.request;
     SwFanPmicUnlock(Dev);
-    SwFanGpuEvtSignal(Dev, TG_GPU_EVT_EMC_VOTE);
+    SwFanGpuEvtPost(Dev, TG_GPU_EVT_EMC_VOTE);
     for (;;) {
         BOOLEAN complete;
         NTSTATUS status = STATUS_SUCCESS;
@@ -638,7 +638,7 @@ static int SwEmcGpuFloor(PSWFAN_DEVICE Dev, ULONG Uv, BOOLEAN MemoryDownComplete
          * to change the rail, recalibrate NAPLL and acknowledge the vote. */
         delay.QuadPart = -(LONGLONG)slice;
         if (KeWaitForSingleObject(&Dev->EmcGpuAckEvent, Executive, KernelMode, FALSE, &delay) == STATUS_TIMEOUT)
-            SwFanGpuEvtSignal(Dev, TG_GPU_EVT_EMC_VOTE);
+            SwFanGpuEvtPost(Dev, TG_GPU_EVT_EMC_VOTE);
     }
 }
 
@@ -748,7 +748,7 @@ static VOID SwFanEmcPoll(PSWFAN_DEVICE Dev, WDFDEVICE Device)
                     BOOLEAN requested = tg_emc_gpu_request(&Dev->EmcGpuVote,0u,TRUE);
                     if (Dev->EmcGpuVote.released) rel=SwFanGpuApplyReleased(Dev);
                     SwFanPmicUnlock(Dev);
-                    if (requested) SwFanGpuEvtSignal(Dev, TG_GPU_EVT_EMC_VOTE);
+                    if (requested) SwFanGpuEvtPost(Dev, TG_GPU_EVT_EMC_VOTE);
                     if (requested && NT_SUCCESS(rel)) e->FloorsInitialized=TRUE;
                     else error=SwEmcIo;
                 } else if (e->Control.ready) {
@@ -793,7 +793,7 @@ static VOID SwFanEmcPoll(PSWFAN_DEVICE Dev, WDFDEVICE Device)
     SwFanCpuUnlock(Dev);
     /* There is no EMC_KHZ bit in v1. RESYNC makes even fixed GPU clients
      * pull QUERY_EMC_KHZ; unchanged telemetry never reawakens them. */
-    if (oldKhz != newKhz) SwFanGpuEvtSignal(Dev,TG_GPU_EVT_EMC_VOTE | TG_GPU_EVT_RESYNC);
+    if (oldKhz != newKhz) SwFanGpuEvtPost(Dev,TG_GPU_EVT_EMC_VOTE | TG_GPU_EVT_RESYNC);
     if (!(status.Flags & SWFAN_EMC_ACTMON_VALID)) e->StepDue = 0;
     if (!eligible) {
         e->StepDue = e->InitDue = 0;

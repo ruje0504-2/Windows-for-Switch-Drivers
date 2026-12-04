@@ -140,6 +140,12 @@ static VOID SwFanGpuEvtSignal(PSWFAN_DEVICE d, ULONG reason)
     SWFAN_GPU_DELIVERY batch = {0};
     if (!e->Enabled || !d->IsLite) return;
     WdfSpinLockAcquire(e->Lock);
+    reason |= e->DeferredReasons;
+    e->DeferredReasons = 0;
+    if (!reason) {
+        WdfSpinLockRelease(e->Lock);
+        return;
+    }
     if (e->TelemetryMs && KeQueryInterruptTime() - e->HudLastQueryTime > 50000000ULL) {
         e->TelemetryMs = 0;
         reason |= TG_GPU_EVT_TELEMETRY;
@@ -182,6 +188,28 @@ static VOID SwFanGpuEvtSignal(PSWFAN_DEVICE d, ULONG reason)
     }
     WdfSpinLockRelease(e->Lock);
     SwFanGpuEvtComplete(d,&batch);
+}
+
+/* The independent passive worker can deliver a floor while the EMC worker
+ * holds EmcLock waiting for its ACK. Completion never calls the consumer
+ * inline on a thread that owns SensorLock, CpuLock, PmicLock or EmcLock. */
+static VOID SwFanGpuEvtWorkItem(WDFWORKITEM work)
+{
+    PSWFAN_DEVICE d = SwFanGetDevice((WDFDEVICE)WdfWorkItemGetParentObject(work));
+    SwFanGpuEvtSignal(d,0);
+}
+
+static VOID SwFanGpuEvtPost(PSWFAN_DEVICE d, ULONG reason)
+{
+    SWFAN_GPU_EVT *e = &d->GpuEvt;
+    if (!d->IsLite || !e->Enabled) return;
+    WdfSpinLockAcquire(e->Lock);
+    if (e->Accepting && !(reason == TG_GPU_EVT_EMC_VOTE &&
+        e->VoteWord == ReadULongNoFence((volatile ULONG *)&d->EmcGpuVote.request))) {
+        e->DeferredReasons |= reason;
+        WdfWorkItemEnqueue(e->Work);
+    }
+    WdfSpinLockRelease(e->Lock);
 }
 
 static VOID SwFanGpuEvtWait(PSWFAN_DEVICE d, WDFREQUEST r, size_t inLen, size_t outLen)
@@ -273,15 +301,15 @@ static VOID SwFanGpuEvtWait(PSWFAN_DEVICE d, WDFREQUEST r, size_t inLen, size_t 
 /* Called by the temperature publisher under CpuLock. The event leaf
  * never acquires a sensor, CPU or PMIC lock. Re-evaluating the same sample
  * cannot advance Seq. Stale samples cannot satisfy a temperature window. */
-static VOID SwFanGpuEvtTemperature(PSWFAN_DEVICE d)
+static BOOLEAN SwFanGpuEvtTemperature(PSWFAN_DEVICE d)
 {
     SWFAN_GPU_EVT *e = &d->GpuEvt;
-    if (!d->IsLite) return;
+    if (!d->IsLite) return FALSE;
     WdfSpinLockAcquire(e->Lock);
     BOOLEAN changed = e->TempValid != d->TempValid;
     if (e->TempSeq == d->TempSeq && !changed) {
         WdfSpinLockRelease(e->Lock);
-        return;
+        return FALSE;
     }
     e->LevelReported = FALSE;
     e->TempC = (int32_t)d->LastTemp;
@@ -294,8 +322,14 @@ static VOID SwFanGpuEvtTemperature(PSWFAN_DEVICE d)
         if (e->Slots[i].Request) notify = SwFanGpuEvtOutside(e,e->Slots[i].Lo,e->Slots[i].Hi,now);
     }
     WdfSpinLockRelease(e->Lock);
-    if (changed) SwFanQueueEmc(d);
-    if (notify) SwFanGpuEvtSignal(d,TG_GPU_EVT_THERMAL);
+    return notify;
+}
+
+/* Called after the CPU and sensor publications are unlocked. */
+static VOID SwFanGpuEvtThermalChanged(PSWFAN_DEVICE d)
+{
+    SwFanQueueEmc(d);
+    SwFanGpuEvtPost(d,TG_GPU_EVT_THERMAL);
 }
 
 static VOID SwFanGpuEvtHud(PSWFAN_DEVICE d, BOOLEAN query)

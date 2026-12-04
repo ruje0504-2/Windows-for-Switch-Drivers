@@ -88,7 +88,7 @@ static BOOLEAN SwFanPublishGpuPolicy(PSWFAN_DEVICE Dev, ULONG Mode, ULONG Minimu
     Dev->PolicySeq = Seq;
     (VOID)InterlockedExchange(&Dev->GpuDvfsPolicy,
         (LONG)TG_GPU_DVFS_POLICY_PACK(Mode, Minimum, Maximum, Seq));
-    SwFanGpuEvtSignal(Dev, TG_GPU_EVT_POLICY);
+    SwFanGpuEvtPost(Dev, TG_GPU_EVT_POLICY);
     return TRUE;
 }
 
@@ -103,7 +103,7 @@ static NTSTATUS SwFanDvfsFailureLocked(PSWFAN_DEVICE Dev, NTSTATUS Cause)
     Dev->CpuThrottled = TRUE;
     Dev->PowerMode = SwFanPowerModeDefaultFixed;
     if (!SwFanPublishGpuPolicy(Dev, 0, 460800u, 460800u) && firstFault)
-        SwFanGpuEvtSignal(Dev,TG_GPU_EVT_POLICY);
+        SwFanGpuEvtPost(Dev,TG_GPU_EVT_POLICY);
     SwFanQueueEmc(Dev);
     SwFanTrace(L"CpuLastError", (ULONG)Dev->Dfll.LastStatus);
     return Dev->Dfll.LastStatus;

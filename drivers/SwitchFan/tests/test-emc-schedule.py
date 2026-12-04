@@ -33,7 +33,7 @@ static void WdfTimerStop(void *p,int wait){assert(p&&spin&&!wait);due=0;stopped=
 #define TG_GPU_EVT_RESYNC 0x80000000u
 #define TG_GPU_EVT_EMC_VOTE 2u
 static unsigned clockSignals;
-static void SwFanGpuEvtSignal(D *d,unsigned r){assert(d && !cpu && !event && !spin && r==(TG_GPU_EVT_RESYNC|2u));++clockSignals;}
+static void SwFanGpuEvtPost(D *d,unsigned r){assert(d && !cpu && !event && !spin && r==(TG_GPU_EVT_RESYNC|2u));++clockSignals;}
 static void publish(D *Dev, SWFAN_EMC_STATUS status,ULONGLONG sample,BOOLEAN initAllowed){
     SWFAN_EMC *e=&Dev->Emc;ULONGLONG now;
 '''

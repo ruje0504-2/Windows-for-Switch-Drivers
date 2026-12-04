@@ -268,6 +268,9 @@ static NTSTATUS SwFanSampleTemp(PSWFAN_DEVICE Dev, PULONG OutTemp)
     ULONG Temp;
     NTSTATUS Status;
     BOOLEAN urgent = FALSE;
+#ifdef SWITCH_LITE_GPU
+    BOOLEAN thermalNotify = FALSE;
+#endif
 
     if (Dev->Stopping || Dev->Sensor == NULL) {
         return STATUS_DEVICE_NOT_READY;
@@ -300,7 +303,7 @@ static NTSTATUS SwFanSampleTemp(PSWFAN_DEVICE Dev, PULONG OutTemp)
             Status = STATUS_DEVICE_NOT_READY;
         }
 #ifdef SWITCH_LITE_GPU
-        SwFanGpuEvtTemperature(Dev);
+        thermalNotify = SwFanGpuEvtTemperature(Dev);
 #endif
         SwFanCpuUnlock(Dev);
     } else if (!Dev->Stopping) {
@@ -308,12 +311,15 @@ static NTSTATUS SwFanSampleTemp(PSWFAN_DEVICE Dev, PULONG OutTemp)
         Dev->TempValid = FALSE;
         ++Dev->TempSeq;
 #ifdef SWITCH_LITE_GPU
-        SwFanGpuEvtTemperature(Dev);
+        thermalNotify = SwFanGpuEvtTemperature(Dev);
 #endif
         SwFanCpuUnlock(Dev);
         urgent = TRUE;
     }
     SwFanSensorUnlock(Dev);
+#ifdef SWITCH_LITE_GPU
+    if (thermalNotify) SwFanGpuEvtThermalChanged(Dev);
+#endif
     if (urgent) SwFanKickThermal(Dev);
     if (NT_SUCCESS(Status) && OutTemp != NULL) {
         *OutTemp = Temp;
@@ -368,6 +374,9 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
     NTSTATUS Status, ClockStatus = STATUS_SUCCESS;
     BOOLEAN ScreenOff, ClockRestored;
     BOOLEAN kicked, busy, coolAllowed;
+#ifdef SWITCH_LITE_GPU
+    BOOLEAN thermalNotify = FALSE;
+#endif
     KIRQL irql;
     KeAcquireSpinLock(&Dev->TimerLock, &irql);
     kicked = Dev->SamplePending;
@@ -430,7 +439,7 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
 #endif
         }
 #ifdef SWITCH_LITE_GPU
-        SwFanGpuEvtTemperature(Dev);
+        thermalNotify = SwFanGpuEvtTemperature(Dev);
 #endif
         SwFanCpuUnlock(Dev);
         SwFanSensorUnlock(Dev);
@@ -455,7 +464,7 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
         Dev->TempValid = FALSE;
         ++Dev->TempSeq;
 #ifdef SWITCH_LITE_GPU
-        SwFanGpuEvtTemperature(Dev);
+        thermalNotify = SwFanGpuEvtTemperature(Dev);
 #endif
         SwFanCpuUnlock(Dev);
         SwFanSensorUnlock(Dev);
@@ -478,6 +487,9 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
             SwCpuTemperature(Dev, 0, FALSE);
         }
     }
+#ifdef SWITCH_LITE_GPU
+    if (thermalNotify) SwFanGpuEvtThermalChanged(Dev);
+#endif
     if (Status != Dev->LastSensorError) {
         Dev->LastSensorError = Status;
         SwFanTrace(L"LastSensorError", (ULONG)Status);
@@ -702,9 +714,12 @@ NTSTATUS SwFanEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     Dev->TempValid = FALSE;
     ++Dev->TempSeq;
 #ifdef SWITCH_LITE_GPU
-    SwFanGpuEvtTemperature(Dev);
+    BOOLEAN thermalNotify = SwFanGpuEvtTemperature(Dev);
 #endif
     SwFanCpuUnlock(Dev);
+#ifdef SWITCH_LITE_GPU
+    if (thermalNotify) SwFanGpuEvtThermalChanged(Dev);
+#endif
     Dev->FanProfileFlags = 0;
     Dev->FanFilter.initialized = 0;
     /* Cooling resumes before the passive timer can restore CPU overclock. */
@@ -1119,6 +1134,7 @@ NTSTATUS SwFanEvtSuspend(WDFDEVICE Device)
     EmcStatus = Dev->Emc.StopStatus;
     WdfWaitLockRelease(Dev->EmcLock);
     SwFanGpuEvtSignal(Dev, TG_GPU_EVT_PROVIDER_DOWN);
+    if (Dev->GpuEvt.Work) WdfWorkItemFlush(Dev->GpuEvt.Work);
     KeAcquireSpinLock(&Dev->TimerLock, &irql);
     Dev->Stopping = TRUE;
     KeReleaseSpinLock(&Dev->TimerLock, irql);
@@ -1358,6 +1374,10 @@ NTSTATUS SwFanEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
     Attributes.ParentObject = Device;
     Status = WdfSpinLockCreate(&Attributes, &dev->GpuEvt.Lock);
+    if (!NT_SUCCESS(Status)) return Status;
+    WDF_WORKITEM_CONFIG_INIT(&work,SwFanGpuEvtWorkItem);
+    work.AutomaticSerialization = FALSE;
+    Status = WdfWorkItemCreate(&work,&Attributes,&dev->GpuEvt.Work);
     if (!NT_SUCCESS(Status)) return Status;
     WDF_IO_QUEUE_CONFIG_INIT(&QueueConfig, WdfIoQueueDispatchManual);
     QueueConfig.PowerManaged = WdfFalse;

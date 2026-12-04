@@ -7,7 +7,9 @@ vote = re.compile(r'\btg_emc_gpu_request\s*\(')
 count = 0
 for name, body in texts.items():
     for match in vote.finditer(body):
-        end = body.index('SwFanGpuEvtSignal(', match.end())
+        delivery = re.search(r'SwFanGpuEvt(?:Signal|Post)\(',body[match.end():])
+        assert delivery, name
+        end = match.end() + delivery.start()
         between = body[match.end():end]
         assert '\n}' not in between and 'SwFanPmicUnlock(' in between, name
         assert 'TG_GPU_EVT_EMC_VOTE' in body[end:end+80], name
@@ -35,3 +37,8 @@ assert 'idle.Enabled = WdfFalse' in texts['switchfan.c'] and 'IdleDoNotAllowUser
 assert 'SwFanGpuInstanceEpoch()' in texts['switchfan.c'] and 'ExUuidCreate' in texts['switchfan.c']
 assert re.search(r'SwFanCpuUnlock\(Dev\);[^}]*oldKhz != newKhz[^;]*TG_GPU_EVT_RESYNC',texts['emc_windows.h'],re.S)
 print('PASS leaf lock, S0 policy, instance epoch, ABI reset before UP and changed EMC rate publication')
+
+assert 'SwFanGpuEvtSignal(' not in texts['emc_windows.h']
+assert 'SwFanGpuEvtSignal(' not in policy
+thermal = texts['gpu_event.h'].split('static BOOLEAN SwFanGpuEvtTemperature(')[1].split('\n}')[0]
+assert 'SwFanGpuEvtSignal(' not in thermal and 'return notify;' in thermal

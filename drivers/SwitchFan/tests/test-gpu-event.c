@@ -11,7 +11,7 @@ typedef uint64_t ULONGLONG;
 typedef uintptr_t ULONG_PTR;
 typedef int32_t LONG, NTSTATUS;
 typedef bool BOOLEAN;
-typedef void VOID, *PVOID;
+typedef void VOID, *PVOID, *WDFWORKITEM, *WDFDEVICE;
 typedef struct mock_request {
     struct tg_gpu_platform_event p;
     unsigned char extra[32];
@@ -45,7 +45,10 @@ typedef struct {
     volatile LONG GpuDvfsPolicy;
     struct tg_emc_gpu_vote EmcGpuVote;
 } SWFAN_DEVICE, *PSWFAN_DEVICE;
-static _Thread_local int locked;
+static _Thread_local int locked, outerHeld;
+static int queued;
+static void WdfWorkItemEnqueue(WDFWORKITEM w){assert(w && locked);queued=1;}
+#define WdfWorkItemGetParentObject(w) (w)
 static uint64_t now=123;
 static ULONGLONG KeQueryInterruptTime(void) { return now; }
 static void WdfSpinLockAcquire(WDFSPINLOCK lock) { assert(!locked); pthread_mutex_lock(lock); ++locked; }
@@ -103,8 +106,13 @@ static int WdfIoQueueRetrieveFoundRequest(WDFQUEUE q,WDFREQUEST tag,WDFREQUEST *
     pthread_mutex_unlock(&q->framework);return s;
 }
 static void WdfObjectDereference(WDFREQUEST tag){assert(tag->refs>0);--tag->refs;}
+static void (*completionHook)(WDFREQUEST);
 static void WdfRequestCompleteWithInformation(WDFREQUEST r,int s,size_t n)
-{ assert(!locked && r->completions++==0); r->status=s; r->bytes=n; }
+{
+    assert(!locked && !outerHeld && r->completions++==0);
+    r->status=s;r->bytes=n;
+    if(completionHook) completionHook(r);
+}
 #define WdfRequestComplete(r,s) WdfRequestCompleteWithInformation(r,s,0)
 static void SwFanCheckGpuLiveness(PSWFAN_DEVICE d) { (void)d; assert(!locked); }
 static void SwFanQueueEmc(PSWFAN_DEVICE d) { (void)d; assert(!locked); }
@@ -113,12 +121,26 @@ static void SwFanQueueEmc(PSWFAN_DEVICE d) { (void)d; assert(!locked); }
 static void sample(SWFAN_DEVICE *d,BOOLEAN valid,ULONG temp)
 {
     ++d->TempSeq; d->TempValid=valid; d->LastTemp=temp; d->TempSampleTime=now;
-    SwFanGpuEvtTemperature(d);
+    outerHeld=1;
+    bool notify=SwFanGpuEvtTemperature(d);
+    outerHeld=0;
+    if(notify) SwFanGpuEvtThermalChanged(d);
+    if(queued){queued=0;SwFanGpuEvtWorkItem(d);}
 }
 static struct mock_request request(const SWFAN_DEVICE *d)
 {
     return (struct mock_request){ .p={.size=48,.abi=TG_GPU_EVENT_ABI,.epoch=d->GpuEvt.Epoch,
         .seq=d->GpuEvt.Seq,.temp_lo_c=INT32_MIN,.temp_hi_c=INT32_MAX} };
+}
+static SWFAN_DEVICE *callbackDevice;
+static struct mock_request nested;
+static void rearm_inline(WDFREQUEST delivered)
+{
+    assert(!locked && !outerHeld && delivered->bytes==48);
+    completionHook=NULL;
+    nested=request(callbackDevice);
+    SwFanGpuEvtWait(callbackDevice,&nested,48,48);
+    assert(!nested.completions && callbackDevice->GpuEvt.Parked==1);
 }
 static void *signal_thread(void *p) { SwFanGpuEvtSignal(p,TG_GPU_EVT_POLICY); return NULL; }
 static void cancel_request(SWFAN_DEVICE *d,WDFREQUEST r)
@@ -175,7 +197,7 @@ int main(void)
     pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
     struct mock_queue q={.framework=PTHREAD_MUTEX_INITIALIZER};
     SWFAN_DEVICE d={.IsLite=true,.CpuConfigured=true,.GpuEvt={.Queue=&q,.Lock=&lock,.Enabled=true}};
-    q.device=&d;
+    q.device=&d; d.GpuEvt.Work=&d;
     struct mock_request r=request(&d);
     r.mode=1; SwFanGpuEvtWait(&d,&r,0,0);
     assert(r.status==STATUS_ACCESS_DENIED && !d.GpuEvt.Parked && !d.GpuEvt.Seq && !d.GpuEvt.LastDeliverTime);
@@ -231,6 +253,11 @@ int main(void)
     r=request(&d); SwFanGpuEvtWait(&d,&r,48,48); now+=50000000;
     SwFanGpuEvtHud(&d,false); assert(!r.completions); ++now; SwFanGpuEvtHud(&d,false);
     assert(r.bytes==48 && !r.p.telemetry_ms && r.p.reasons==TG_GPU_EVT_TELEMETRY);
+    r=request(&d);SwFanGpuEvtWait(&d,&r,48,48);
+    outerHeld=1; SwFanGpuEvtPost(&d,TG_GPU_EVT_POLICY);assert(queued && !r.completions);
+    callbackDevice=&d;completionHook=rearm_inline;
+    outerHeld=0;queued=0;SwFanGpuEvtWorkItem(&d);assert(r.completions==1 && (r.p.reasons&TG_GPU_EVT_POLICY));
+    cancel_request(&d,&nested);assert(!d.GpuEvt.Parked);
     d.GpuEvt.Seq=UINT32_MAX;
     for(unsigned i=0;i<128;++i) {
         pthread_t t;
