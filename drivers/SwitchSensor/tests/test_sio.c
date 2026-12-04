@@ -157,11 +157,25 @@ int main(void)
     bounded.used=UINT16_MAX;assert(!SioPush(&bounded,0x92) && !bounded.used);
     assert(Feed(&bounded,wire,sizeof(wire))==1);
     SIO_PAD idle={.hat=SioNeutralHat};
-    assert(SioPollInterval(&idle,0,0,500)==40 && SioPollInterval(&idle,0,1,900)==8);
-    assert(SioPollInterval(&idle,1,0,900)==8 && SioPollInterval(&idle,0,0,499)==8);
-    idle.axis[3]=1; assert(SioPollInterval(&idle,0,0,0)==8);
-    assert(SioPollInterval(&idle,0,0,900)==40);
-    idle.axis[3]=-3501; assert(SioPollInterval(&idle,0,0,900)==8);
+    SIO_CADENCE cadence = {0};
+    SioObserve(&cadence,&idle,0,0);
+    assert(SioPeriodMs(&cadence,4999999)==8 && SioPeriodMs(&cadence,5000000)==20);
+    idle.axis[0] = -3500; idle.axis[3] = 5000;
+    SioObserve(&cadence,&idle,0,5010000);
+    assert(SioPeriodMs(&cadence,5010000)==20);
+    for(unsigned i=0;i<4;++i) {
+        int limit = i<2 ? 3500 : 5000;
+        for(int sign=-1;sign<=1;sign+=2) {
+            idle.axis[i]=(int16_t)(sign*(limit+1));
+            SioObserve(&cadence,&idle,0,5100000);
+            assert(SioPeriodMs(&cadence,99999999)==8);
+            idle.axis[i]=0;
+            SioObserve(&cadence,&idle,0,5200000);
+            assert(SioPeriodMs(&cadence,10199999)==8 && SioPeriodMs(&cadence,10200000)==20);
+        }
+    }
+    SioObserve(&cadence,&idle,1,10500000);
+    assert(SioPeriodMs(&cadence,20000000)==8);
     assert(SioInputReport(stream.bytes+8,stream.total-8,&pad,&motion));
     assert(motion.count == 15 && motion.accelMg[0] == 1000 &&
            motion.accelMg[1] == 1000 && motion.accelMg[2] == 500);

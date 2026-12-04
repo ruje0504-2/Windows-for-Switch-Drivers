@@ -6,6 +6,11 @@
 /* SIO UART only. Read through the existing SwitchSensor device handle. */
 #define IOCTL_SWSIO_GET_RX_STATS CTL_CODE(FILE_DEVICE_UNKNOWN,0x821,METHOD_BUFFERED,FILE_READ_ACCESS)
 typedef struct { ULONG Version, HandledInterrupts, RxLostBatches; } SWSIO_RX_STATS;
+#define IOCTL_SWSIO_GET_TIMING_STATS CTL_CODE(FILE_DEVICE_UNKNOWN,0x822,METHOD_BUFFERED,FILE_READ_ACCESS)
+typedef struct {
+    ULONG Version, PassiveEnabled, FastRequests, IdleRequests;
+    ULONG InputFrames, PassiveWindows, WindowTimeouts, CoarseFills;
+} SWSIO_TIMING_STATS;
 #define SENS_ALS_VALID    1u
 #define SENS_IMU_VALID    2u
 

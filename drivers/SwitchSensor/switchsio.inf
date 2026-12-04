@@ -4,7 +4,7 @@ Class=HIDClass
 ClassGuid={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider=%Provider%
 CatalogFile=switchsio.cat
-DriverVer=12/04/2026,0.2.6.0
+DriverVer=12/04/2026,0.2.7.0
 PnpLockdown=1
 
 [Manufacturer]
@@ -20,6 +20,7 @@ CopyFiles=DriverFiles
 AddReg=Hardware
 
 [Hardware]
+HKR,,PassiveRx,0x00010003,1
 HKR,,LowerFilters,0x00010000,"vhf"
 HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
 

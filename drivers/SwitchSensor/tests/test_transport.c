@@ -1,0 +1,510 @@
+/* Host-only WDK shim. device.inc and driver.inc come directly from switchsio.c. */
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "sio_protocol.h"
+
+typedef void VOID, *PVOID, *WDFDEVICE, *WDFINTERRUPT, *WDFOBJECT, *WDFIOTARGET;
+typedef void *VHFHANDLE, *WDFSPINLOCK, *HANDLE;
+typedef uint8_t UCHAR, *PUCHAR, BOOLEAN;
+typedef short SHORT;
+typedef unsigned short USHORT;
+typedef uint32_t ULONG;
+typedef int32_t LONG, NTSTATUS;
+typedef int64_t LONGLONG;
+typedef uint64_t ULONGLONG;
+typedef int WDF_POWER_DEVICE_STATE, KIRQL, OBJECT_ATTRIBUTES;
+typedef pthread_mutex_t KSPIN_LOCK;
+typedef atomic_int KEVENT;
+typedef struct { uint64_t due; } *PEX_TIMER;
+typedef struct { unsigned Flags, Samples; int AccelX, AccelY, AccelZ; } SWSENS_STATUS;
+typedef struct { UCHAR *reportBuffer; unsigned reportBufferLen, reportId; } HID_XFER_PACKET;
+enum { FALSE, TRUE, STATUS_SUCCESS=0, STATUS_WAIT_0=0, STATUS_WAIT_1, STATUS_WAIT_2,
+       STATUS_DEVICE_BUSY=-1, STATUS_INSUFFICIENT_RESOURCES=-2, STATUS_INVALID_BUFFER_SIZE=-3,
+       WaitAny=0, KernelMode=0, Executive=0, IO_NO_INCREMENT=0, SENS_IMU_VALID=2,
+       OBJ_KERNEL_HANDLE=1, SYNCHRONIZE=2, EX_TIMER_HIGH_RESOLUTION=4 };
+#define min(a,b) ((a)<(b)?(a):(b))
+#define C_ASSERT(c) _Static_assert(c,#c)
+#define UNREFERENCED_PARAMETER(x) (void)(x)
+#define RtlCopyMemory memcpy
+#define RtlEqualMemory(a,b,n) (!memcmp(a,b,n))
+#define NT_SUCCESS(status) ((status)>=0)
+#define SioDevice(ptr) ((SIO_DEVICE *)(ptr))
+#define WdfInterruptGetDevice(ptr) (ptr)
+#define InterlockedIncrement(p) __atomic_add_fetch(p,1,__ATOMIC_SEQ_CST)
+#define InterlockedExchange(p,v) __atomic_exchange_n(p,v,__ATOMIC_SEQ_CST)
+#define InitializeObjectAttributes(a,n,flags,root,sd) ((void)(*(a)=(flags)))
+#include "device.inc"
+
+enum { WireBytes=201, MaxTx=512, CharTicks=100 }; /* 100 ns units, 1 Mbaud 8N1 */
+typedef struct {
+    SIO_DEVICE d;
+    pthread_mutex_t irq, gate;
+    pthread_cond_t changed;
+    pthread_t thread;
+    uint64_t now, stopAt, nextChar, lastChar, late, timerFloor, activityAt, releaseAt;
+    uint64_t inputAt[MaxTx], initAt[MaxTx], spinTicks;
+    unsigned inputs, inits, versions, irqCount, dpcs, waits, expiries, blocked, maxFifo;
+    unsigned txUsed, length, offset, fifoDepth, fifoCount, head, rtsAt, mtu;
+    unsigned pendingDpc, overruns, complete, liveTimer, failTimer, failThread;
+    unsigned replyDelay, stopInWait, atWait, joined;
+    unsigned readOnlyHome, failSubmit, inlineCredit, count, txBusy, maxReplies;
+    int ignoreRts, corrupt, sendReplies, passive, power, ier, lcr, fcr, mcr, error;
+    uint8_t tx[8], wire[216], fifo[32], reports[128][12];
+} MODEL;
+static MODEL m;
+static _Thread_local int irql;
+static BOOLEAN Receive(WDFINTERRUPT, ULONG);
+static VOID NotifyRx(WDFINTERRUPT, WDFOBJECT);
+static VOID ReadReady(PVOID);
+static void dispatch(void);
+static void advance(void);
+
+static void KeAcquireSpinLock(KSPIN_LOCK *lock,KIRQL *old)
+{
+    assert(irql<=2); *old=irql; pthread_mutex_lock(lock); irql=2;
+}
+static void KeReleaseSpinLock(KSPIN_LOCK *lock,KIRQL old)
+{
+    irql=old; pthread_mutex_unlock(lock);
+}
+static void WdfInterruptAcquireLock(void *p)
+{
+    assert(p==&m.d && !irql); pthread_mutex_lock(&m.irq); irql=3;
+}
+static void WdfInterruptReleaseLock(void *p)
+{
+    assert(p==&m.d && irql==3); irql=0; pthread_mutex_unlock(&m.irq);
+}
+static void WdfSpinLockAcquire(void *p) { assert(p && !irql); irql=2; }
+static void WdfSpinLockRelease(void *p) { assert(p && irql==2); irql=0; }
+static int KeReadStateEvent(KEVENT *e) { assert(irql<=2); return atomic_load(e); }
+static void KeClearEvent(KEVENT *e) { assert(irql<=2); atomic_store(e,0); }
+static void KeSetEvent(KEVENT *e,int inc,int wait)
+{
+    assert(irql<=2 && !inc && !wait);
+    pthread_mutex_lock(&m.gate); atomic_store(e,1); pthread_cond_broadcast(&m.changed);
+    pthread_mutex_unlock(&m.gate);
+}
+static int WdfInterruptQueueDpcForIsr(void *p)
+{
+    assert(p && irql==3); m.pendingDpc=1; return 1;
+}
+static uint64_t KeQueryInterruptTimePrecise(uint64_t *counter)
+{
+    assert(!irql); *counter=m.now; return m.now;
+}
+static PEX_TIMER ExAllocateTimer(void *cb,void *ctx,unsigned flags)
+{
+    assert(!irql && !cb && !ctx && flags==EX_TIMER_HIGH_RESOLUTION);
+    if (m.failTimer) return NULL;
+    assert(!m.liveTimer++); return calloc(1,sizeof(*m.d.Timer));
+}
+static void ExSetTimer(PEX_TIMER timer,int64_t due,int period,void *params)
+{
+    assert(!irql && timer && due<0 && !period && !params);
+    uint64_t delay=(uint64_t)-due;
+    timer->due=m.now+(delay<m.timerFloor?m.timerFloor:delay);
+    if (!m.ier && m.late) { timer->due+=m.late; m.late=0; }
+    ++m.waits;
+}
+static void ExDeleteTimer(PEX_TIMER timer,int cancel,int wait,void *params)
+{
+    assert(!irql && m.liveTimer && cancel && wait && !params);
+    assert(m.joined || m.failThread); --m.liveTimer; free(timer);
+}
+static int KeWaitForMultipleObjects(unsigned count,void **objects,int type,int reason,int mode,
+                                    int alert,void *timeout,void *blocks)
+{
+    assert(!irql && (count==2 || count==3) && !type && !reason && !mode && !alert && !timeout && !blocks);
+    assert(objects[0]==&m.d.StopEvent && objects[1]==m.d.Timer);
+    if ((m.stopInWait==1 && !m.ier) ||
+        (m.stopInWait==2 && m.d.FirstBurst) ||
+        (m.stopInWait==3 && !m.d.PassiveEnabled && m.d.Awaiting)) {
+        pthread_mutex_lock(&m.gate);
+        m.atWait=1; pthread_cond_broadcast(&m.changed);
+        while (!atomic_load(&m.d.StopEvent)) pthread_cond_wait(&m.changed,&m.gate);
+        pthread_mutex_unlock(&m.gate);
+        return STATUS_WAIT_0;
+    }
+    for (;;) {
+        advance();
+        if (atomic_load(&m.d.StopEvent)) return STATUS_WAIT_0;
+        if (m.now>=m.d.Timer->due) { ++m.expiries; return STATUS_WAIT_1; }
+        if (count==3 && atomic_exchange(&m.d.WorkReady,0)) return STATUS_WAIT_2;
+        m.now=min(m.now+CharTicks,m.d.Timer->due);
+    }
+}
+static void PsTerminateSystemThread(int status) { assert(!irql && !status); }
+typedef void (*START)(void *);
+static START entry;
+static void *start_thread(void *p) { entry(p); return NULL; }
+static int PsCreateSystemThread(HANDLE *h,unsigned access,OBJECT_ATTRIBUTES *attr,void *process,
+                                void *client,START run,void *p)
+{
+    assert(!irql && access==SYNCHRONIZE && *attr==OBJ_KERNEL_HANDLE && !process && !client);
+    if (m.failThread) return STATUS_INSUFFICIENT_RESOURCES;
+    entry=run; *h=&m.thread;
+    assert(!pthread_create(&m.thread,NULL,start_thread,p)); return 0;
+}
+static int ZwWaitForSingleObject(HANDLE h,int alert,void *limit)
+{
+    assert(!irql && h==&m.thread && !alert && !limit);
+    assert(!pthread_join(m.thread,NULL)); m.joined=1; return 0;
+}
+static void ZwClose(HANDLE h) { assert(h==&m.thread && m.joined); }
+
+static void packet(unsigned cmd,int active)
+{
+    assert(m.offset==m.length);
+    memset(m.wire,0,sizeof(m.wire)); m.offset=0;
+    m.length=cmd==SioInput?WireBytes:8;
+    m.wire[0]=0x92; m.wire[1]=(uint8_t)(cmd|SioAck); m.wire[2]=(uint8_t)(m.length-8);
+    if (cmd==SioInput) {
+        uint8_t *p=m.wire+8;
+        p[0]=(uint8_t)m.inputs; p[3]=active?4:0;
+        p[7]=p[10]=8; p[8]=p[11]=0x80; p[12]=0x1f;
+        for (unsigned i=13;i<193;++i) p[i]=(uint8_t)(i*7+p[0]);
+        m.wire[6]=SioCrc8(p,193);
+    }
+    m.wire[7]=SioCrc8(m.wire,7);
+    if (cmd==SioInput && m.corrupt) m.wire[7]^=0x80;
+    if (cmd==SioInput && m.mtu && m.length>m.mtu) m.length=m.mtu;
+    m.nextChar=m.now+(8*CharTicks)+m.replyDelay+CharTicks;
+}
+static void on_command(void)
+{
+    unsigned cmd=m.tx[1]; uint8_t expect[8]; SioCommand((UCHAR)cmd,expect);
+    assert(!memcmp(expect,m.tx,8));
+    if (cmd==SioInput) {
+        assert(m.inputs<MaxTx);
+        m.inputAt[m.inputs++]=m.now;
+        if (!m.sendReplies || (m.maxReplies && m.inputs>m.maxReplies)) return;
+    } else if (cmd==SioInit) {
+        assert(m.inits<MaxTx); m.initAt[m.inits++]=m.now;
+    } else { assert(cmd==SioVersion); ++m.versions; }
+    packet(cmd,m.activityAt && m.now>=m.activityAt && m.now<m.releaseAt && !m.readOnlyHome);
+}
+static unsigned ReadReg(SIO_DEVICE *d,unsigned reg)
+{
+    assert(d==&m.d && m.power);
+    if (reg==Mcr) { assert(!irql && !m.ier); return (unsigned)m.mcr; }
+    if (reg==Ier) { assert(irql==3); return (unsigned)m.ier; }
+    if (reg==Fifo) { assert(irql==3 && m.ier); return m.fifoCount||m.error?4:1; }
+    if (reg==Lsr) {
+        assert(irql==3 || (!irql && !m.ier));
+        unsigned status=(m.txBusy?0:0x20)|(m.fifoCount?1:0)|(unsigned)m.error;
+        m.error=0; return status;
+    }
+    assert(reg==Data && m.fifoCount && ((irql==3 && m.ier) || (!irql && !m.ier)));
+    uint8_t b=m.fifo[m.head]; m.head=(m.head+1)%m.fifoDepth; --m.fifoCount; return b;
+}
+static void WriteReg(SIO_DEVICE *d,unsigned reg,unsigned value)
+{
+    assert(d==&m.d && m.power);
+    if (reg==Lcr) {m.lcr=(int)value; return;}
+    if (m.lcr&0x80) { assert(reg==Data || reg==Ier); return; }
+    if (reg==Ier) {m.ier=(int)value; return;}
+    if (reg==Fifo) {m.fcr=(int)value; m.fifoCount=m.head=0; return;}
+    if (reg==Mcr) {m.mcr=(int)value; return;}
+    if (reg==Irda) return;
+    assert(reg==Data && !irql); m.tx[m.txUsed++]=(UCHAR)value;
+    if (m.txUsed==8) {m.txUsed=0; on_command();}
+}
+static void dispatch(void)
+{
+    if (m.ier && (m.error || m.fifoCount>=8 ||
+                  (m.fifoCount && m.now>=m.lastChar+4*CharTicks))) {
+        WdfInterruptAcquireLock(&m.d);
+        assert(Receive(&m.d,0)); ++m.irqCount;
+        WdfInterruptReleaseLock(&m.d);
+    }
+    if (m.pendingDpc) {
+        m.pendingDpc=0; ++m.dpcs; irql=2; NotifyRx(&m.d,&m.d); irql=0;
+    }
+}
+static void advance(void)
+{
+    if (m.offset<m.length && m.now>=m.nextChar) {
+        if (!m.ignoreRts && m.mcr==0x62 && m.fifoCount>=m.rtsAt) {
+            ++m.blocked; /* peer stops at selected threshold incl. in-flight bytes */
+        } else {
+            uint8_t b=m.wire[m.offset++];
+            if (m.fifoCount==m.fifoDepth) {m.error=2; ++m.overruns;}
+            else {
+                m.fifo[(m.head+m.fifoCount)%m.fifoDepth]=b; ++m.fifoCount;
+                if (m.fifoCount>m.maxFifo) m.maxFifo=m.fifoCount;
+            }
+            m.nextChar=m.now+CharTicks; m.lastChar=m.now;
+        }
+    }
+    dispatch();
+    if (m.stopAt && m.now>=m.stopAt) {
+        /* The real Stop sets these under the IRQ lock before signaling. */
+        WdfInterruptAcquireLock(&m.d);
+        m.d.Stopping=1; m.d.FirstBurst=m.d.IrqOn=0; m.ier=0;
+        WdfInterruptReleaseLock(&m.d);
+        atomic_store(&m.d.StopEvent,1);
+    }
+}
+static BOOLEAN PassiveConfigured(WDFDEVICE device) { assert(device==&m.d); return (BOOLEAN)m.passive; }
+static int BoardPower(WDFDEVICE device,unsigned on) { assert(device==&m.d && !irql); m.power=(int)on; return 0; }
+static int StartHid(SIO_DEVICE *d) { d->Vhf=d; return 0; }
+static void TraceState(SIO_DEVICE *d,unsigned state) { (void)d; (void)state; assert(!irql); }
+static void SampleHome(SIO_DEVICE *d)
+{
+    assert(!irql && d->IrqOn && d->Stream.total==WireBytes);
+    assert(!memcmp(d->Stream.bytes,m.wire,WireBytes));
+    assert(d->Stream.bytes[6]==SioCrc8(d->Stream.bytes+8,WireBytes-8));
+    ++m.complete;
+    d->HomeDown=m.readOnlyHome && m.now>=m.activityAt && m.now<m.releaseAt;
+}
+static int VhfReadReportSubmit(void *p,HID_XFER_PACKET *x)
+{
+    assert(p==&m.d && irql<=2);
+    if (m.failSubmit) return -1;
+    if (m.count<128) memcpy(m.reports[m.count],x->reportBuffer,x->reportBufferLen);
+    ++m.count;
+    if (m.inlineCredit) ReadReady(p);
+    return 0;
+}
+static void YieldProcessor(void) { assert(!irql); m.spinTicks+=CharTicks; m.now+=CharTicks; advance(); }
+#include "driver.inc"
+
+static void setup(int passive)
+{
+    memset(&m,0,sizeof(m)); irql=0;
+    assert(!pthread_mutex_init(&m.irq,NULL) && !pthread_mutex_init(&m.gate,NULL));
+    assert(!pthread_cond_init(&m.changed,NULL) && !pthread_mutex_init(&m.d.HidLock,NULL));
+    atomic_init(&m.d.StopEvent,0); atomic_init(&m.d.WorkReady,0); atomic_init(&m.d.HidQuiet,1);
+    m.d.Device=m.d.Interrupt=m.d.SnapshotLock=&m.d;
+    m.passive=passive; m.sendReplies=1; m.fifoDepth=32; m.rtsAt=30;
+    m.replyDelay=10000; m.now=100000; m.inlineCredit=1; m.d.ReadCredit=1;
+    assert(!EnterD0(&m.d,0)); assert(m.fcr==0x87 && m.mcr==0x62);
+    WdfInterruptAcquireLock(&m.d); assert(!Enable(&m.d,&m.d)); WdfInterruptReleaseLock(&m.d);
+}
+static void finish(void)
+{
+    WdfInterruptAcquireLock(&m.d); assert(!Disable(&m.d,&m.d)); WdfInterruptReleaseLock(&m.d);
+    assert(!ExitD0(&m.d,0) && !m.power && !m.liveTimer);
+    irql=2; NotifyRx(&m.d,&m.d); irql=0; /* a stale DPC only sets a device-lifetime event */
+    WdfInterruptAcquireLock(&m.d); assert(!Receive(&m.d,0)); WdfInterruptReleaseLock(&m.d);
+    assert(!pthread_mutex_destroy(&m.d.HidLock) && !pthread_cond_destroy(&m.changed));
+    assert(!pthread_mutex_destroy(&m.gate) && !pthread_mutex_destroy(&m.irq));
+}
+static void simulate(unsigned durationMs)
+{
+    m.stopAt=m.now+MS_TO_100NS(durationMs);
+    assert(!Start(&m.d,0)); assert(!pthread_join(m.thread,NULL)); m.joined=1;
+    /* The time-limited simulation has already joined this handle. */
+    m.d.Thread=NULL; ExDeleteTimer(m.d.Timer,TRUE,TRUE,NULL); m.d.Timer=NULL;
+}
+static void stop_sim(void) { assert(!Stop(&m.d,0)); finish(); }
+
+static void cadence(unsigned readerMode)
+{
+    setup(1);
+    m.activityAt=m.now+MS_TO_100NS(615); m.releaseAt=m.activityAt+MS_TO_100NS(128);
+    m.readOnlyHome=readerMode;
+    simulate(1500);
+    unsigned settled=0,active=0,settledAgain=0;
+    for (unsigned i=1;i<m.inputs;++i) {
+        uint64_t t=m.inputAt[i-1], gap=m.inputAt[i]-t;
+        assert(gap==MS_TO_100NS(8) || gap==MS_TO_100NS(20));
+        if (t>=m.activityAt-MS_TO_100NS(75) && t<m.activityAt) {
+            assert(gap==MS_TO_100NS(20)); ++settled;
+        }
+        if (t>=m.activityAt && t<m.releaseAt-MS_TO_100NS(8)) {
+            assert(gap==MS_TO_100NS(8)); ++active;
+        }
+        if (t>=m.releaseAt+MS_TO_100NS(530)) {
+            assert(gap==MS_TO_100NS(20)); ++settledAgain;
+        }
+    }
+    assert(settled>=3 && active>=12 && settledAgain>=8);
+    assert(m.inits==1 && m.versions==1 && m.d.PassiveEnabled && !m.d.WindowTimeouts);
+    assert((unsigned)m.d.InputFrames==m.complete && m.inputs-m.complete<=1);
+    assert(m.d.RxLosses==0 && m.irqCount==m.inputs+2 && m.dpcs==m.irqCount); /* two handshake acks */
+    printf("PASS %s activity, single flight, neutral replies and VHF credits preserve TX deadlines; %u complete frames\n",
+           readerMode?"GPIO Home":"button",m.complete);
+    stop_sim();
+}
+
+static void rates(int passive,int active)
+{
+    setup(passive);
+    const uint64_t origin=m.now;
+    if (active) { m.activityAt=1; m.releaseAt=UINT64_MAX; }
+    /* A settled, one-second window, starting exactly on a send deadline. */
+    m.d.Command=SioInput; m.d.Cadence.neutral=!active;
+    m.now+=MS_TO_100NS(600);
+    m.d.Cadence.neutralSince=origin;
+    simulate(1000);
+    assert(m.inputs==(active?125u:50u) && m.complete==m.inputs && !m.d.RxLosses);
+    assert(m.irqCount==m.inputs*(passive?1u:26u));
+    assert((unsigned)(active?m.d.FastRequests:m.d.IdleRequests)==m.inputs);
+    assert(m.d.Sensor.Samples==15*m.inputs && m.d.PassiveEnabled==passive);
+    printf("MODEL %s %s frames/s=%u UART_ISR/s=%u DPC/s=%u timer-arms/s=%u expiries/s=%u\n",
+           passive?"PASSIVE":"IRQ-8B",active?"active":"idle",m.inputs,m.irqCount,m.dpcs,m.waits,m.expiries);
+    stop_sim();
+}
+
+static void adverse(void)
+{
+    setup(1); m.d.Command=SioInput; m.d.Cadence.neutral=1;
+    m.now+=MS_TO_100NS(601); m.timerFloor=MS_TO_100NS(1); m.replyDelay=MS_TO_100NS(2);
+    simulate(1000); assert(m.inputs==50 && m.complete==50 && m.irqCount==50);
+    assert(!m.d.CoarseFills && !m.spinTicks && !m.overruns && !m.d.RxLosses && m.d.PassiveEnabled);
+    printf("MODEL idle 2 ms turnaround, 1 ms timer floor: 50 frames, 50 UART IRQs, %u timer expiries, zero short fills\n",m.expiries);
+    stop_sim();
+
+    setup(1);
+    m.d.Command=SioInput; m.timerFloor=MS_TO_100NS(1); m.rtsAt=30;
+    simulate(100);
+    assert(m.blocked && m.maxFifo==30 && !m.overruns && !m.d.RxLosses && m.complete);
+    assert(m.d.PassiveEnabled && m.irqCount==m.inputs && m.d.CoarseFills);
+    for (unsigned i=1;i<m.inputs;++i) assert(m.inputAt[i]-m.inputAt[i-1]==MS_TO_100NS(8));
+    printf("MODEL 1 ms minimum timer, 32B FIFO, RTS stop at 30B: frames=%u windows=%d fallback=%d\n",
+           m.complete,m.d.PassiveWindows,!m.d.PassiveEnabled);
+    stop_sim();
+
+    setup(1); m.d.Command=SioInput; m.timerFloor=MS_TO_100NS(1);
+    m.replyDelay=MS_TO_100NS(2); m.activityAt=1; m.releaseAt=UINT64_MAX;
+    simulate(1000);
+    assert(m.d.PassiveEnabled && m.inputs==125 && m.complete==125 && !m.d.RxLosses);
+    assert(m.irqCount==125 && m.d.CoarseFills<=MaxFills*125);
+    printf("MODEL 2 ms turnaround, 1 ms timer floor: %u frames/s, %u UART ISR/s, %u timer arms/s, %u expiries/s, %d short fills/s (%.2f ms total model fill time)\n",
+           m.complete,m.irqCount,m.waits,m.expiries,m.d.CoarseFills,(double)m.spinTicks/10000);
+    stop_sim();
+
+    setup(1); m.d.Command=SioInput; m.late=MS_TO_100NS(12);
+    simulate(100); assert(m.blocked && m.maxFifo<=32 && !m.d.RxLosses && !m.overruns);
+    assert(m.d.PassiveWindows==1 && m.d.WindowTimeouts==1 && !m.d.PassiveEnabled && m.complete>=8);
+    stop_sim();
+
+    setup(1); m.d.Command=SioInput; m.late=MS_TO_100NS(3); m.ignoreRts=1;
+    simulate(380); assert(m.overruns && m.d.RxLosses==1 && !m.d.PassiveEnabled);
+    assert(m.inits==1 && m.versions==1 && m.complete && m.complete<m.inputs);
+    stop_sim();
+
+    setup(1); m.d.Command=SioInput; m.sendReplies=0;
+    simulate(350);
+    assert(m.inputs==2 && m.inits==1 && m.versions==1 && !m.complete && !m.d.PassiveEnabled);
+    assert(m.initAt[0]-m.inputAt[0]==MS_TO_100NS(ResponseMs) && m.d.WindowTimeouts==1 && !m.d.RxLosses);
+    stop_sim();
+
+    /* A genuine held button is released when the next reply disappears. */
+    setup(1); m.d.Command=SioInput; m.maxReplies=1; m.activityAt=1; m.releaseAt=UINT64_MAX;
+    simulate(350); assert(m.complete==1 && m.inits==1 && !m.d.LastPad.Buttons && !m.d.Sensor.Flags);
+    assert(m.d.LastPad.Hat==SioNeutralHat && !m.d.MouseButtons);
+    stop_sim();
+
+    setup(1); m.d.Command=SioInput; m.mtu=29;
+    simulate(360); assert(!m.complete && m.inits==1 && !m.d.RxLosses);
+    assert(m.inputs==2 && m.inputAt[1]-m.inputAt[0]>=MS_TO_100NS(ResponseMs));
+    stop_sim();
+
+    setup(1); m.d.Command=SioInput; m.corrupt=1;
+    simulate(350); assert(!m.complete && m.inits==1 && !m.d.RxLosses);
+    stop_sim();
+
+    setup(1); m.d.Command=SioInput; m.replyDelay=MS_TO_100NS(10);
+    simulate(100); assert(!m.d.PassiveEnabled && m.d.WindowTimeouts==1 && !m.d.RxLosses && m.complete);
+    assert(!m.inits && m.inputs-m.complete<=1);
+    stop_sim();
+
+    setup(1); m.d.Command=SioInput;
+    m.d.SentInput=1; m.d.Cadence.neutral=1; m.now+=MS_TO_100NS(600);
+    m.d.SentAt=m.now; m.d.NextSend=m.now+MS_TO_100NS(20);
+    uint64_t expected=m.now+MS_TO_100NS(8);
+    packet(SioInput,1); /* unsolicited input arrives during an idle listen interval */
+    simulate(55); assert(m.complete>=3 && m.inputAt[0]==expected && !m.d.RxLosses);
+    stop_sim();
+    setup(1); m.d.Command=SioInput; m.d.SentInput=1; m.d.Cadence.neutral=1;
+    m.now+=MS_TO_100NS(600); m.d.SentAt=m.now; m.d.NextSend=m.now+MS_TO_100NS(20);
+    expected=m.d.NextSend; packet(SioInput,0);
+    atomic_store(&m.d.WorkReady,1); /* stale IRQ/read-ready hint */
+    simulate(45); assert(m.complete==3 && m.inputs==2 && m.inputAt[0]==expected);
+    assert(m.inputAt[1]-m.inputAt[0]==MS_TO_100NS(20));
+    stop_sim();
+
+    setup(1); m.d.Command=SioInput; m.fifoDepth=16; m.rtsAt=8; m.timerFloor=MS_TO_100NS(1);
+    simulate(120); assert(m.blocked && !m.overruns && !m.d.RxLosses && m.complete);
+    assert(!m.d.PassiveEnabled && m.d.WindowTimeouts==1 && m.irqCount>m.inputs);
+    stop_sim();
+
+    setup(1); m.d.Command=SioInput; m.txBusy=1; simulate(610);
+    assert(!m.inputs && !m.inits && m.d.Command==SioInit && m.waits<50);
+    stop_sim();
+    puts("PASS RTS backpressure, delayed scheduling, peer ignoring RTS, timeout recovery, partial/invalid/late and unsolicited frames");
+}
+
+static void threaded_stop(void)
+{
+    for (unsigned i=0;i<48;++i) {
+        unsigned phase=1+i%3;
+        setup(phase!=3); m.d.Command=SioInput; m.stopInWait=phase;
+        assert(!Start(&m.d,0));
+        pthread_mutex_lock(&m.gate);
+        while (!m.atWait) pthread_cond_wait(&m.changed,&m.gate);
+        pthread_mutex_unlock(&m.gate);
+        /* Stop while masked, waiting for the first IRQ, or waiting in legacy PIO. */
+        assert(!Stop(&m.d,0));
+        assert(m.joined && !m.d.Thread && !m.d.Timer && !m.ier && !m.d.IrqOn);
+        assert(!m.d.Stream.used && !m.d.RxCount && !m.d.Awaiting && m.inputs==1);
+        assert(m.mcr==0x20 && m.fcr==0x83 && !m.fifoCount);
+        WdfInterruptAcquireLock(&m.d); Disable(&m.d,&m.d); WdfInterruptReleaseLock(&m.d);
+        assert(!ExitD0(&m.d,0) && !m.power);
+        assert(!EnterD0(&m.d,0) && m.d.PassiveEnabled==(phase!=3));
+        WdfInterruptAcquireLock(&m.d); Enable(&m.d,&m.d); WdfInterruptReleaseLock(&m.d);
+        m.stopInWait=0; m.joined=0; m.length=m.offset=0;
+        simulate(65); assert(m.complete && !m.d.RxLosses); stop_sim();
+    }
+    setup(1); m.failTimer=1;
+    assert(Start(&m.d,0)==STATUS_INSUFFICIENT_RESOURCES && !m.d.Thread && !m.liveTimer);
+    m.failTimer=0; m.failThread=1;
+    assert(Start(&m.d,0)==STATUS_INSUFFICIENT_RESOURCES && !m.d.Thread && !m.liveTimer && !m.d.Running);
+    stop_sim();
+    puts("PASS 48 concurrent Stop/join/D0 restart cycles at first IRQ, masked RX and fallback and both startup allocation failures");
+}
+
+static void hid(void)
+{
+    setup(0); m.d.Vhf=&m.d; m.d.Running=1; m.d.ReadCredit=0; m.inlineCredit=0;
+    UCHAR data[]={1,0}; HID_XFER_PACKET x={data,2,1};
+    assert(!QueueHid(&m.d,&x)); data[0]=2; x.reportId=2; assert(!QueueHid(&m.d,&x));
+    irql=2; ReadReady(&m.d); irql=0;
+    assert(m.d.ReadCredit && atomic_load(&m.d.WorkReady) && !m.count && !m.inputs);
+    DrainHid(&m.d); assert(m.count==1 && m.reports[0][0]==1 && m.d.HidCount==1);
+    m.failSubmit=1; ReadReady(&m.d); DrainHid(&m.d); assert(!m.d.ReadCredit && m.d.HidCount==1);
+    m.failSubmit=0; ReadReady(&m.d); DrainHid(&m.d); assert(m.count==2 && m.reports[1][0]==2);
+    for (unsigned i=0;i<HidDepth;++i) assert(!QueueHid(&m.d,&x));
+    assert(QueueHid(&m.d,&x)==STATUS_DEVICE_BUSY);
+    m.d.RxCount=RxCapacity; m.error=2; m.fifoCount=1; dispatch();
+    assert(m.d.RxLosses==1 && m.d.RxLost); ParseRing(&m.d);
+    assert(!m.d.Stream.used && !m.d.RxCount && !m.d.RxLost);
+    m.fifoCount=5; /* unreported physical tail at suspension */
+    assert(!Stop(&m.d,0) && m.d.HidCount==3 && !m.d.Running && !m.fifoCount);
+    m.inlineCredit=1; irql=2; ReadReady(&m.d); irql=0;
+    assert(m.count==5 && !m.d.HidCount && !m.d.HidDraining);
+    assert(m.reports[2][0]==2 && m.reports[3][0]==3 && m.reports[4][0]==1);
+    for (unsigned i=1;i<6;++i) assert(!m.reports[2][i]);
+    for (unsigned i=1;i<9;++i) assert(!m.reports[3][i]);
+    assert(m.reports[4][3]==SioNeutralHat);
+    for (unsigned i=1;i<sizeof(PAD_REPORT);++i) if (i!=3) assert(!m.reports[4][i]);
+    finish(); puts("PASS full IRQ ring and line error counted once; HID queue, credits, inline reentry and three all-up D0 releases");
+}
+
+int main(int argc,char **argv)
+{
+    assert(argc==2);
+    if (!strcmp(argv[1],"hid")) { hid(); return 0; }
+    assert(!strcmp(argv[1],"transport"));
+    cadence(0); cadence(1);
+    for (int p=0;p<=1;++p) for (int a=0;a<=1;++a) rates(p,a);
+    adverse(); threaded_stop(); return 0;
+}
