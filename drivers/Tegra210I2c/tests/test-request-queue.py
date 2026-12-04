@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory() as temp:
     out = Path(temp)
     types = src[src.index("typedef struct _TEGRA_I2C_DEVICE"):src.index("DRIVER_INITIALIZE DriverEntry;")]
     (out / "driver-types.inc").write_text(types)
-    funcs = [body("static VOID TegraI2cDeleteTimer("), body("static NTSTATUS TegraI2cRequestStatus("),
+    funcs = [body("static NTSTATUS TegraI2cAcquireRequestGate("), body("static VOID TegraI2cDeleteTimer("), body("static NTSTATUS TegraI2cRequestStatus("),
              src[src.index("static VOID TegraI2cCompleteActive("):src.index("/* -------------------------------------------------------------------- SPB")]]
     for name in ["VOID TegraI2cEvtRead(", "VOID TegraI2cEvtWrite(", "VOID TegraI2cEvtSequence(",
                  "NTSTATUS TegraI2cEvtD0Exit(", "VOID TegraI2cEvtIoCleanup(",

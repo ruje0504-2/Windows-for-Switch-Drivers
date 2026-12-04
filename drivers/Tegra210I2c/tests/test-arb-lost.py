@@ -34,6 +34,12 @@ typedef struct { LONGLONG due; } EX_TIMER, *PEX_TIMER;
 static EX_TIMER default_timer;
 #define EX_TIMER_HIGH_RESOLUTION 4
 #define Executive 0
+#define WaitAny 1
+#define STATUS_WAIT_0 0
+#define STATUS_WAIT_1 1
+#define STATUS_TIMEOUT 258
+typedef int KEVENT;
+static KEVENT shared_gate;
 #define CNFG_PACKET_MODE (1u << 10)
 #define PASSIVE_LEVEL 0
 #define KeGetCurrentIrql() PASSIVE_LEVEL
@@ -138,6 +144,7 @@ struct MockTransfer {
 };
 
 struct MockRequest {
+    KEVENT CancelEvent;
     struct MockTransfer xfers[4];
     ULONG count;
     SIZE_T info;
@@ -145,6 +152,7 @@ struct MockRequest {
     BOOLEAN completed;
 };
 
+#define TegraI2cGetRequest(x) (x)
 #define TegraI2cGetDevice(x) (x)
 #define TegraI2cGetTarget(x) (x)
 #define SPB_TRANSFER_DESCRIPTOR_INIT(d) memset((d), 0, sizeof(*(d)))
@@ -173,7 +181,7 @@ static struct {
     ULONG batch_words, batch_used, payload_words, batch_us, freeze_after;
     ULONGLONG last_progress;
     UCHAR wire[I2C_MAX_TRANSFER];
-    BOOLEAN cancel_at_gate, gate_timeout;
+    BOOLEAN cancel_at_gate, cancel_while_waiting, cancel_before_replay, gate_timeout;
     ULONG packet_index;
     ULONG arb_lost_mask;     /* bitmask of packet_index values that lose arbitration */
     ULONG nack_mask;         /* bitmask of packet_index values that NACK */
@@ -360,6 +368,14 @@ static VOID TegraI2cTraceErrors(PTEGRA_I2C_DEVICE Dev) {
 }
 
 static NTSTATUS TegraI2c5Acquire(PVOID gate) { (void)gate; ++bus.gate_acqs; return bus.gate_timeout ? STATUS_IO_TIMEOUT : STATUS_SUCCESS; }
+static NTSTATUS KeWaitForMultipleObjects(ULONG count, PVOID *objects, int type, int reason, int mode,
+                                         BOOLEAN alertable, LARGE_INTEGER *limit, void *blocks) {
+    assert(count == 2 && objects[0] && objects[1] == &shared_gate && type == WaitAny);
+    assert(reason == Executive && mode == KernelMode && !alertable && !blocks && limit->QuadPart == -10000000);
+    ++bus.gate_acqs;
+    if (bus.cancel_while_waiting || *(KEVENT *)objects[0]) return STATUS_WAIT_0;
+    return bus.gate_timeout ? STATUS_TIMEOUT : STATUS_WAIT_1;
+}
 static VOID TegraI2c5Release(PVOID gate) { (void)gate; ++bus.gate_rels; }
 static VOID SpbRequestGetTransferParameters(SPBREQUEST req, ULONG idx, SPB_TRANSFER_DESCRIPTOR *desc, PMDL *mdl) {
     assert(idx < req->count);
@@ -369,7 +385,7 @@ static VOID SpbRequestGetTransferParameters(SPBREQUEST req, ULONG idx, SPB_TRANS
     *mdl = &req->xfers[idx].mdl;
 }
 static NTSTATUS TegraI2cRequestStatus(PTEGRA_I2C_DEVICE dev, SPBREQUEST req) {
-    (void)dev; (void)req; return bus.cancel_at_gate ? STATUS_CANCELLED : STATUS_SUCCESS;
+    (void)dev; (void)req; return (bus.cancel_at_gate || (bus.cancel_before_replay && bus.packet_index >= 2)) ? STATUS_CANCELLED : STATUS_SUCCESS;
 }
 '''
 
@@ -378,6 +394,7 @@ tests = r'''
  * exercised with concurrent WDF substitutes in test-request-queue.py. */
 static void execute(PTEGRA_I2C_DEVICE dev, SPBTARGET tgt, SPBREQUEST req, ULONG count) {
     dev->PollTimer = &default_timer;
+    dev->SdGate = dev->PhysLow == I2C5_PHYS_BASE ? &shared_gate : NULL;
     req->info = 0;
     req->status = TegraI2cExecuteRequest(dev, tgt, req, count, &req->info);
     req->completed = TRUE;
@@ -570,6 +587,26 @@ int main(void) {
     assert(req.status == STATUS_IO_TIMEOUT && !req.info && !bus.packet_index);
     assert(bus.gate_acqs == 1 && !bus.gate_rels);
 
+    reset_bus();
+    bus.cancel_while_waiting = TRUE;
+    execute(&dev, &tgt, &req, 1);
+    assert(req.status == STATUS_CANCELLED && !req.info && !bus.packet_index);
+    assert(bus.gate_acqs == 1 && !bus.gate_rels);
+
+    /* The idempotent prefix succeeded, the read lost arbitration. If the
+     * next attempt is cancelled before issue, it contributes no stale bytes. */
+    reset_bus();
+    bus.arb_lost_mask = 1u << 1;
+    bus.cancel_before_replay = TRUE;
+    reg = 0x23;
+    req.count = 2;
+    req.xfers[0] = (struct MockTransfer){SpbTransferDirectionToDevice, {NULL, &reg, 1}, 0};
+    req.xfers[1] = (struct MockTransfer){SpbTransferDirectionFromDevice, {NULL, &val, 1}, 0};
+    execute(&dev, &tgt, &req, 2);
+    assert(req.status == STATUS_IO_DEVICE_ERROR && !req.info && bus.packet_index == 2);
+    assert(bus.bus_clears == 0 && bus.gate_rels == 1);
+    puts("PASS cancellation during gate wait, after acquisition, and before replay following a committed prefix");
+
     /* 7. Multi-write sequence on I2C5: once packet 0 has committed a write,
      *    arbitration loss on packet 1 must NOT replay packet 0 (no duplicate side effects). */
     memset(&dev, 0, sizeof(dev));
@@ -670,6 +707,7 @@ extracted = '\n\n'.join([
     definition('static NTSTATUS TegraI2cTransfer('),
     definition('static NTSTATUS TegraI2cMdlCopy('),
     definition('static BOOLEAN TegraI2cIsSafeI2c5Retry('),
+    definition('static NTSTATUS TegraI2cAcquireRequestGate('),
     definition('static NTSTATUS TegraI2cExecuteRequest('),
     definition('static VOID TegraI2cSelfTest('),
     definition('static VOID TegraI2cDeleteTimer('),

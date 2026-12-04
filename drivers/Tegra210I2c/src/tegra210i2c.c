@@ -110,8 +110,10 @@ typedef struct _TEGRA_I2C_REQUEST {
     SPBREQUEST Request;
     TEGRA_I2C_TARGET Target;    /* Copy connection parameters before the callback returns. */
     ULONG Count;
-    NTSTATUS MarkStatus;
-    BOOLEAN CancelSeen, CompleteInCancel;
+    NTSTATUS MarkStatus, FinalStatus;
+    SIZE_T FinalInformation;
+    KEVENT CancelEvent;
+    BOOLEAN CompleteInCancel;
 } TEGRA_I2C_REQUEST, *PTEGRA_I2C_REQUEST;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TEGRA_I2C_REQUEST, TegraI2cGetRequest)
 
@@ -514,10 +516,26 @@ static NTSTATUS TegraI2cRequestStatus(PTEGRA_I2C_DEVICE Dev, SPBREQUEST Request)
     KIRQL Irql;
     NTSTATUS Status = STATUS_SUCCESS;
     KeAcquireSpinLock(&Dev->QueueLock, &Irql);
-    if (TegraI2cGetRequest(Request)->CancelSeen) Status = STATUS_CANCELLED;
+    if (KeReadStateEvent(&TegraI2cGetRequest(Request)->CancelEvent)) Status = STATUS_CANCELLED;
     else if (!Dev->Online) Status = STATUS_DEVICE_NOT_READY;
     KeReleaseSpinLock(&Dev->QueueLock, Irql);
     return Status;
+}
+
+/* The shared synchronization event still grants exclusive access for the
+ * whole transaction. A cancelled waiter can leave without consuming it. */
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS TegraI2cAcquireRequestGate(PTEGRA_I2C_DEVICE Dev, SPBREQUEST Request)
+{
+    if (Dev->SdGate == NULL) return STATUS_SUCCESS;
+    PVOID Objects[2] = {&TegraI2cGetRequest(Request)->CancelEvent, Dev->SdGate};
+    LARGE_INTEGER Limit;
+    Limit.QuadPart = -10000000LL; /* Same one-second LDO2 limit as TegraI2c5Acquire. */
+    NTSTATUS Status = KeWaitForMultipleObjects(2, Objects, WaitAny, Executive, KernelMode,
+                                               FALSE, &Limit, NULL);
+    if (Status == STATUS_WAIT_0) return STATUS_CANCELLED;
+    if (Status == STATUS_WAIT_1) return STATUS_SUCCESS;
+    return STATUS_IO_TIMEOUT;
 }
 
 /* Run SPB transfers [0, Count) of Request; repeated start between them.
@@ -533,13 +551,19 @@ static NTSTATUS TegraI2cExecuteRequest(PTEGRA_I2C_DEVICE Dev, const TEGRA_I2C_TA
     ULONG Attempt, Index;
     BOOLEAN AllowSequenceRetry = TegraI2cIsSafeI2c5Retry(Dev, Tgt->Address, Request, Count);
     ++Dev->Stats.Requests;
-    Status = TegraI2c5Acquire(Dev->SdGate);
+    Status = TegraI2cAcquireRequestGate(Dev, Request);
     if (!NT_SUCCESS(Status)) return Status;
     for (Attempt = 0; Attempt <= I2C5_ARB_MAX_RETRIES; ++Attempt) {
         BOOLEAN ArbRetry = FALSE;
-        Status = TegraI2cRequestStatus(Dev, Request);
-        if (!NT_SUCCESS(Status)) break;
         Total = 0;
+        NTSTATUS Ready = TegraI2cRequestStatus(Dev, Request);
+        if (!NT_SUCCESS(Ready)) {
+            /* A replay that never started has zero bytes. If cancellation
+             * follows an issued attempt, retain its real arbitration error. */
+            if (Attempt == 0 || Ready != STATUS_CANCELLED) Status = Ready;
+            break;
+        }
+        Status = STATUS_SUCCESS;
         for (Index = 0; Index < Count && NT_SUCCESS(Status); ++Index) {
             SPB_TRANSFER_DESCRIPTOR Desc;
             PMDL Mdl = NULL;
@@ -591,10 +615,11 @@ static NTSTATUS TegraI2cExecuteRequest(PTEGRA_I2C_DEVICE Dev, const TEGRA_I2C_TA
 
 /* Busy belongs to one FIFO head, including its completion callback. SpbCx
  * can submit the next request reentrantly from SpbRequestComplete. */
-static VOID TegraI2cCompleteActive(PTEGRA_I2C_DEVICE Dev, SPBREQUEST Request, NTSTATUS Status)
+static VOID TegraI2cCompleteActive(PTEGRA_I2C_DEVICE Dev, PTEGRA_I2C_REQUEST Entry)
 {
     KIRQL Irql;
-    SpbRequestComplete(Request, Status);
+    WdfRequestSetInformation((WDFREQUEST)Entry->Request, Entry->FinalInformation);
+    SpbRequestComplete(Entry->Request, Entry->FinalStatus);
     /* Request and its context can already be gone here. */
     KeAcquireSpinLock(&Dev->QueueLock, &Irql);
     if (IsListEmpty(&Dev->Pending)) {
@@ -614,10 +639,10 @@ static VOID TegraI2cEvtCancel(WDFREQUEST Request)
     BOOLEAN Complete;
     KIRQL Irql;
     KeAcquireSpinLock(&Dev->QueueLock, &Irql);
-    Entry->CancelSeen = TRUE;
+    KeSetEvent(&Entry->CancelEvent, IO_NO_INCREMENT, FALSE);
     Complete = Entry->CompleteInCancel;
     KeReleaseSpinLock(&Dev->QueueLock, Irql);
-    if (Complete) TegraI2cCompleteActive(Dev, Spb, STATUS_CANCELLED);
+    if (Complete) TegraI2cCompleteActive(Dev, Entry);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -643,22 +668,24 @@ static VOID TegraI2cProcessNext(PTEGRA_I2C_DEVICE Dev)
             Status = TegraI2cExecuteRequest(Dev, &Entry->Target, Request, Entry->Count, &Total);
         }
     }
-    WdfRequestSetInformation((WDFREQUEST)Request, Total);
+    /* Publish the outcome before handing completion to EvtCancel. Once a
+     * packet was issued, its result and completed prefix belong to the caller. */
+    Entry->FinalStatus = Status;
+    Entry->FinalInformation = Total;
     if (NT_SUCCESS(Entry->MarkStatus) &&
         WdfRequestUnmarkCancelable((WDFREQUEST)Request) == STATUS_CANCELLED) {
         /* KMDF has committed to calling EvtCancel. Whichever side arrives
          * second completes this head. Never wait for a possibly serialized
          * callback, and never advance the FIFO before that hand-off. */
         KeAcquireSpinLock(&Dev->QueueLock, &Irql);
-        if (!Entry->CancelSeen) {
+        if (!KeReadStateEvent(&Entry->CancelEvent)) {
             Entry->CompleteInCancel = TRUE;
             KeReleaseSpinLock(&Dev->QueueLock, Irql);
             return;
         }
         KeReleaseSpinLock(&Dev->QueueLock, Irql);
-        Status = STATUS_CANCELLED;
     }
-    TegraI2cCompleteActive(Dev, Request, Status);
+    TegraI2cCompleteActive(Dev, Entry);
 }
 
 static VOID TegraI2cEvtWorker(WDFWORKITEM Item)
@@ -683,7 +710,7 @@ static VOID TegraI2cRunRequest(WDFDEVICE Controller, SPBTARGET Target, SPBREQUES
     Entry->Request = Request;
     Entry->Target = *TegraI2cGetTarget(Target);
     Entry->Count = Count;
-    Entry->CancelSeen = FALSE;
+    KeInitializeEvent(&Entry->CancelEvent, NotificationEvent, FALSE);
     Entry->CompleteInCancel = FALSE;
     /* Ex never calls EvtCancel inline. Even a pre-cancelled request retires
      * in admission order, without touching its MDLs or the controller. */

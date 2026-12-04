@@ -19,8 +19,9 @@ typedef int32_t LONG, NTSTATUS;
 typedef size_t SIZE_T;
 typedef bool BOOLEAN;
 typedef int WDF_POWER_DEVICE_STATE;
+typedef struct { int64_t QuadPart; } LARGE_INTEGER;
 typedef pthread_mutex_t KSPIN_LOCK;
-typedef struct { pthread_mutex_t lock; pthread_cond_t changed; bool set; } KEVENT, *PKEVENT;
+typedef struct { pthread_mutex_t lock; pthread_cond_t changed; bool set, initialized; } KEVENT, *PKEVENT;
 typedef struct node { struct node *Flink, *Blink; } LIST_ENTRY, *PLIST_ENTRY;
 typedef void *PEX_TIMER;
 typedef struct worker *WDFWORKITEM;
@@ -31,6 +32,12 @@ typedef struct request *SPBREQUEST, *WDFREQUEST;
 #define STATUS_SUCCESS 0
 #define STATUS_CANCELLED (-1)
 #define STATUS_DEVICE_NOT_READY (-2)
+#define STATUS_IO_DEVICE_ERROR (-3)
+#define STATUS_IO_TIMEOUT (-4)
+#define WaitAny 1
+#define NotificationEvent 0
+#define STATUS_WAIT_0 0
+#define STATUS_WAIT_1 1
 #define NT_SUCCESS(s) ((s) >= 0)
 #define PASSIVE_LEVEL 0
 #define APC_LEVEL 1
@@ -73,7 +80,7 @@ static struct {
     unsigned admit[MAX_REQUESTS], hardware[MAX_REQUESTS], retire[MAX_REQUESTS];
     unsigned admissions, transfers, completions, allocations, active;
     unsigned blocked_id, reenter_id;
-    bool entered, release, on_worker[MAX_REQUESTS];
+    bool entered, release, gate_waiting, on_worker[MAX_REQUESTS];
     NTSTATUS status[MAX_REQUESTS];
     SIZE_T bytes[MAX_REQUESTS];
 } record = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
@@ -109,6 +116,15 @@ static PLIST_ENTRY RemoveHeadList(PLIST_ENTRY head) {
     assert(locked && !IsListEmpty(head)); PLIST_ENTRY e = head->Flink;
     head->Flink = e->Flink; e->Flink->Blink = head; return e;
 }
+static void KeInitializeEvent(PKEVENT e, int type, bool state) {
+    assert(type == NotificationEvent && !e->initialized);
+    assert(!pthread_mutex_init(&e->lock, NULL) && !pthread_cond_init(&e->changed, NULL));
+    e->initialized = true; e->set = state;
+}
+static bool KeReadStateEvent(PKEVENT e) {
+    pthread_mutex_lock(&e->lock); bool state = e->set;
+    pthread_mutex_unlock(&e->lock); return state;
+}
 static void KeClearEvent(PKEVENT e) {
     pthread_mutex_lock(&e->lock); e->set = false; pthread_mutex_unlock(&e->lock);
 }
@@ -122,6 +138,21 @@ static void KeWaitForSingleObject(PKEVENT e, int reason, int mode, bool alert, v
     pthread_mutex_lock(&e->lock);
     while (!e->set) pthread_cond_wait(&e->changed, &e->lock);
     pthread_mutex_unlock(&e->lock);
+}
+/* A contended shared LDO2 gate. The request's real cancel event wakes
+ * this worker while the other driver still owns the gate. */
+static NTSTATUS KeWaitForMultipleObjects(ULONG count, PVOID *objects, int type, int reason, int mode,
+                                         bool alert, LARGE_INTEGER *timeout, void *blocks) {
+    assert(irql == PASSIVE_LEVEL && !locked && count == 2 && type == WaitAny);
+    assert(reason == Executive && mode == KernelMode && !alert && !blocks && timeout->QuadPart == -10000000);
+    assert(objects[1] == dev.SdGate);
+    pthread_mutex_lock(&record.lock); record.gate_waiting = true;
+    pthread_cond_broadcast(&record.changed); pthread_mutex_unlock(&record.lock);
+    PKEVENT cancel = objects[0];
+    pthread_mutex_lock(&cancel->lock);
+    while (!cancel->set) pthread_cond_wait(&cancel->changed, &cancel->lock);
+    pthread_mutex_unlock(&cancel->lock);
+    return STATUS_WAIT_0;
 }
 static void WdfWorkItemEnqueue(WDFWORKITEM w) {
     pthread_mutex_lock(&w->lock); assert(!w->queued); w->queued = true;
@@ -157,13 +188,20 @@ static void SpbRequestComplete(SPBREQUEST r, NTSTATUS status) {
     record.status[id] = status; record.bytes[id] = r->info;
     bool reenter = record.reenter_id == id && id != 0;
     pthread_cond_broadcast(&record.changed); pthread_mutex_unlock(&record.lock);
+    if (r->context.CancelEvent.initialized) {
+        assert(!pthread_cond_destroy(&r->context.CancelEvent.changed));
+        assert(!pthread_mutex_destroy(&r->context.CancelEvent.lock));
+    }
     free(r); /* Make all post-completion request/context touches visible to ASan. */
     if (reenter) submit(id + 1, PASSIVE_LEVEL);
 }
+static NTSTATUS TegraI2cAcquireRequestGate(PTEGRA_I2C_DEVICE, SPBREQUEST);
 static NTSTATUS TegraI2cExecuteRequest(PTEGRA_I2C_DEVICE d, const TEGRA_I2C_TARGET *t,
                                        SPBREQUEST r, ULONG count, SIZE_T *total) {
     assert(irql == PASSIVE_LEVEL && !locked && d == &dev);
     assert(t->Address == 0x33 && t->Speed == 400000 && count == (r->id % 3 == 2 ? 2u : 1u));
+    NTSTATUS gate = TegraI2cAcquireRequestGate(d, r);
+    if (!NT_SUCCESS(gate)) return gate;
     pthread_mutex_lock(&record.lock);
     assert(++record.active == 1); record.hardware[record.transfers++] = r->id;
     record.on_worker[r->id] = worker_thread;
@@ -172,6 +210,9 @@ static NTSTATUS TegraI2cExecuteRequest(PTEGRA_I2C_DEVICE d, const TEGRA_I2C_TARG
         while (!record.release) pthread_cond_wait(&record.changed, &record.lock);
     }
     --record.active; pthread_mutex_unlock(&record.lock);
+    if (r->id == 263 || r->id == 266) {
+        *total = 1; return STATUS_IO_DEVICE_ERROR; /* Second leg failed after first committed. */
+    }
     *total = count; return STATUS_SUCCESS;
 }
 static BOOLEAN ExDeleteTimer(PEX_TIMER t, bool cancel, bool wait, void *args) {
@@ -305,7 +346,7 @@ int main(void) {
     assert(record.transfers == 199 && record.hardware[198] == 252);
     start_block(253); SPBREQUEST active = new_request(253); deliver(active, DISPATCH_LEVEL);
     wait_for_head(); dispatch_cancel(active, claim_cancel(active));
-    unblock_head(); idle(); assert(record.status[253] == STATUS_CANCELLED && record.bytes[253] == 1);
+    unblock_head(); idle(); assert(record.status[253] == STATUS_SUCCESS && record.bytes[253] == 1);
     puts("PASS pre-cancelled, queued and in-flight cancel-before-unmark with immediate request free");
 
     /* KMDF claims cancellation, but holds its callback past unmark. D0Exit
@@ -325,7 +366,7 @@ int main(void) {
     assert(record.completions == 203 && dev.Busy && !dev.Online);
     /* Retire the handed-off head while its followers are still parked. */
     enable_work(false); dispatch_cancel(late, late_cb);
-    assert(record.status[255] == STATUS_CANCELLED && record.bytes[255] == 1);
+    assert(record.status[255] == STATUS_SUCCESS && record.bytes[255] == 1);
     enable_work(true);
     assert(!pthread_join(stop, NULL));
     assert(record.status[256] == STATUS_DEVICE_NOT_READY && !record.bytes[256]);
@@ -336,6 +377,27 @@ int main(void) {
     puts("PASS D0Exit, late cancel ownership, closed admission and ordered backlog drain");
 
     TegraI2cSetOnline(&dev, TRUE);
+    /* Both unmark races preserve a real error and its transferred prefix. */
+    start_block(263); SPBREQUEST error = new_request(263); deliver(error, DISPATCH_LEVEL);
+    wait_for_head(); dispatch_cancel(error, claim_cancel(error)); unblock_head(); idle();
+    assert(record.status[263] == STATUS_IO_DEVICE_ERROR && record.bytes[263] == 1);
+    start_block(266); error = new_request(266);
+    assert(!pthread_create(&head, NULL, inline_head, error)); wait_for_head();
+    cancel_fn error_cb = claim_cancel(error); unblock_head(); assert(!pthread_join(head, NULL));
+    dispatch_cancel(error, error_cb); idle();
+    assert(record.status[266] == STATUS_IO_DEVICE_ERROR && record.bytes[266] == 1);
+    puts("PASS both cancel/unmark orders preserve committed writes and true partial errors");
+
+    KEVENT held_gate = {0}; dev.SdGate = &held_gate;
+    SPBREQUEST waiting = new_request(267); deliver(waiting, DISPATCH_LEVEL);
+    pthread_mutex_lock(&record.lock);
+    while (!record.gate_waiting) pthread_cond_wait(&record.changed, &record.lock);
+    pthread_mutex_unlock(&record.lock);
+    dispatch_cancel(waiting, claim_cancel(waiting)); idle();
+    assert(record.status[267] == STATUS_CANCELLED && record.bytes[267] == 0);
+    dev.SdGate = NULL;
+    puts("PASS real cancel callback wakes PASSIVE gate waiter while shared gate stays held");
+
     pthread_mutex_lock(&worker.lock); worker.hold_return = true; pthread_mutex_unlock(&worker.lock);
     submit(260, APC_LEVEL);
     KeWaitForSingleObject(&dev.Idle, Executive, KernelMode, FALSE, NULL);
