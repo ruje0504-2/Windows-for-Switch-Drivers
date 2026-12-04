@@ -51,7 +51,7 @@ typedef struct _SWFAN_POWER_STATUS {
     unsigned int CpuActualKhz;     /* live CAR PLLX or DFLL monitor readback in kHz */
     unsigned int CpuBootKhz;       /* UEFI boot PLLX safe step (~998400 kHz) */
     unsigned int CpuMv;            /* live MAX77812 M4 readback in mV */
-    unsigned int RamActualKhz;     /* UEFI EMC rate in kHz; zero means unavailable */
+    unsigned int RamActualKhz;     /* Cached runtime EMC rate in kHz; zero means unavailable */
     unsigned int GpuPolicyMode;    /* 0 = Fixed, 1 = HighOPT NAPLL DVFS */
     unsigned int GpuPolicyMinKhz;  /* policy floor in kHz */
     unsigned int GpuPolicyMaxKhz;  /* policy ceiling in kHz */

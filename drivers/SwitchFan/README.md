@@ -1,5 +1,15 @@
 # Switch Lite fan, CPU and memory control
 
+## 1.0.0.38 (2026-12-04)
+
+`IOCTL_SWFAN_GET_EMC_STATUS` reports `SampleAgeMs = 0` for a valid
+event-driven EMC rate so older HUDs can display RAM during steady clocks.
+Explicit `EmcPollMs` polling reports the time since the last clock readback.
+An invalid cache clears the runtime rate and its validity flags. The driver
+keeps the hardware timestamp and the existing on-demand refresh cadence.
+
+## Historical Fan33 acceptance
+
 **Fan33/Core7/Battery14 is installed and accepted by the owner after manual testing.**
 Fan33 adds Noble ACTMON watermark interrupts and the actual Lite CPU→EMC
 bandwidth-floor table. Native readiness confirmed handled IRQs, completed EMC
