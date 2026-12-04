@@ -60,6 +60,7 @@ typedef char CHAR;
 static void DriverEntry(void) {}
 #include <stdbool.h>
 #include <string.h>
+#include <wchar.h>
 #include <stdio.h>
 typedef uint32_t ULONG, *PULONG; typedef int32_t LONG;
 typedef int64_t LONG64, LONGLONG; typedef uint64_t ULONGLONG;
@@ -485,13 +486,38 @@ for name, result in [('T214WaitClear', 'BOOLEAN'), ('T214SupportedChip', 'BOOLEA
 body += r"""
 #ifdef NV_T214_DUMP_STAGE_SCRATCH
 #define REG_DWORD 4u
-static ULONG saved_stage;
-static NTSTATUS registry_status;
+#define REG_QWORD 11u
+static ULONG saved_stage, scratch_change;
+static ULONGLONG saved_capture;
+static ULONG fail_type, registry_writes;
+static BOOLEAN T214ReadDumpValue(const wchar_t *name, ULONG type, void *value, ULONG size)
+{
+ assert(current_irql==PASSIVE_LEVEL);
+ if (type==REG_QWORD) {
+  assert(!wcscmp(name,L"LastDumpStageCapture") && size==sizeof(saved_capture));
+  if (!saved_capture) return FALSE;
+  memcpy(value,&saved_capture,size);
+  if (scratch_change) put32(maps[2],T214_SCRATCH_OFFSET,scratch_change);
+ } else {
+  assert(!wcscmp(name,L"LastDumpStage") && type==REG_DWORD && size==sizeof(saved_stage));
+  if (!saved_stage) return FALSE;
+  memcpy(value,&saved_stage,size);
+ }
+ return TRUE;
+}
 static NTSTATUS T214WriteDumpValue(const wchar_t *name, ULONG type, void *value, ULONG size)
 {
- assert(name[0]=='L' && type==REG_DWORD && size==4 && current_irql==PASSIVE_LEVEL);
- if (registry_status==STATUS_SUCCESS) saved_stage=*(ULONG*)value;
- return registry_status;
+ ++registry_writes;
+ assert(current_irql==PASSIVE_LEVEL);
+ if (fail_type==type) return STATUS_IO_DEVICE_ERROR;
+ if(type==REG_QWORD) {
+  assert(!wcscmp(name,L"LastDumpStageCapture") && size==sizeof(saved_capture));
+  memcpy(&saved_capture,value,size);
+ } else {
+  assert(!wcscmp(name,L"LastDumpStage") && type==REG_DWORD && size==sizeof(saved_stage));
+  memcpy(&saved_stage,value,size);
+ }
+ return 0;
 }
 #endif
 """
@@ -551,12 +577,30 @@ int main(void){
  current_irql=PASSIVE_LEVEL;s.T214Pmc=maps[2];
  ULONG word=T214StageWord(T214StageLost,25,T214LossDataTimeout);
  put32(s.T214Pmc,T214_SCRATCH_OFFSET,word);
- registry_status=STATUS_IO_DEVICE_ERROR;T214RecoverDumpStage(s.T214Pmc);
- assert(raw32(s.T214Pmc,T214_SCRATCH_OFFSET)==word && !saved_stage);
- registry_status=0;T214RecoverDumpStage(s.T214Pmc);
+ fail_type=REG_QWORD;T214RecoverDumpStage(s.T214Pmc,801);
+ assert(raw32(s.T214Pmc,T214_SCRATCH_OFFSET)==word && !saved_capture && !saved_stage);
+ fail_type=REG_DWORD;T214RecoverDumpStage(s.T214Pmc,801);
+ assert(raw32(s.T214Pmc,T214_SCRATCH_OFFSET)==word && saved_capture && !saved_stage);
+ fail_type=0;T214RecoverDumpStage(s.T214Pmc,801);
+ assert(raw32(s.T214Pmc,T214_SCRATCH_OFFSET)==word && saved_stage==word);
+ unsigned writes=registry_writes;
+ T214RecoverDumpStage(s.T214Pmc,801); /* same-boot driver reinitialization */
+ assert(registry_writes==writes && raw32(s.T214Pmc,T214_SCRATCH_OFFSET)==word);
+ saved_stage=0;saved_capture=0; /* early second crash before the hive reached disk */
+ T214RecoverDumpStage(s.T214Pmc,802);
+ assert(saved_stage==word && raw32(s.T214Pmc,T214_SCRATCH_OFFSET)==word);
+ saved_capture^=1; /* torn persisted token and stage */
+ T214RecoverDumpStage(s.T214Pmc,803);
+ assert((ULONG)(saved_capture>>32)==803 && raw32(s.T214Pmc,T214_SCRATCH_OFFSET)==word);
+ scratch_change=T214StageWord(T214StageCmd7,7,0);
+ T214RecoverDumpStage(s.T214Pmc,804);
+ assert(raw32(s.T214Pmc,T214_SCRATCH_OFFSET)==scratch_change);
+ scratch_change=0;put32(s.T214Pmc,T214_SCRATCH_OFFSET,word);
+ T214RecoverDumpStage(s.T214Pmc,804);
  assert(!raw32(s.T214Pmc,T214_SCRATCH_OFFSET) && saved_stage==word);
- put32(s.T214Pmc,T214_SCRATCH_OFFSET,0x11223344u);T214RecoverDumpStage(s.T214Pmc);
+ put32(s.T214Pmc,T214_SCRATCH_OFFSET,0x11223344u);T214RecoverDumpStage(s.T214Pmc,805);
  assert(raw32(s.T214Pmc,T214_SCRATCH_OFFSET)==0x11223344u && saved_stage==word);
+ puts("PASS two-boot PMC recovery: before lazy flush, rebind, torn capture, changed scratch, durable next-boot clear");
 #endif
  current_irql=HIGH_LEVEL;map_calls=unmap_calls=receipt_calls=0;
  assert(DumpPreInitialize()==STATUS_DEVICE_NOT_READY);

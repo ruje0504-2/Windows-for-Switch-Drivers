@@ -518,8 +518,10 @@ number. Check the exact BootROM, hekate, Atmosphère, UEFI and OS reservation
 before defining that board field. The public host test models a fictitious allocation.
 No register has been selected for the development packages. When enabled,
 the normal driver reinitialization callback verifies HIDREV and persists a recognized word as
-REG_DWORD LastDumpStage under DumpPreparation at PASSIVE, then clears
-the scratch only after the registry flush succeeds. Warm/cold reset
+REG_DWORD LastDumpStage under DumpPreparation at PASSIVE. LastDumpStageCapture
+pairs the word with the OS loader's BootId. The first boot retains scratch even
+after a successful early flush. Only a later boot that reads both matching
+records and rechecks the scratch word clears it. Warm/cold reset
 retention requires measurement. The RAM ring is local to the current boot.
 
 ### Dump fail-fast policy

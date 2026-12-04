@@ -180,15 +180,52 @@ static PUCHAR T214PreparedDumpPmc(VOID)
     return ((state & (LONG64)NV_T214_DUMP_READY_BIT) && (ULONG)state) ? g_DumpMaps[2] : NULL;
 }
 
-/* Keep the previous word until it is durable. A newer word must survive
- * even if it arrives while the hive is being flushed. */
-static VOID T214RecoverDumpStage(PUCHAR pmc)
+#ifdef _NTDDK_
+static BOOLEAN T214ReadDumpValue(PCWSTR valueName, ULONG type, PVOID data, ULONG bytes)
 {
-    ULONG word = T214Read(pmc, T214_SCRATCH_OFFSET);
-    if (T214_STAGE_VALID(word) &&
-        NT_SUCCESS(T214WriteDumpValue(L"LastDumpStage", REG_DWORD, &word, sizeof(word))) &&
-        T214Read(pmc, T214_SCRATCH_OFFSET) == word)
-        T214Write(pmc, T214_SCRATCH_OFFSET, 0);
+    UNICODE_STRING path;
+    RtlInitUnicodeString(&path,
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\nvtsdhc\\Parameters\\DumpPreparation");
+    OBJECT_ATTRIBUTES attr;
+    HANDLE key;
+    InitializeObjectAttributes(&attr, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_QUERY_VALUE, &attr))) return FALSE;
+
+    struct {
+        KEY_VALUE_PARTIAL_INFORMATION Value;
+        UCHAR Extra[sizeof(ULONGLONG)];
+    } result;
+    UNICODE_STRING name;
+    ULONG length;
+    RtlInitUnicodeString(&name, valueName);
+    NTSTATUS status = ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                      &result, sizeof(result), &length);
+    ZwClose(key);
+    if (!NT_SUCCESS(status) || result.Value.Type != type || result.Value.DataLength != bytes)
+        return FALSE;
+    RtlCopyMemory(data, result.Value.Data, bytes);
+    return TRUE;
+}
+#endif
+
+/* A successful early hive flush may still be RAM-only. Acknowledge only
+ * a matching word and capture token recovered from a different OS boot.
+ * The paired word prevents a torn update from acknowledging another stage. */
+static VOID T214RecoverDumpStage(PUCHAR pmc, ULONG bootId)
+{
+    ULONG word = T214Read(pmc, T214_SCRATCH_OFFSET), saved;
+    if (!T214_STAGE_VALID(word)) return;
+    ULONGLONG capture;
+    if (T214ReadDumpValue(L"LastDumpStage", REG_DWORD, &saved, sizeof(saved)) && saved == word &&
+        T214ReadDumpValue(L"LastDumpStageCapture", REG_QWORD, &capture, sizeof(capture)) &&
+        (ULONG)capture == word) {
+        if ((ULONG)(capture >> 32) != bootId && T214Read(pmc, T214_SCRATCH_OFFSET) == word)
+            T214Write(pmc, T214_SCRATCH_OFFSET, 0);
+        return;
+    }
+    capture = ((ULONGLONG)bootId << 32) | word;
+    if (NT_SUCCESS(T214WriteDumpValue(L"LastDumpStageCapture", REG_QWORD, &capture, sizeof(capture))))
+        (VOID)T214WriteDumpValue(L"LastDumpStage", REG_DWORD, &word, sizeof(word));
 }
 
 #ifdef _NTDDK_
@@ -203,7 +240,7 @@ static VOID T214RecoverBootStage(VOID)
     if (supported) {
         PUCHAR pmc = T214Map(T214_PMC_BASE, 0x1000);
         if (pmc) {
-            T214RecoverDumpStage(pmc);
+            T214RecoverDumpStage(pmc, SharedUserData->BootId);
             MmUnmapIoSpace(pmc, 0x1000);
         }
     }
