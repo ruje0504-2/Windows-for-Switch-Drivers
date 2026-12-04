@@ -372,9 +372,9 @@ static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
     SIO_MOTION Motion;
     ULONG length = D->Stream.total - SioHeaderBytes;
     const UCHAR *payload = P + SioHeaderBytes;
-    BOOLEAN crcOk = SioCrc8(payload, length) == P[6];
-    BOOLEAN valid = (length != SioFullInputPayload || crcOk) && SioInputReport(payload, length, &Pad, &Motion);
-    FinishPioInput(D, valid && crcOk);
+    BOOLEAN crcOk = length != SioFullInputPayload || SioCrc8(payload, length) == P[6];
+    BOOLEAN valid = crcOk && SioInputReport(payload, length, &Pad, &Motion);
+    FinishPioInput(D, valid);
     if (!valid) return;
     D->LastReply = Now;
     D->Awaiting = FALSE;

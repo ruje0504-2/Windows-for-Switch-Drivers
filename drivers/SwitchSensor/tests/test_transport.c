@@ -58,6 +58,7 @@ typedef struct {
     unsigned pendingDpc, overruns, complete, liveTimer, failTimer, failThread;
     unsigned replyDelay, stopInWait, atWait, joined;
     unsigned silentTail, noRxTimeout, badRequest, truncateTo, flipHeaderAt, flipPayloadAt, latePeer, busyPeerRequests, holdDrag;
+    unsigned shortInputs, shortAccepted;
     unsigned readOnlyHome, failSubmit, inlineCredit, count, txBusy, maxReplies;
     int ignoreRts, corrupt, sendReplies, passive, power, ier, lcr, fcr, mcr, error;
     uint64_t normalQuantum, longestSlice, creditAt, submitAt;
@@ -235,6 +236,10 @@ static void packet(unsigned cmd,int active)
         for (unsigned i=13;i<193;++i) p[i]=(uint8_t)(i*7+p[0]);
         m.wire[6]=SioCrc8(p,193);
     }
+    if (cmd==SioInput && m.shortInputs) {
+        m.length=SioHeaderBytes+12;
+        m.wire[2]=12; m.wire[6]=SioCrc8(m.wire+8,12)^0xff;
+    }
     m.wire[7]=SioCrc8(m.wire,7);
     if (cmd==SioInput && m.flipPayloadAt && m.inputs==m.flipPayloadAt)
         m.wire[SioHeaderBytes+3]^=0x80; /* phantom trigger press with a valid header */
@@ -334,9 +339,11 @@ static int StartHid(SIO_DEVICE *d) { d->Vhf=d; return 0; }
 static void TraceState(SIO_DEVICE *d,unsigned state) { (void)d; (void)state; assert(!irql); }
 static void SampleHome(SIO_DEVICE *d)
 {
-    assert(!irql && d->IrqOn && d->Stream.total==WireBytes);
-    assert(!memcmp(d->Stream.bytes,m.wire,WireBytes));
-    assert(d->Stream.bytes[6]==SioCrc8(d->Stream.bytes+8,WireBytes-8));
+    assert(!irql && d->IrqOn && d->Stream.total==(m.shortInputs?20:WireBytes));
+    assert(!memcmp(d->Stream.bytes,m.wire,d->Stream.total));
+    if (m.shortInputs) {
+        assert(d->Stream.bytes[6]!=SioCrc8(d->Stream.bytes+8,12)); ++m.shortAccepted;
+    } else assert(d->Stream.bytes[6]==SioCrc8(d->Stream.bytes+8,WireBytes-8));
     if (!m.complete) m.firstValidAt=m.now;
     ++m.complete;
     d->HomeDown=m.readOnlyHome && m.now>=m.activityAt && m.now<m.releaseAt;
@@ -602,6 +609,17 @@ static void recover_passive(void)
     puts("PASS P2-2 retry after exactly 64 clean PIO transactions, CRC restarts qualification, registry-forced PIO stays selected");
 }
 
+static void short_pio_recovery(void)
+{
+    setup(1); m.d.Command=SioInput; m.late=MS_TO_100NS(12); m.shortInputs=1;
+    m.activityAt=1; m.releaseAt=UINT64_MAX;
+    simulate(800);
+    assert(m.shortAccepted>65 && m.shortAccepted==m.complete && !m.inits && !m.d.RxLosses);
+    assert(m.passiveAtTx[0] && !m.passiveAtTx[64] && m.passiveAtTx[65]);
+    stop_sim();
+    puts("PASS nit-2 accepted 12-byte payloads with a nonmatching optional CRC qualify the 65th PIO-to-PASSIVE send");
+}
+
 static void payload_crc(void)
 {
     for (int passive=0;passive<=1;++passive) {
@@ -756,5 +774,5 @@ int main(int argc,char **argv)
     assert(!strcmp(argv[1],"transport"));
     cadence(0); cadence(1);
     for (int p=0;p<=1;++p) for (int a=0;a<=1;++a) rates(p,a);
-    adverse(); hid_wake(); timer_scope(); recover_passive(); payload_crc(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
+    adverse(); hid_wake(); timer_scope(); recover_passive(); short_pio_recovery(); payload_crc(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
 }
