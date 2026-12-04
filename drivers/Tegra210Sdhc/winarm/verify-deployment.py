@@ -54,8 +54,9 @@ def verify(system, store, runtime, prepared, released, boot_time, hibernate, pac
             raise ValueError("loaded build identity differs from package manifest")
     if runtime["ExtensionSize"] != prepared["ExtensionSize"] or prepared["Ready"] != 1 or not prepared["Refs"]:
         raise ValueError("extension size differs or dump stack is unprepared")
-    if released is not None and (released["Action"] != 2 or released["Seq"] >= prepared["Seq"]):
-        raise ValueError("LastRelease must be a release strictly earlier in sequence than LastPrepare")
+    if released is not None and released["SystemTime"] >= boot_time:
+        if released["Action"] != 2 or released["Seq"] >= prepared["Seq"]:
+            raise ValueError("current-boot LastRelease must be a release strictly earlier in sequence than LastPrepare")
     return dict(system=str(system), driver_store=str(store), sha256=hashes[0], BootTimeUtc=boot_time,
                 Runtime=runtime, LastPrepare=prepared, LastRelease=released)
 

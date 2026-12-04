@@ -58,6 +58,13 @@ def main():
         for seq, accepted in ((3, True), (4, False), (5, False)):
             release.write_bytes(receipt(2, seq=seq))
             check(accepted)
+        # A full boot restarts preparation sequencing after hibernation was disabled.
+        prepare.write_bytes(receipt(1, seq=1))
+        release.write_bytes(receipt(2, seq=17, system_time=BOOT-1))
+        check(True)
+        release.write_bytes(receipt(2, seq=17, system_time=BOOT))
+        check(False)
+        prepare.write_bytes(receipt(1))
         release.write_bytes(receipt(1, seq=3))
         check(False)
         release.write_bytes(b"bad")
@@ -80,7 +87,7 @@ def main():
         prepare.write_bytes(receipt(1))
         snapshot.write_text(json.dumps(dict(capture, HibernateEnabled=1)))
         assert "powercfg /h off" in check(False).stderr
-    print("PASS deployment CLI: v1 read, v2 identity, bound hashes, boot FILETIME boundaries, absent/earlier/equal/later LastRelease, preparation, S4")
+    print("PASS deployment CLI: v1 read, v2 identity, bound hashes, boot FILETIME boundaries, previous-boot high Seq ignored, current-boot release ordering, preparation, S4")
 
 
 if __name__ == "__main__":
