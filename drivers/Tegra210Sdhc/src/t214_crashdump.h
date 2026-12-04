@@ -57,6 +57,25 @@ static NTSTATUS T214WaitDumpHandoff(PSDHC_EXTENSION s, PSDPORT_REQUEST r)
     return STATUS_PENDING;
 }
 
+/* The dump slot has exactly one owner. Detach before notifying SDPORT,
+ * which can re-enter with the same request storage. */
+static VOID T214DetachDumpRequest(PSDHC_EXTENSION s, PSDPORT_REQUEST request)
+{
+    request->RequiredEvents = 0;
+    s->OutstandingRequests[0] = NULL;
+    s->T214DumpWaitLimitUs = 0;
+    s->T214DumpPioStarted = FALSE;
+    s->IssuedWriteCount = 0;
+    s->AppPrefixAccepted = FALSE;
+    if (NvDiag.DataRequest == request) NvDiag.DataRequest = NULL;
+}
+
+static VOID T214CompleteDumpError(PSDHC_EXTENSION s, PSDPORT_REQUEST request, NTSTATUS status)
+{
+    T214DetachDumpRequest(s, request);
+    SdPortCompleteRequest(request, status);
+}
+
 /* Use the normal DPC error-completion path only for a request SDPORT
  * already owns. A synchronous failure inside IssueRequest returns directly. */
 static VOID T214CompleteLostDumpRequest(PSDHC_EXTENSION s)

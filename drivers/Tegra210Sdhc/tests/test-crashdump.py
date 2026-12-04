@@ -590,7 +590,18 @@ int main(void){
   put32(maps[3],0,0x400);
   s.regs[0x2c]=7;s.regs[0x2d]=ddr?1:0;s.regs[0x3e]=ddr?0x8c:0x8b;
   s.T214CardOn=1;s.T214Voltage18=1;checked_host=s.regs;card_power_writes=0;
+  SDPORT_REQUEST abandoned={0};
+  abandoned.Type=SdRequestTypeStartTransfer;abandoned.Command.Index=25;
+  abandoned.RequiredEvents=SDHC_IS_TRANSFER_COMPLETE;s.OutstandingRequests[0]=&abandoned;
+  s.T214DumpWriteFailures=2;s.T214DumpPioStarted=TRUE;s.T214DumpWaitLimitUs=T214_DUMP_DATA_WAIT_US;
+  s.IssuedWriteCount=1;NvDiag.DataRequest=&abandoned;
+  unsigned completions=completed_calls;
   assert(SdhcResetHost(&s,SdResetTypeAll)==0);
+  assert(last_completed_req==&abandoned && last_completed_status==STATUS_IO_DEVICE_ERROR && completed_calls==completions+1);
+  assert(!abandoned.RequiredEvents && !s.OutstandingRequests[0] && !s.T214DumpLost);
+  assert(!s.T214DumpPioStarted && !s.T214DumpWaitLimitUs && !s.IssuedWriteCount && !NvDiag.DataRequest);
+  assert(s.T214DumpWriteFailures==2);
+  SdhcRequestDpc(&s,&abandoned,SDHC_IS_TRANSFER_COMPLETE,0);assert(completed_calls==completions+1);
   assert(raw32(maps[0],0x150)==0x60000000&&s.Capabilities.BaseClockFrequencyKhz==199680);
   assert(!(s.regs[0x2c]&4)&&!(s.regs[0x3e]&15)&&s.regs[0x29]==15);
   assert(s.T214CardOn&&!s.T214Voltage18&&!s.T214DdrActive&&card_power_writes==2&&s.TargetFacts==0);
@@ -599,6 +610,11 @@ int main(void){
 #if NV_T214_DDR200
   assert(s.T214DdrAttempted&&!s.T214DdrFatal&&!s.T214DdrRecoverNeeded);
 #endif
+  SDPORT_REQUEST fresh={0};fresh.Type=SdRequestTypeCommandNoTransfer;
+  fresh.Command.Class=SdCommandClassStandard;fresh.Command.ResponseType=SdResponseTypeNone;
+  fresh.Command.TransferType=SdTransferTypeNone;sim_card_active=true;
+  assert(SdhcSlotIssueRequest(&s,&fresh)==STATUS_PENDING);poll_done(&s,&fresh);
+  sim_card_active=false;
   checked_host=NULL;T214Release(&s);
  }
  for(unsigned fault=0;fault<4;fault++){
@@ -710,6 +726,18 @@ int main(void){
   assert(last_completed_req==&req && last_completed_status==STATUS_IO_TIMEOUT && completed_calls==before+1);
   assert(!s.OutstandingRequests[0] && !req.RequiredEvents);
   SdhcRequestDpc(&s,&req,SDHC_IS_BUFFER_WRITE_READY,0);assert(completed_calls==before+1);
+  /* SDPORT owns the synchronous return on same-object re-entry. Count both
+   * completion channels as a port would, including a late hardware DPC. */
+  slot(&s);s.OutstandingRequests[0]=&req;req.RequiredEvents=SDHC_IS_TRANSFER_COMPLETE;
+  s.IssuedWriteCount=1;NvDiag.DataRequest=&req;s.T214DumpPioStarted=TRUE;
+  T214ArmDumpWait(&s,SDHC_IS_TRANSFER_COMPLETE);T214DumpStall(&s,T214_DUMP_DATA_WAIT_US);
+  before=completed_calls;
+  NTSTATUS same=SdhcSlotIssueRequest(&s,&req);
+  assert(same==STATUS_IO_DEVICE_ERROR && !req.RequiredEvents && !s.OutstandingRequests[0]);
+  assert(!s.IssuedWriteCount && !s.T214DumpWaitLimitUs && !s.T214DumpPioStarted && !NvDiag.DataRequest);
+  SdhcRequestDpc(&s,&req,SDHC_IS_TRANSFER_COMPLETE,0);
+  assert(completed_calls==before && (same!=STATUS_PENDING)+(completed_calls-before)==1);
+  puts("PASS same-object re-entry has exactly one synchronous completion; reset-all retires the stale write once");
   puts("PASS frozen interrupt time: missing CMD 2000000 us, missing data 10000000 us, no ISR; late DPC and busy retry complete once");
   suppress_events=0;sim_card_active=false;freeze_interrupt_time=false;
  }

@@ -1829,7 +1829,10 @@ Return value:
             (VOID)T214CheckDumpWait(SdhcExtension);
         }
         if (SdhcExtension->T214DumpLost) {
-            T214CompleteLostDumpRequest(SdhcExtension);
+            if (SdhcExtension->OutstandingRequests[0] == Request)
+                T214DetachDumpRequest(SdhcExtension, Request);
+            else
+                T214CompleteLostDumpRequest(SdhcExtension);
             return STATUS_IO_DEVICE_ERROR;
         }
     }
@@ -2190,8 +2193,8 @@ Return value:
     if (Errors) {
 #if NV_T214_CRASHDUMP
         if (SdhcExtension->CrashdumpMode) {
-            SdhcExtension->T214DumpWaitLimitUs = 0;
-            SdhcExtension->T214DumpPioStarted = FALSE;
+            T214CompleteDumpError(SdhcExtension, Request, SdhcConvertErrorToStatus((USHORT)Errors));
+            return;
         }
 #endif
         Request->RequiredEvents = 0;
@@ -2487,6 +2490,8 @@ Return value:
 
 #if NV_T214_CRASHDUMP
     if (SdhcExtension->CrashdumpMode && ResetType == SdResetTypeAll) {
+        PSDPORT_REQUEST pending = SdhcExtension->OutstandingRequests[0];
+        if (pending) T214CompleteDumpError(SdhcExtension, pending, STATUS_IO_DEVICE_ERROR);
         NTSTATUS status = T214DumpTakeoverClock(SdhcExtension);
         if (!NT_SUCCESS(status)) return T214DumpResult(SdhcExtension, T214LossClock, status);
     }
