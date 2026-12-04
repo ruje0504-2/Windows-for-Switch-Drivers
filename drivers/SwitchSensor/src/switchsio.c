@@ -11,7 +11,7 @@
 enum { Data = 0, Ier, Fifo, Lcr, Mcr, Lsr, Msr, Scratch, Irda };
 enum { RxCapacity = 1024, ResponseMs = 300, RxStallMs = 2, HidDepth = 64, RxIer = 0x15,
        RxSliceBytes = 32, RxSliceUs = 200, RxWindowUs = 7500, IdleWindowUs = 12000, GatherUs = 2010,
-       CoarseWaitUs = 600, CoarseFillUs = 200, MaxFills = 4 };
+       CoarseWaitUs = 600, CoarseFillUs = 200, MaxFills = 4, RecoverPioFrames = 64, PollPriority = 12 };
 #define MS_TO_100NS(ms) ((ULONGLONG)(ms) * 10000)
 
 static UCHAR InputDescriptor[] = {
@@ -63,7 +63,8 @@ typedef struct {
     UCHAR Rx[RxCapacity];
     ULONG RxHead, RxCount;  /* interrupt lock */
     BOOLEAN RxLost, IrqOn, FirstBurst, Stopping;  /* interrupt lock; IrqOn is also FIFO ownership */
-    BOOLEAN Awaiting, SentInput;
+    BOOLEAN Awaiting, SentInput, PassiveAllowed, PioRequest;
+    ULONG CleanPio;         /* interrupt lock; consecutive clean solicited PIO replies */
     SIO_STREAM Stream;      /* single PASSIVE owner, joined before D0 exit */
     UCHAR Command;
     ULONGLONG SentAt, NextSend, NextVhf, LastReply, LastRxProgress;
@@ -75,7 +76,7 @@ typedef struct {
     ULONG ReportedState;
     volatile LONG RxLosses, IrqCount;
     volatile LONG FastRequests, IdleRequests, InputFrames, PassiveWindows, WindowTimeouts, CoarseFills;
-    volatile LONG PassiveEnabled;  /* sticky fallback for this D0, visible via timing IOCTL */
+    volatile LONG PassiveEnabled;  /* current RX mode, visible via timing IOCTL */
     BOOLEAN Running, ReadCredit, HidDraining, HidClosing;
     KEVENT HidQuiet;
     /* HidLock protects the FIFO, read credit and single VHF submit owner. */
@@ -334,10 +335,29 @@ static VOID Neutral(SIO_DEVICE *D)
     WdfSpinLockRelease(D->SnapshotLock);
 }
 
+/* PioRequest belongs to the worker. An IRQ loss also breaks the streak
+ * under the same lock that decides when the next PASSIVE probe is allowed. */
+static VOID FinishPioInput(SIO_DEVICE *d, BOOLEAN clean)
+{
+    if (!d->PioRequest) return;
+    d->PioRequest = FALSE;
+    WdfInterruptAcquireLock(d->Interrupt);
+    if (!clean || d->RxLost || d->Stopping) d->CleanPio = 0;
+    else if (++d->CleanPio == RecoverPioFrames) {
+        d->CleanPio = 0;
+        InterlockedExchange(&d->PassiveEnabled, TRUE);
+    }
+    WdfInterruptReleaseLock(d->Interrupt);
+}
+
 static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
 {
     const UCHAR *P = D->Stream.bytes;
-    if (P[1] != (D->Command | SioAck) || P[4] != 0) return;
+    if (P[1] != (D->Command | SioAck)) return;
+    if (P[4] != 0) {
+        FinishPioInput(D, FALSE);
+        return;
+    }
     if (D->Command != SioInput) {
         if (!D->Awaiting) return;
         D->LastReply = Now;
@@ -351,8 +371,10 @@ static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
     SIO_MOTION Motion;
     ULONG length = D->Stream.total - SioHeaderBytes;
     const UCHAR *payload = P + SioHeaderBytes;
-    if (length == SioFullInputPayload && SioCrc8(payload, length) != P[6]) return;
-    if (!SioInputReport(payload, length, &Pad, &Motion)) return;
+    BOOLEAN crcOk = SioCrc8(payload, length) == P[6];
+    BOOLEAN valid = (length != SioFullInputPayload || crcOk) && SioInputReport(payload, length, &Pad, &Motion);
+    FinishPioInput(D, valid && crcOk);
+    if (!valid) return;
     D->LastReply = Now;
     D->Awaiting = FALSE;
     InterlockedIncrement(&D->InputFrames);
@@ -388,6 +410,7 @@ static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
 static VOID MarkRxLost(SIO_DEVICE *d)
 {
     if (!d->RxLost) {
+        d->CleanPio = 0;
         InterlockedExchange(&d->PassiveEnabled, 0);
         d->RxLost = TRUE;
         InterlockedIncrement(&d->RxLosses);
@@ -485,6 +508,7 @@ static VOID ParseRing(SIO_DEVICE *d)
         if (d->RxLost) {
             d->RxHead = d->RxCount = 0;
             d->RxLost = FALSE;
+            d->PioRequest = FALSE;
             d->Stream.used = 0;
         }
         ULONG count = min(d->RxCount, (ULONG)sizeof(bytes));
@@ -582,8 +606,11 @@ static VOID ReceiveWindow(SIO_DEVICE *d, ULONG period)
 static VOID ResetLink(SIO_DEVICE *d)
 {
     if (d->Command != SioInit) Neutral(d);
+    WdfInterruptAcquireLock(d->Interrupt);
+    d->CleanPio = 0;
+    WdfInterruptReleaseLock(d->Interrupt);
     d->Command = SioInit;
-    d->SentInput = d->Awaiting = FALSE;
+    d->PioRequest = d->SentInput = d->Awaiting = FALSE;
     d->Stream.used = 0;
     d->NextSend = 0;
     TraceState(d, SioInit);
@@ -601,7 +628,8 @@ static VOID Transmit(SIO_DEVICE *d)
     /* Poll has waited for the request deadline and for any partial reply to
      * go quiet. Check both FIFO and ring before retiring that transaction. */
     if (!pending && !d->Stopping) {
-        d->Awaiting = FALSE;
+        if (d->Awaiting) d->CleanPio = 0; /* previous request expired */
+        d->PioRequest = d->Awaiting = FALSE;
         d->Stream.used = 0;
     }
     BOOLEAN ready = (status & 0x20) != 0 && !(status & 0x1f) && !d->Stopping && !pending;
@@ -617,6 +645,7 @@ static VOID Transmit(SIO_DEVICE *d)
     d->SentAt = Now100ns();
     d->Awaiting = TRUE;
     if (d->Command == SioInput) {
+        d->PioRequest = d->PassiveAllowed && !window;
         d->SentInput = TRUE;
         ULONG period = SioPeriodMs(&d->Cadence, d->SentAt);
         if (period == SioFastMs) InterlockedIncrement(&d->FastRequests);
@@ -638,6 +667,7 @@ static ULONGLONG RequestDue(SIO_DEVICE *d)
 static VOID Poll(PVOID context)
 {
     SIO_DEVICE *d = context;
+    (VOID)KeSetPriorityThread(KeGetCurrentThread(), PollPriority);
     while (!KeReadStateEvent(&d->StopEvent)) {
         ParseRing(d);
         ULONGLONG now = Now100ns();
@@ -709,8 +739,10 @@ static NTSTATUS EnterD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     D->RxLost = D->Delivered = D->HomeDown = FALSE;
     D->Command = SioInit;
     D->LastReply = D->LastRxProgress = D->SentAt = D->NextSend = D->NextVhf = D->LastMouseTime = 0;
-    D->SentInput = D->Awaiting = FALSE;
-    InterlockedExchange(&D->PassiveEnabled, PassiveConfigured(Device));
+    D->PioRequest = D->SentInput = D->Awaiting = FALSE;
+    D->CleanPio = 0;
+    D->PassiveAllowed = PassiveConfigured(Device);
+    InterlockedExchange(&D->PassiveEnabled, D->PassiveAllowed);
     SioPointerResync(&D->Pointer);
     D->MouseButtons = 0xff; /* Submit the first button state even after a resume. */
     TraceState(D, SioInit);

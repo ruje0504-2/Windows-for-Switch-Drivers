@@ -55,6 +55,8 @@ typedef struct {
     unsigned silentTail, noRxTimeout, badRequest, truncateTo, flipHeaderAt, flipPayloadAt, latePeer, busyPeerRequests, holdDrag;
     unsigned readOnlyHome, failSubmit, inlineCredit, count, txBusy, maxReplies;
     int ignoreRts, corrupt, sendReplies, passive, power, ier, lcr, fcr, mcr, error;
+    unsigned priority;
+    uint8_t passiveAtTx[MaxTx];
     uint8_t tx[8], wire[216], fifo[32], reports[128][12];
 } MODEL;
 static MODEL m;
@@ -140,6 +142,11 @@ static int KeWaitForMultipleObjects(unsigned count,void **objects,int type,int r
         m.now=min(m.now+CharTicks,m.d.Timer->due);
     }
 }
+static void *KeGetCurrentThread(void) { return &m.thread; }
+static int KeSetPriorityThread(void *thread, int pri)
+{
+    assert(!irql && thread==&m.thread && pri==12); m.priority=(unsigned)pri; return 8;
+}
 static void PsTerminateSystemThread(int status) { assert(!irql && !status); }
 typedef void (*START)(void *);
 static START entry;
@@ -186,6 +193,7 @@ static void on_command(void)
     assert(!memcmp(expect,m.tx,8));
     if (cmd==SioInput) {
         assert(m.inputs<MaxTx);
+        m.passiveAtTx[m.inputs]=(UCHAR)m.d.FirstBurst;
         m.lastReplyAtTx[m.inputs]=m.d.LastReply;
         m.inputAt[m.inputs++]=m.now;
         if (m.offset<m.length && m.latePeer) { ++m.busyPeerRequests; return; }
@@ -457,6 +465,27 @@ static void adverse(void)
     puts("PASS RTS backpressure, delayed scheduling, peer ignoring RTS, timeout recovery, partial/invalid/late and unsolicited frames");
 }
 
+static void recover_passive(void)
+{
+    for (unsigned damaged=0;damaged<=1;++damaged) {
+        setup(1); m.d.Command=SioInput; m.late=MS_TO_100NS(12);
+        m.activityAt=1; m.releaseAt=UINT64_MAX;
+        if (damaged) m.flipPayloadAt=30;
+        simulate(1000);
+        unsigned firstRetry=damaged ? 95 : 66; /* request numbers start at one */
+        assert(m.passiveAtTx[0] && m.inputs>firstRetry && m.d.PassiveEnabled);
+        for (unsigned n=2;n<firstRetry;++n) assert(!m.passiveAtTx[n-1]);
+        for (unsigned n=firstRetry;n<=m.inputs;++n) assert(m.passiveAtTx[n-1]);
+        assert(m.d.WindowTimeouts==1 && !m.d.RxLosses && m.priority==12);
+        stop_sim();
+    }
+    setup(0); m.d.Command=SioInput; m.activityAt=1; m.releaseAt=UINT64_MAX;
+    simulate(1200);
+    assert(m.complete>2*RecoverPioFrames && !m.d.PassiveWindows && !m.d.PassiveEnabled && !m.d.CleanPio);
+    stop_sim();
+    puts("PASS P2-2 retry after exactly 64 clean PIO transactions, CRC restarts qualification, registry-forced PIO stays selected");
+}
+
 static void payload_crc(void)
 {
     for (int passive=0;passive<=1;++passive) {
@@ -609,5 +638,5 @@ int main(int argc,char **argv)
     assert(!strcmp(argv[1],"transport"));
     cadence(0); cadence(1);
     for (int p=0;p<=1;++p) for (int a=0;a<=1;++a) rates(p,a);
-    adverse(); payload_crc(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
+    adverse(); recover_passive(); payload_crc(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
 }

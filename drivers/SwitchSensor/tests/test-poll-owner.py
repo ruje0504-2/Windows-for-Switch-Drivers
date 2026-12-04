@@ -18,7 +18,7 @@ def definition(name):
 
 def run(suite):
     functions = """DrainHid ReadReady AppendHidLocked QueueHid SubmitPad SendMouseReport
-        SubmitKeyboard SubmitDesktop Neutral Frame MarkRxLost SetRxIrq DrainFifoLocked Receive NotifyRx
+        SubmitKeyboard SubmitDesktop Neutral FinishPioInput Frame MarkRxLost SetRxIrq DrainFifoLocked Receive NotifyRx
         Enable Disable Now100ns WaitUntil ParseRing WaitForBurst ReceiveWindow ResetLink Transmit RequestDue Poll
         EnterD0 Start Stop ExitD0""".split()
     with tempfile.TemporaryDirectory() as tmp:
