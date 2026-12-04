@@ -100,7 +100,7 @@ typedef struct _SWTOUCH_DEVICE {
     VHFHANDLE Vhf;
     volatile BOOLEAN VhfReady;
     volatile BOOLEAN Stopping;
-    BOOLEAN ReportPending, LevelIrq, SeenLevelIrq;
+    BOOLEAN ReportPending, LevelIrq, SeenLevelIrq, ScanResumePending;
     ULONGLONG D0Time, WatchdogDue;
     LONG IrqBase; /* lifetime IRQ count when this confirmation generation began */
     USHORT LastLandscapeX;
@@ -247,18 +247,29 @@ static VOID SwTouchEnableIrq(PSWTOUCH_DEVICE d)
     }
 }
 
-static BOOLEAN SwTouchParse(PSWTOUCH_DEVICE Dev, const UCHAR *Ev)
+/* CONTROLLER_READY resets the scan engine as well as the interrupt enable. */
+static NTSTATUS SwTouchResumeScan(PSWTOUCH_DEVICE Dev)
+{
+    UCHAR Mode[] = {0xc3, 1}, Sense = 0x93, Clear = CMD_CLEAR_STACK;
+    Dev->SeenLevelIrq = FALSE;
+    Dev->IrqBase = Dev->Irqs;
+    NTSTATUS Status = SwTouchXfer(Dev, Mode, sizeof(Mode), NULL, 0);
+    if (NT_SUCCESS(Status)) Status = SwTouchXfer(Dev, &Sense, 1, NULL, 0);
+    if (NT_SUCCESS(Status)) Status = SwTouchXfer(Dev, &Clear, 1, NULL, 0);
+    Dev->ScanResumePending = !NT_SUCCESS(Status);
+    if (NT_SUCCESS(Status)) SwTouchEnableIrq(Dev);
+    return Status;
+}
+
+static BOOLEAN SwTouchParse(PSWTOUCH_DEVICE Dev, const UCHAR *Ev, BOOLEAN *reset)
 {
     ULONG Type = Ev[0] & 0x0F, Id = Ev[0] >> 4;
     USHORT Lx, Ly, X, Y;
     TOUCH_CONTACT *C;
 
     if (Ev[0] == 0x10 && Ev[1] == 0x00) {
-        /* FTM4 ready after an in-D0 reset: its interrupt enable and old
-         * contacts were lost. Confirm another actual IRQ before slowing. */
-        Dev->SeenLevelIrq = FALSE;
-        Dev->IrqBase = Dev->Irqs;
-        SwTouchEnableIrq(Dev);
+        *reset = TRUE; /* The pre-reset FIFO count expires here. */
+        (VOID)SwTouchResumeScan(Dev);
         BOOLEAN release = FALSE;
         for (ULONG i = 0; i < TOUCH_MAX_CONTACTS; ++i) {
             if (Dev->Contacts[i].Active) {
@@ -361,6 +372,7 @@ static BOOLEAN SwTouchServiceLocked(PSWTOUCH_DEVICE Dev, BOOLEAN watchdog)
     if (Dev->Stopping || !Dev->VhfReady || (Dev->ReportPending && !SwTouchSendReport(Dev))) {
         return FALSE;
     }
+    if (Dev->ScanResumePending) return NT_SUCCESS(SwTouchResumeScan(Dev));
     Status = SwTouchXfer(Dev, CountCmd, sizeof(CountCmd), CountBuf, sizeof(CountBuf));
     if (!NT_SUCCESS(Status)) {
         InterlockedIncrement(&Dev->Errors);
@@ -385,9 +397,11 @@ static BOOLEAN SwTouchServiceLocked(PSWTOUCH_DEVICE Dev, BOOLEAN watchdog)
         }
         InterlockedIncrement(&Dev->Events);
         // Preserve the down/up edges of a short tap even in a single FIFO drain.
-        if (SwTouchParse(Dev, Ev) && !SwTouchSendReport(Dev)) {
+        BOOLEAN reset = FALSE;
+        if (SwTouchParse(Dev, Ev, &reset) && !SwTouchSendReport(Dev)) {
             break;
         }
+        if (reset) break;
     }
     /* The startup timer may have drained this same IRQ. A successful
      * count read still establishes the level-triggered interrupt path. */
@@ -548,7 +562,6 @@ static NTSTATUS SwTouchStartPanel(PSWTOUCH_DEVICE Dev)
     UCHAR IdCmd[] = {0xb6, 0, 4}, Info[7] = {0};
     UCHAR Reset[] = {0xb6, 0, 0x28, 0x80}, CountCmd[] = {0xb6, 0, 0x23};
     UCHAR Read = CMD_READ_ONE_EVENT, Event[8], Count[2];
-    UCHAR Mode[] = {0xc3, 1}, Sense = 0x93, Clear = CMD_CLEAR_STACK;
     ULONG Chip, Tries, Index;
     BOOLEAN Ready = FALSE;
     NTSTATUS Status;
@@ -582,11 +595,8 @@ static NTSTATUS SwTouchStartPanel(PSWTOUCH_DEVICE Dev)
     if (!Ready) return STATUS_IO_TIMEOUT;
 
     SwTouchTrace(L"ProbeStage", 3);
-    Status = SwTouchXfer(Dev, Mode, sizeof(Mode), NULL, 0);
-    if (NT_SUCCESS(Status)) Status = SwTouchXfer(Dev, &Sense, 1, NULL, 0);
-    if (NT_SUCCESS(Status)) Status = SwTouchXfer(Dev, &Clear, 1, NULL, 0);
+    Status = SwTouchResumeScan(Dev);
     if (!NT_SUCCESS(Status)) return Status;
-    SwTouchEnableIrq(Dev);
     SwTouchTrace(L"ProbeStage", 4);
     return STATUS_SUCCESS;
 }
