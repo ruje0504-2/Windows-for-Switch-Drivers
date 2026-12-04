@@ -44,6 +44,7 @@ typedef struct SWIFI_STATION_DATA {
     SWIFI_RX_BUFFER Rx[SwifiNumRx];
     LIST_ENTRY FreeRx, ReadyRx, RetryRx;
     WDFTIMER RetryTimer;
+    BOOLEAN RetryArmed; /* ProtocolLock guards the timer and quarantine list. */
     ULONG RxErrorRun;
     USHORT Sequence;
     UCHAR Address[6], Peer[6];
@@ -102,6 +103,7 @@ NTSTATUS SwifiDataBind(SWIFI_DEVICE *Device);
 VOID SwifiDataNotify(PVOID Context);
 swifi_result SwifiDataDispatch(PVOID Context, const uint8_t *Item, size_t Length);
 VOID SwifiDataReset(PVOID Context);
+VOID SwifiDataStopRetries(PVOID Context);
 VOID SwifiDataRelease(PVOID Context);
 /* The association owner calls this only on confirmed firmware state changes.
  * A null peer disconnects. A key update for the same peer keeps its flows. */

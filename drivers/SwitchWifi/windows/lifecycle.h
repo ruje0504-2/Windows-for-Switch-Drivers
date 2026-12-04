@@ -11,6 +11,9 @@ typedef struct SWIFI_HARDWARE_CALLBACKS {
     swifi_ring_handler DispatchData;
     /* <=DISPATCH_LEVEL outside the protocol lock. Complete OS packets here. */
     VOID (*NotifyData)(PVOID Context);
+    /* PASSIVE_LEVEL, before transport quiescence. Join the RX retry timer
+     * and return host-owned quarantined slots under the protocol lock. */
+    VOID (*StopDataRetries)(PVOID Context);
     /* DISPATCH_LEVEL under DataLock, after confirmed hardware stop/reset.
      * Cancel packet ownership into completion lists; do not call the OS yet. */
     VOID (*CancelDataAfterReset)(PVOID Context);

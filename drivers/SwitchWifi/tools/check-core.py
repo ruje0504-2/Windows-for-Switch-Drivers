@@ -52,7 +52,7 @@ if not args.build_only:
 
     station = (root / "windows/station_data.c").read_text()
     rx = station[station.index("enum { RxRetryMs"):station.index("static EVT_WDF_TIMER RetryRx;")]
-    rx += bodies(station, ["VOID RecycleRx(", "VOID QuarantineRx(", "VOID RetryRx(",
+    rx += bodies(station, ["VOID RecycleRx(", "VOID QuarantineRx(", "VOID RetryRx(", "VOID SwifiDataStopRetries(",
         "VOID DropReady(", "VOID RxComplete(", "swifi_result SwifiDataDispatch(",
         "VOID SwifiDataBeginJoin(", "VOID SwifiDataLink(", "VOID AdvanceRx("])
     host_control("receive_reconnect", "receive-path-under-test.inc", rx)

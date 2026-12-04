@@ -37,13 +37,20 @@ static EVT_WDF_TIMER RetryRx;
  * Each slot keeps its own minimum delay even when several errors coalesce. */
 static VOID QuarantineRx(SWIFI_STATION_DATA *D, SWIFI_RX_BUFFER *Slot)
 {
-    BOOLEAN First = IsListEmpty(&D->RetryRx);
+    ++D->Hardware->Transport.RxFirmwareErrors;
+    if (!D->RetryTimer) {
+        /* Stop detached the timer before quiescing the transport DPC. */
+        RecycleRx(D, Slot);
+        return;
+    }
     Slot->State = SwifiRxQuarantined;
     Slot->RetryAt = KeQueryInterruptTime() + RxRetryMs * 10000;
     InsertTailList(&D->RetryRx, &Slot->Link);
-    ++D->Hardware->Transport.RxFirmwareErrors;
     ++D->RxErrorRun;
-    if (First && D->Enabled) WdfTimerStart(D->RetryTimer, WDF_REL_TIMEOUT_IN_MS(RxRetryMs));
+    if (!D->RetryArmed) {
+        D->RetryArmed = TRUE;
+        WdfTimerStart(D->RetryTimer, WDF_REL_TIMEOUT_IN_MS(RxRetryMs));
+    }
 }
 
 static VOID RetryRx(WDFTIMER Timer)
@@ -53,21 +60,51 @@ static VOID RetryRx(WDFTIMER Timer)
     KIRQL Irql;
     ULONG Released = 0;
     KeAcquireSpinLock(&Device->Hw.ProtocolLock, &Irql);
-    if (D->Enabled && D->RxErrorRun < RxErrorLimit && Device->Hw.Transport.Ready) {
+    D->RetryArmed = FALSE;
+    if (D->RetryTimer == Timer && D->RxErrorRun < RxErrorLimit && !IsListEmpty(&D->RetryRx)) {
         ULONGLONG Now = KeQueryInterruptTime();
-        while (!IsListEmpty(&D->RetryRx)) {
+        LONGLONG Due = WDF_REL_TIMEOUT_IN_MS(RxRetryMs);
+        while (D->Enabled && Device->Hw.Transport.Ready && !IsListEmpty(&D->RetryRx)) {
             SWIFI_RX_BUFFER *Slot = CONTAINING_RECORD(D->RetryRx.Flink, SWIFI_RX_BUFFER, Link);
             if (Slot->RetryAt > Now || Released == 32) {
-                WdfTimerStart(Timer, Slot->RetryAt > Now ? -(LONGLONG)(Slot->RetryAt - Now) : -1);
+                Due = Slot->RetryAt > Now ? -(LONGLONG)(Slot->RetryAt - Now) : -1;
                 break;
             }
             RemoveEntryList(&Slot->Link);
             RecycleRx(D, Slot);
             ++Released;
         }
+        if (!IsListEmpty(&D->RetryRx)) {
+            D->RetryArmed = TRUE;
+            WdfTimerStart(Timer, Due);
+        }
     }
     KeReleaseSpinLock(&Device->Hw.ProtocolLock, Irql);
     if (Released) SwifiDataNotify(Device);
+}
+
+VOID SwifiDataStopRetries(PVOID Context)
+{
+    SWIFI_DEVICE *Device = Context;
+    SWIFI_STATION_DATA *D = &Device->Data;
+    KIRQL Irql;
+    KeAcquireSpinLock(&Device->Hw.ProtocolLock, &Irql);
+    WDFTIMER Timer = D->RetryTimer;
+    D->RetryTimer = NULL;
+    D->Enabled = FALSE;
+    KeReleaseSpinLock(&Device->Hw.ProtocolLock, Irql);
+    if (!Timer) return;
+
+    /* No producer can arm the detached timer. Wait without ProtocolLock. */
+    WdfTimerStop(Timer, TRUE);
+    KeAcquireSpinLock(&Device->Hw.ProtocolLock, &Irql);
+    while (!IsListEmpty(&D->RetryRx)) {
+        SWIFI_RX_BUFFER *Slot = CONTAINING_RECORD(RemoveHeadList(&D->RetryRx), SWIFI_RX_BUFFER, Link);
+        RecycleRx(D, Slot);
+    }
+    D->RetryArmed = FALSE;
+    KeReleaseSpinLock(&Device->Hw.ProtocolLock, Irql);
+    WdfObjectDelete(Timer);
 }
 
 static swifi_result Submit(void *Context, uint16_t Ring, const uint8_t *Item, size_t Length)
@@ -342,6 +379,7 @@ NTSTATUS SwifiDataBind(SWIFI_DEVICE *Device)
     InitializeListHead(&D->ReadyRx);
     InitializeListHead(&D->FreeRx);
     InitializeListHead(&D->RetryRx);
+    D->RetryArmed = FALSE;
     D->RxErrorRun = 0;
     D->PacketPath = 0;
     RtlZeroMemory(D->Tx, sizeof(D->Tx));

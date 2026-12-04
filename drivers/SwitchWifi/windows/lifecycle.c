@@ -66,7 +66,8 @@ NTSTATUS SwifiHardwareCreate(WDFDEVICE Device, SWIFI_HARDWARE *H,
     WDF_WORKITEM_CONFIG Config;
     NTSTATUS Status;
     if (!H || !Report || !Callbacks || !Callbacks->CreateAdapter || !Callbacks->DispatchData || !Callbacks->NotifyData ||
-        !Callbacks->CancelDataAfterReset || !Callbacks->ReleaseDataAfterReset || !Callbacks->ScheduleRecovery)
+        !Callbacks->StopDataRetries || !Callbacks->CancelDataAfterReset ||
+        !Callbacks->ReleaseDataAfterReset || !Callbacks->ScheduleRecovery)
         return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(H, sizeof(*H));
     KeInitializeSpinLock(&H->ProtocolLock);
@@ -231,6 +232,7 @@ NTSTATUS SwifiHardwareStop(SWIFI_HARDWARE *H)
     SwifiWdiQuiesce(H->Wdi);
     RtlZeroMemory(&H->FirmwareInfo, sizeof(H->FirmwareInfo));
     if (H->InitializeWork) WdfWorkItemFlush(H->InitializeWork);
+    if (H->DataBound) H->Callbacks.StopDataRetries(H->Context);
     if (H->Transport.Interrupt) {
         SwifiWinQuiesceInterrupts(&H->Transport);
         SwifiReportIo(H->Report, &H->Transport, H->Chip.SharedFlags);

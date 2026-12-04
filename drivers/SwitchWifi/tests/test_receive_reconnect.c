@@ -76,6 +76,7 @@ typedef struct SWIFI_STATION_DATA {
     SWIFI_RX_BUFFER Rx[POOL];
     LIST_ENTRY FreeRx, ReadyRx, RetryRx;
     WDFTIMER RetryTimer;
+    BOOLEAN RetryArmed;
     ULONG RxErrorRun;
     ULONG Epoch, KeyEpoch, TxProgress, RxDrops, PacketPath;
     uint64_t NextLinkCheck;
@@ -96,8 +97,8 @@ struct SWIFI_QUEUE {
     BOOLEAN Cancelling;
 };
 
-static void KeAcquireSpinLock(void *lock, KIRQL *irql) { (void)lock; *irql=0; }
-static void KeReleaseSpinLock(void *lock, KIRQL irql) { (void)lock; (void)irql; }
+static void KeAcquireSpinLock(int *lock, KIRQL *irql) { assert(!*lock); ++*lock; *irql=0; }
+static void KeReleaseSpinLock(int *lock, KIRQL irql) { assert(*lock==1 && !irql); --*lock; }
 static void UpdateEapolEvent(SWIFI_STATION_DATA *d) { (void)d; }
 static void SwifiDataNotify(SWIFI_DEVICE *d) { (void)d; }
 static USHORT Service(SWIFI_STATION_DATA *d) { (void)d; return 0; }
@@ -121,7 +122,14 @@ static ULONGLONG KeQueryInterruptTime(void) { return now; }
 #define WDF_REL_TIMEOUT_IN_MS(ms) (-(LONGLONG)(ms) * 10000)
 #define WdfTimerGetParentObject(t) (t)
 #define SwifiDeviceContext(d) ((SWIFI_DEVICE *)(d))
-static void WdfTimerStart(WDFTIMER t, LONGLONG n) { assert(t && n < 0); due = n; }
+static unsigned starts, stops, deletes;
+static void (*during_stop)(WDFTIMER);
+static void WdfTimerStart(WDFTIMER t, LONGLONG n) { assert(t && n < 0); due = n; ++starts; }
+static void WdfTimerStop(WDFTIMER t, BOOLEAN wait) {
+    assert(t && wait && !SwifiDeviceContext(t)->Hw.ProtocolLock); ++stops;
+    if (during_stop) during_stop(t);
+}
+static void WdfObjectDelete(WDFTIMER t) { assert(t && !SwifiDeviceContext(t)->Hw.ProtocolLock); ++deletes; }
 
 #include "receive-path-under-test.inc"
 
@@ -170,6 +178,62 @@ static swifi_result post(void *c, uint16_t ring, const uint8_t *item, size_t byt
 static void unused_tx(void *c, const swifi_packet_completion *p) { (void)c; (void)p; assert(0); }
 static void unused_flow(void *c, uint16_t r, swifi_flow_state s, int16_t e)
 { (void)c; (void)r; (void)s; (void)e; assert(0); }
+static void completing_during_stop(WDFTIMER timer)
+{
+    SWIFI_DEVICE *dev = timer;
+    unsigned before = starts;
+    RetryRx(timer); /* Callback was already dispatched when Stop detached it. */
+    KIRQL irql;
+    KeAcquireSpinLock(&dev->Hw.ProtocolLock, &irql);
+    QuarantineRx(&dev->Data, &dev->Data.Rx[2]); /* Last in-flight completion. */
+    KeReleaseSpinLock(&dev->Hw.ProtocolLock, irql);
+    assert(starts == before && dev->Data.Rx[2].State == SwifiRxFree);
+}
+
+static void retry_lifetime(void)
+{
+    SWIFI_DEVICE dev = {0};
+    SWIFI_STATION_DATA *d = &dev.Data;
+    d->Hardware = &dev.Hw;
+    d->RetryTimer = &dev;
+    InitializeListHead(&d->FreeRx);
+    InitializeListHead(&d->RetryRx);
+    starts = 0;
+    QuarantineRx(d, &d->Rx[0]); /* First completion while disabled. */
+    QuarantineRx(d, &d->Rx[1]);
+    assert(d->RetryArmed && starts == 1 && due == -200000);
+    now += 200000; RetryRx(&dev);
+    assert(d->RetryArmed && starts == 2 && IsListEmpty(&d->FreeRx));
+    d->Enabled = TRUE; now += 200000; RetryRx(&dev); /* Ready still closed. */
+    assert(d->RetryArmed && starts == 3 && IsListEmpty(&d->FreeRx));
+    dev.Hw.Transport.Ready = TRUE; now += 200000; RetryRx(&dev);
+    assert(!d->RetryArmed && starts == 3 && IsListEmpty(&d->RetryRx));
+    for (unsigned i=0; i<2; ++i) {
+        assert(d->Rx[i].State == SwifiRxFree && RemoveHeadList(&d->FreeRx) == &d->Rx[i].Link);
+        QuarantineRx(d, &d->Rx[i]);
+    }
+    assert(d->RetryArmed && starts == 4);
+    during_stop = completing_during_stop;
+    SwifiDataStopRetries(&dev);
+    during_stop = NULL;
+    assert(!d->Enabled && !d->RetryArmed && !d->RetryTimer && IsListEmpty(&d->RetryRx));
+    for (unsigned i=0; i<3; ++i) {
+        unsigned slot = (i+2)%3;
+        assert(d->Rx[slot].State == SwifiRxFree && RemoveHeadList(&d->FreeRx) == &d->Rx[slot].Link);
+    }
+    SwifiDataStopRetries(&dev); /* PnP stop followed by release. */
+    assert(IsListEmpty(&d->FreeRx) && starts == 4 && stops == 1 && deletes == 1);
+
+    SWIFI_RX_BUFFER burst[33] = {0};
+    d->RetryTimer = &dev; d->Enabled = TRUE;
+    for (unsigned i=0; i<33; ++i) QuarantineRx(d, &burst[i]);
+    now += 200000; RetryRx(&dev);
+    assert(d->RetryArmed && due == -1 && d->RetryRx.Flink == &burst[32].Link);
+    ++now; RetryRx(&dev);
+    assert(!d->RetryArmed && IsListEmpty(&d->RetryRx));
+    for (unsigned i=0; i<33; ++i) assert(RemoveHeadList(&d->FreeRx) == &burst[i].Link);
+    assert(IsListEmpty(&d->FreeRx));
+}
 static void quarantine(void)
 {
     SWIFI_STATION_DATA *d = &device.Data;
@@ -202,7 +266,7 @@ static void quarantine(void)
         if (i == 1) { assert(!d->RxErrorRun); continue; }
         assert(IsListEmpty(&d->FreeRx) && s->State == SwifiRxQuarantined && due == -200000);
         now += 199999; RetryRx(&device); assert(IsListEmpty(&d->FreeRx));
-        ++now; RetryRx(&device);
+        ++now; if (d->RetryArmed) RetryRx(&device);
         assert(IsListEmpty(&d->FreeRx) == (i == 257));
     }
     assert(d->RxErrorRun == 256 && device.Hw.Transport.RxFirmwareErrors == 257);
@@ -255,6 +319,7 @@ int main(void)
     }
     assert(!device.Report.Counts[SwifiRxEtherUncertain]);
     quarantine();
-    puts("PASS: actual RX/join/indication source, retained RXPOST buffers across reconnects, bridged EAPOL and queued-key boundaries; host only");
+    retry_lifetime();
+    puts("PASS: RX/join/indication, timed quarantine through disable/enable, 32-slot wakeup and stop with late completion");
     return 0;
 }

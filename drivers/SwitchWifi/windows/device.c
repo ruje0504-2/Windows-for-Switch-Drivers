@@ -86,7 +86,7 @@ static NTSTATUS Stop(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 static NTSTATUS DeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 {
     static const SWIFI_HARDWARE_CALLBACKS Callbacks = {
-        SwifiCreateAdapter, SwifiDataDispatch, SwifiDataNotify, SwifiDataReset, SwifiDataRelease,
+        SwifiCreateAdapter, SwifiDataDispatch, SwifiDataNotify, SwifiDataStopRetries, SwifiDataReset, SwifiDataRelease,
         SwifiPnpFailure};
     WDF_PNPPOWER_EVENT_CALLBACKS Power;
     WDF_OBJECT_ATTRIBUTES Attributes;
