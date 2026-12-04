@@ -30,13 +30,16 @@ enum { WDI_ASSOC_STATUS_SUCCESS, WDI_ASSOC_STATUS_DISASSOCIATED_BY_HOST = 7,
 enum { SwifiLeaveReadback = 3, SwifiLeaveConfirmed = 4 };
 typedef struct { unsigned Report; } SWIFI_DEVICE;
 static SWIFI_DEVICE owner;
+typedef struct { BOOLEAN Running; } SWIFI_WIN_CONTROL;
+static SWIFI_WIN_CONTROL control;
 typedef struct { UCHAR Peer[6]; } JOIN_CANDIDATE;
 struct SWIFI_JOIN {
     SWIFI_DEVICE *Owner;
     BOOLEAN Online, Leaving, Poisoned;
     ULONGLONG Deadline;
     JOIN_CANDIDATE *Active;
-    void *Control, *Lock;
+    SWIFI_WIN_CONTROL *Control;
+    void *Lock;
     SWIFI_LINK_EVENT PendingDown;
 };
 typedef struct { SWIFI_JOIN *Join; } JOIN_TIMER_CONTEXT, *WDFTIMER;
@@ -92,7 +95,9 @@ static SWIFI_JOIN reset(JOIN_CANDIDATE *Candidate)
     queries = downs = poisons = leaves = read_errors = 0;
     now = 100; query_status = STATUS_SUCCESS; firmware_status = 0; reply_length = 6;
     memset(bssid, 0, sizeof(bssid));
-    SWIFI_JOIN J = {.Owner = &owner, .Online = TRUE, .Leaving = TRUE, .Deadline = now, .Active = Candidate};
+    control.Running = TRUE;
+    SWIFI_JOIN J = {.Owner = &owner, .Online = TRUE, .Leaving = TRUE, .Deadline = now,
+        .Active = Candidate, .Control = &control};
     return J;
 }
 
@@ -158,6 +163,27 @@ int main(void)
     CHECK(!downs && !poisons && read_errors == 1 && j.PendingDown.Reason == 4);
     now = j.Deadline; query_status = STATUS_SUCCESS; JoinTimeout(&timer);
     CHECK(downs == 1 && !poisons && !j.PendingDown.Type);
+    /* A still-associated read contradicts the event. A second failed
+     * read during operation delivers it exactly once; D0 shutdown owns
+     * the teardown if the control transport has already stopped. */
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        j = reset(&candidate); j.Leaving = FALSE; j.Deadline = 0;
+        query_status = STATUS_IO_TIMEOUT;
+        WdfWaitLockAcquire(NULL, NULL);
+        ConfirmLinkDown(&j, &event, FromEvent);
+        ULONGLONG due = j.Deadline;
+        ++now;
+        ConfirmLinkDown(&j, &event, FromEvent);
+        WdfWaitLockRelease(NULL);
+        CHECK(j.Deadline == due && !downs);
+        now = due;
+        if (mode == 0) { query_status = STATUS_SUCCESS; memcpy(bssid, candidate.Peer, 6); }
+        if (mode == 2) control.Running = FALSE;
+        JoinTimeout(&timer); JoinTimeout(&timer);
+        CHECK(queries == 3 && downs == (mode == 1) && !poisons && !j.Deadline && !j.PendingDown.Type);
+        CHECK(read_errors == (mode == 0 ? 2u : 3u));
+        if (mode == 1) CHECK(!j.Active && owner.Report == SwifiLeaveReadback);
+    }
     CHECK(!lock_depth);
     puts("PASS: actual join timeout reads firmware link state before failure; missing events, still-associated, malformed and I/O-failure controls; mocked OS/radio");
     return 0;

@@ -647,8 +647,14 @@ static VOID ConfirmLinkDown(SWIFI_JOIN *J, const SWIFI_LINK_EVENT *Event, SWIFI_
     } else if (!NT_SUCCESS(Status)) {
         SwifiReportCount(&J->Owner->Report, SwifiDownReadFailed);
         if (Check == FromEvent && Event) {
+            BOOLEAN Waiting = J->PendingDown.Type != 0;
             J->PendingDown = *Event;
-            if (!J->Leaving) Arm(J, 250);
+            if (!J->Leaving && !Waiting) Arm(J, 250);
+        } else if (Check == RetryEvent && J->Control->Running) {
+            /* The second read still cannot contradict the saved event.
+             * Record the failed read and deliver the original link reason. */
+            SwifiReportLeave(&J->Owner->Report, SwifiLeaveReadback, Status);
+            Down(J, Reason, Event);
         }
     } else if (!J->Leaving && J->PendingDown.Type) {
         J->PendingDown.Type = 0;
