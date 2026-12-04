@@ -34,6 +34,7 @@ enum { FALSE, TRUE, STATUS_SUCCESS=0, STATUS_WAIT_0=0, STATUS_WAIT_1, STATUS_WAI
        STATUS_DEVICE_BUSY=-1, STATUS_INSUFFICIENT_RESOURCES=-2, STATUS_INVALID_BUFFER_SIZE=-3,
        WaitAny=0, KernelMode=0, Executive=0, IO_NO_INCREMENT=0, STATUS_INVALID_DEVICE_REQUEST=-4,
        SynchronizationTimer=1, SynchronizationEvent=1, OBJ_KERNEL_HANDLE=1, SYNCHRONIZE=2, EX_TIMER_HIGH_RESOLUTION=4 };
+#define max(a,b) ((a)>(b)?(a):(b))
 #define min(a,b) ((a)<(b)?(a):(b))
 #define C_ASSERT(c) _Static_assert(c,#c)
 #define UNREFERENCED_PARAMETER(x) (void)(x)
@@ -76,6 +77,8 @@ typedef struct {
     unsigned pendingDpc, overruns, complete, liveTimer, failTimer, failThread;
     unsigned replyDelay, stopInWait, atWait, joined;
     unsigned silentTail, noRxTimeout, badRequest, truncateTo, flipHeaderAt, flipPayloadAt, latePeer, busyPeerRequests, holdDrag;
+    uint64_t noiseUntil, nextNoise;
+    unsigned noiseError, noiseAttempts, noiseBytes, noiseWaits;
     unsigned shortInputs, shortAccepted, zeroCrc, wrongCrc;
     unsigned readOnlyHome, failSubmit, inlineCredit, count, txBusy, maxReplies;
     int ignoreRts, corrupt, sendReplies, passive, power, ier, lcr, fcr, mcr, error;
@@ -139,6 +142,7 @@ static int KeSetTimer(KTIMER *timer,LARGE_INTEGER delay,void *dpc)
 {
     assert(!irql && timer==&m.d.DeadlineTimer && delay.QuadPart<0 && !dpc);
     assert(!timer->armed && !m.d.SliceTimer->armed);
+    if (m.now<m.noiseUntil) ++m.noiseWaits;
     timer->due=m.now+(uint64_t)-delay.QuadPart;
     if ((uint64_t)-delay.QuadPart==GatherUs*10) ++m.gathers;
     if (m.normalQuantum) {
@@ -322,8 +326,18 @@ static void dispatch(void)
         m.pendingDpc=0; ++m.dpcs; irql=2; NotifyRx(&m.d,&m.d); irql=0;
     }
 }
+static void noise_byte(void)
+{
+    ++m.noiseBytes;
+    if (m.fifoCount<m.fifoDepth) m.fifo[(m.head+m.fifoCount++)%m.fifoDepth]=0x33;
+    m.error|=(int)m.noiseError;
+    m.lastChar=m.now;
+}
 static void advance(void)
 {
+    if (m.now<m.noiseUntil && m.now>=m.nextNoise) {
+        noise_byte(); m.nextNoise=m.now+CharTicks;
+    }
     if (m.offset<m.length && m.now>=m.nextChar) {
         if (!m.ignoreRts && m.mcr==0x62 && m.fifoCount>=m.rtsAt) {
             ++m.blocked; /* peer stops at selected threshold incl. in-flight bytes */
@@ -378,7 +392,18 @@ static int VhfReadReportSubmit(void *p,HID_XFER_PACKET *x)
     return 0;
 }
 static void YieldProcessor(void) { assert(!irql); m.spinTicks+=CharTicks; m.now+=CharTicks; advance(); }
+/* SioCommand is the first operation in the production Transmit. Count entry
+ * attempts, including preflights which consume errors and send no bytes. */
+static void count_command(UCHAR command,UCHAR out[SioHeaderBytes])
+{
+    if (m.now<m.noiseUntil) {
+        ++m.noiseAttempts; m.now+=CharTicks; noise_byte();
+    }
+    SioCommand(command,out);
+}
+#define SioCommand count_command
 #include "driver.inc"
+#undef SioCommand
 
 static void setup(int passive)
 {
@@ -736,6 +761,28 @@ static void crc_learning(void)
     puts("PASS N1 zero/incorrect CRC 100/100 each, drag retained; 4+miss+8 locks at 13, 32-frame limit, D0 reset, legacy and CRC IOCTLs");
 }
 
+static void noise_backoff(void)
+{
+    const unsigned errors[]={0x08,0x10,0};
+    for (unsigned i=0;i<3;++i) {
+        setup(0); m.d.Command=SioInput; m.noiseError=errors[i];
+        m.noiseUntil=m.now+MS_TO_100NS(50);
+        simulate(80);
+        assert(m.noiseBytes>=4900 && m.noiseAttempts<=25 && m.noiseWaits<=80);
+        assert(m.complete>=2 && !m.inits && m.inputAt[0]>=m.noiseUntil);
+        if (errors[i]) assert(m.d.RxLosses);
+        printf("PASS N3 50 ms noise LSR=0x%x: %u bytes, %u Transmit attempts, %u ordinary arms, input recovered\n",
+               errors[i],m.noiseBytes,m.noiseAttempts,m.noiseWaits);
+        stop_sim();
+    }
+    setup(0); m.d.Command=SioInput; m.d.RxLost=1;
+    ParseRing(&m.d); assert(!m.d.Awaiting && !m.d.Stream.used && m.d.LastRxProgress==m.now);
+    assert(RequestDue(&m.d)==m.now+MS_TO_100NS(2));
+    m.now+=MS_TO_100NS(5); m.fifoCount=1; m.fifo[0]=0x42;
+    Transmit(&m.d); assert(m.d.LastRxProgress==m.now && RequestDue(&m.d)==m.now+MS_TO_100NS(2));
+    stop_sim();
+}
+
 static void single_lost_input(void)
 {
     const unsigned lengths[] = {0,1,29,194,WireBytes};
@@ -862,5 +909,5 @@ int main(int argc,char **argv)
     assert(!strcmp(argv[1],"transport"));
     cadence(0); cadence(1);
     for (int p=0;p<=1;++p) for (int a=0;a<=1;++a) rates(p,a);
-    adverse(); hid_wake(); timer_scope(); recover_passive(); short_pio_recovery(); payload_crc(); crc_learning(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
+    adverse(); hid_wake(); timer_scope(); recover_passive(); short_pio_recovery(); payload_crc(); crc_learning(); noise_backoff(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
 }

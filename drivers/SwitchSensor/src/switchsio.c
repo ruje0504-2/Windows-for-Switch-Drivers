@@ -389,6 +389,7 @@ static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
     if (D->Command != SioInput) {
         if (!D->Awaiting) return;
         D->LastReply = Now;
+        D->LastRxProgress = 0; /* accepted packet closes this RX burst */
         D->Awaiting = FALSE;
         D->Command = D->Command == SioInit ? SioVersion : SioInput;
         D->NextSend = 0;
@@ -405,6 +406,7 @@ static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
     FinishPioInput(D, valid);
     if (!valid) return;
     D->LastReply = Now;
+    D->LastRxProgress = 0;
     D->Awaiting = FALSE;
     InterlockedIncrement(&D->InputFrames);
     SampleHome(D);
@@ -558,7 +560,8 @@ static VOID ParseRing(SIO_DEVICE *d)
     UCHAR bytes[128];
     for (ULONG copied = 0; copied < RxCapacity; copied += sizeof(bytes)) {
         WdfInterruptAcquireLock(d->Interrupt);
-        if (d->RxLost) {
+        BOOLEAN lost = d->RxLost;
+        if (lost) {
             d->RxHead = d->RxCount = 0;
             d->RxLost = FALSE;
             d->PioRequest = FALSE;
@@ -571,8 +574,12 @@ static VOID ParseRing(SIO_DEVICE *d)
         d->RxHead = (d->RxHead + count) % RxCapacity;
         d->RxCount -= count;
         WdfInterruptReleaseLock(d->Interrupt);
-        if (count) d->LastRxProgress = Now100ns();
+        ULONGLONG received = (lost || count) ? Now100ns() : 0;
+        if (lost) d->LastRxProgress = received;
         for (ULONG i = 0; i < count; ++i) {
+            /* A valid frame clears progress. Subsequent bytes in the same
+             * batch begin a new quiet interval, even if they are just noise. */
+            d->LastRxProgress = received;
             if (SioPush(&d->Stream, bytes[i])) {
                 if (KeReadStateEvent(&d->StopEvent)) return;
                 Frame(d, Now100ns());
@@ -688,7 +695,10 @@ static VOID Transmit(SIO_DEVICE *d)
     BOOLEAN window = ready && d->Command == SioInput && d->PassiveEnabled;
     d->FirstBurst = window;
     WdfInterruptReleaseLock(d->Interrupt);
-    if (pending) return;  /* let Poll parse staged bytes before advancing any deadline */
+    if (pending) {
+        d->LastRxProgress = Now100ns();
+        return; /* parse before retry; errors and stray bytes also require quiet */
+    }
     if (!ready) {
         d->NextSend = Now100ns() + MS_TO_100NS(d->Command == SioInit ? 100 : SioFastMs);
         return;
@@ -709,11 +719,8 @@ static VOID Transmit(SIO_DEVICE *d)
 
 static ULONGLONG RequestDue(SIO_DEVICE *d)
 {
-    if (d->Awaiting || d->Stream.used) {
-        ULONGLONG quiet = d->LastRxProgress + MS_TO_100NS(RxStallMs);
-        if (quiet > d->NextSend) return quiet;
-    }
-    return d->NextSend;
+    ULONGLONG quiet = d->LastRxProgress + MS_TO_100NS(RxStallMs);
+    return max(quiet, d->NextSend);
 }
 
 /* Only a new, incomplete input frame benefits from the short gather delay.
@@ -770,7 +777,13 @@ static VOID Poll(PVOID context)
             continue;
         }
         if (d->Command != SioInit) due = min(due, d->LastReply + MS_TO_100NS(ResponseMs));
-        WaitForWork(d, due);
+        ULONGLONG quiet = d->LastRxProgress + MS_TO_100NS(RxStallMs);
+        if (d->LastRxProgress && !d->Stream.used && now < quiet) {
+            /* Leave new noise in the IRQ ring until the backoff expires.
+             * The empty-to-nonempty DPC coalesces, HID credits still drain. */
+            ULONGLONG retry = min(due, quiet);
+            while (WaitUntil(d, retry) == STATUS_WAIT_2) DrainHid(d);
+        } else WaitForWork(d, due);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
