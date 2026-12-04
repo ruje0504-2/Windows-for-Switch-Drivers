@@ -47,11 +47,12 @@ typedef struct {
     pthread_cond_t changed;
     pthread_t thread;
     uint64_t now, stopAt, nextChar, lastChar, late, timerFloor, activityAt, releaseAt;
-    uint64_t inputAt[MaxTx], initAt[MaxTx], spinTicks;
+    uint64_t inputAt[MaxTx], initAt[MaxTx], spinTicks, firstValidAt;
     unsigned inputs, inits, versions, irqCount, dpcs, waits, expiries, blocked, maxFifo;
     unsigned txUsed, length, offset, fifoDepth, fifoCount, head, rtsAt, mtu;
     unsigned pendingDpc, overruns, complete, liveTimer, failTimer, failThread;
     unsigned replyDelay, stopInWait, atWait, joined;
+    unsigned silentTail, noRxTimeout;
     unsigned readOnlyHome, failSubmit, inlineCredit, count, txBusy, maxReplies;
     int ignoreRts, corrupt, sendReplies, passive, power, ier, lcr, fcr, mcr, error;
     uint8_t tx[8], wire[216], fifo[32], reports[128][12];
@@ -218,7 +219,7 @@ static void WriteReg(SIO_DEVICE *d,unsigned reg,unsigned value)
 static void dispatch(void)
 {
     if (m.ier && (m.error || m.fifoCount>=8 ||
-                  (m.fifoCount && m.now>=m.lastChar+4*CharTicks))) {
+                  (!m.noRxTimeout && m.fifoCount && m.now>=m.lastChar+4*CharTicks))) {
         WdfInterruptAcquireLock(&m.d);
         assert(Receive(&m.d,0)); ++m.irqCount;
         WdfInterruptReleaseLock(&m.d);
@@ -240,6 +241,9 @@ static void advance(void)
                 if (m.fifoCount>m.maxFifo) m.maxFifo=m.fifoCount;
             }
             m.nextChar=m.now+CharTicks; m.lastChar=m.now;
+            if (m.silentTail && m.inputs==1 && m.offset==WireBytes-m.silentTail) {
+                m.nextChar=m.d.SentAt+RxWindowUs*10-(m.silentTail+5)*CharTicks;
+            }
         }
     }
     dispatch();
@@ -260,6 +264,7 @@ static void SampleHome(SIO_DEVICE *d)
     assert(!irql && d->IrqOn && d->Stream.total==WireBytes);
     assert(!memcmp(d->Stream.bytes,m.wire,WireBytes));
     assert(d->Stream.bytes[6]==SioCrc8(d->Stream.bytes+8,WireBytes-8));
+    if (!m.complete) m.firstValidAt=m.now;
     ++m.complete;
     d->HomeDown=m.readOnlyHome && m.now>=m.activityAt && m.now<m.releaseAt;
 }
@@ -443,6 +448,33 @@ static void adverse(void)
     puts("PASS RTS backpressure, delayed scheduling, peer ignoring RTS, timeout recovery, partial/invalid/late and unsolicited frames");
 }
 
+/* A UART may not replay an RX timeout that elapsed while IER was masked. */
+static void silent_fifo_tail(void)
+{
+    for (unsigned tail=1;tail<8;++tail) {
+        setup(1);
+        m.d.Command=SioInput; m.silentTail=tail; m.noRxTimeout=1;
+        simulate(24);
+        assert(m.inputs>=2 && m.complete>=1 && !m.d.RxLosses && m.inits==0);
+        assert(m.firstValidAt==m.inputAt[0]+RxWindowUs*10);
+        assert(m.inputAt[1]-m.inputAt[0]==MS_TO_100NS(8));
+        stop_sim();
+
+        setup(0);
+        m.d.Command=SioInput; m.noRxTimeout=1; packet(SioInput,1);
+        for (unsigned i=0;i<WireBytes-tail;++i) assert(!SioPush(&m.d.Stream,m.wire[i]));
+        m.offset=m.length; m.fifoCount=tail;
+        memcpy(m.fifo,m.wire+WireBytes-tail,tail);
+        dispatch(); assert(!m.irqCount);
+        Transmit(&m.d);
+        assert(m.d.RxCount==tail && !m.fifoCount && !m.inputs);
+        ParseRing(&m.d); assert(m.complete==1 && !m.d.Stream.used);
+        Transmit(&m.d); assert(m.inputs==1 && !m.d.RxLosses);
+        stop_sim();
+    }
+    puts("PASS P1-1 all 1..7 stranded tail lengths at unmask and pre-TX, no retrigger, full frame and next send");
+}
+
 static void threaded_stop(void)
 {
     for (unsigned i=0;i<48;++i) {
@@ -506,5 +538,5 @@ int main(int argc,char **argv)
     assert(!strcmp(argv[1],"transport"));
     cadence(0); cadence(1);
     for (int p=0;p<=1;++p) for (int a=0;a<=1;++a) rates(p,a);
-    adverse(); threaded_stop(); return 0;
+    adverse(); silent_fifo_tail(); threaded_stop(); return 0;
 }

@@ -398,6 +398,22 @@ static VOID SetRxIrq(SIO_DEVICE *d, BOOLEAN on)
     d->IrqOn = on;
 }
 
+/* LSR reads acknowledge line errors. Consume the caller's first status and
+ * keep the same 32-byte DIRQL limit at the ISR and both ownership handoffs. */
+static VOID DrainFifoLocked(SIO_DEVICE *d, ULONG status)
+{
+    for (ULONG i = 0; i < RxSliceBytes; ++i) {
+        if (i) status = ReadReg(d, Lsr);
+        if (status & 0x1e) MarkRxLost(d);
+        if (!(status & 1)) break;
+        UCHAR byte = (UCHAR)ReadReg(d, Data);
+        if (d->RxCount < RxCapacity) {
+            d->Rx[(d->RxHead + d->RxCount) % RxCapacity] = byte;
+            ++d->RxCount;
+        } else MarkRxLost(d);
+    }
+}
+
 static BOOLEAN Receive(WDFINTERRUPT interrupt, ULONG message)
 {
     SIO_DEVICE *d = SioDevice(WdfInterruptGetDevice(interrupt));
@@ -411,16 +427,7 @@ static BOOLEAN Receive(WDFINTERRUPT interrupt, ULONG message)
         return TRUE;
     }
     BOOLEAN empty = !d->RxCount && !d->RxLost;
-    for (ULONG i = 0; i < RxSliceBytes; ++i) {
-        ULONG status = ReadReg(d, Lsr);
-        if (status & 0x1e) MarkRxLost(d);
-        if (!(status & 1)) break;
-        UCHAR byte = (UCHAR)ReadReg(d, Data);
-        if (d->RxCount < RxCapacity) {
-            d->Rx[(d->RxHead + d->RxCount) % RxCapacity] = byte;
-            ++d->RxCount;
-        } else MarkRxLost(d);
-    }
+    DrainFifoLocked(d, ReadReg(d, Lsr));
     if (empty && (d->RxCount || d->RxLost)) (VOID)WdfInterruptQueueDpcForIsr(interrupt);
     return TRUE;
 }
@@ -550,7 +557,10 @@ static VOID ReceiveWindow(SIO_DEVICE *d, ULONG period)
     BOOLEAN stop = d->Stopping;
     d->FirstBurst = FALSE;
     if (damaged) MarkRxLost(d);
-    if (!stop && !d->IrqOn) SetRxIrq(d, TRUE);
+    if (!stop && !d->IrqOn) {
+        SetRxIrq(d, TRUE);
+        DrainFifoLocked(d, ReadReg(d, Lsr));
+    }
     WdfInterruptReleaseLock(d->Interrupt);
     if (stop) return;
     if (complete) Frame(d, Now100ns()); /* GPIO, VHF and registry I/O only after unmask */
@@ -578,12 +588,15 @@ static VOID Transmit(SIO_DEVICE *d)
     SioCommand(d->Command, command);
     WdfInterruptAcquireLock(d->Interrupt);
     ULONG status = ReadReg(d, Lsr); /* reading LSR can acknowledge a line error */
-    if (status & 0x1e) MarkRxLost(d);
+    if (!d->Stopping && !d->RxCount) DrainFifoLocked(d, status);
+    else if (status & 0x1e) MarkRxLost(d);
+    BOOLEAN pending = d->RxCount || d->RxLost;
     BOOLEAN ready = (status & 0x20) != 0 && !(status & 0x1f) && !d->Stopping &&
-                    !d->RxLost && !d->RxCount && !d->Stream.used;
+                    !pending && !d->Stream.used;
     BOOLEAN window = ready && d->Command == SioInput && d->PassiveEnabled;
     d->FirstBurst = window;
     WdfInterruptReleaseLock(d->Interrupt);
+    if (pending) return;  /* let Poll parse staged bytes before advancing any deadline */
     if (!ready) {
         ULONGLONG now = Now100ns();
         if (!d->TxBlockedSince) d->TxBlockedSince = now;
