@@ -9,7 +9,7 @@
 #include "sio_protocol.h"
 
 enum { Data = 0, Ier, Fifo, Lcr, Mcr, Lsr, Msr, Scratch, Irda };
-enum { RxCapacity = 1024, ResponseMs = 300, HidDepth = 64, RxIer = 0x15,
+enum { RxCapacity = 1024, ResponseMs = 300, RxStallMs = 2, HidDepth = 64, RxIer = 0x15,
        RxSliceBytes = 32, RxSliceUs = 200, RxWindowUs = 7500, IdleWindowUs = 12000, GatherUs = 2010,
        CoarseWaitUs = 600, CoarseFillUs = 200, MaxFills = 4 };
 #define MS_TO_100NS(ms) ((ULONGLONG)(ms) * 10000)
@@ -66,7 +66,7 @@ typedef struct {
     BOOLEAN Awaiting, SentInput;
     SIO_STREAM Stream;      /* single PASSIVE owner, joined before D0 exit */
     UCHAR Command;
-    ULONGLONG SentAt, NextSend, NextVhf, TxBlockedSince;
+    ULONGLONG SentAt, NextSend, NextVhf, LastReply, LastRxProgress;
     BOOLEAN HomeDown, Delivered;
     PAD_REPORT LastPad;
     ULONGLONG LastMouseTime;
@@ -340,6 +340,7 @@ static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
     if (P[1] != (D->Command | SioAck) || P[4] != 0) return;
     if (D->Command != SioInput) {
         if (!D->Awaiting) return;
+        D->LastReply = Now;
         D->Awaiting = FALSE;
         D->Command = D->Command == SioInit ? SioVersion : SioInput;
         D->NextSend = 0;
@@ -349,6 +350,7 @@ static VOID Frame(SIO_DEVICE *D, ULONGLONG Now)
     SIO_PAD Pad;
     SIO_MOTION Motion;
     if (!SioInputReport(P + SioHeaderBytes, D->Stream.total - SioHeaderBytes, &Pad, &Motion)) return;
+    D->LastReply = Now;
     D->Awaiting = FALSE;
     InterlockedIncrement(&D->InputFrames);
     SampleHome(D);
@@ -489,6 +491,7 @@ static VOID ParseRing(SIO_DEVICE *d)
         d->RxHead = (d->RxHead + count) % RxCapacity;
         d->RxCount -= count;
         WdfInterruptReleaseLock(d->Interrupt);
+        if (count) d->LastRxProgress = Now100ns();
         for (ULONG i = 0; i < count; ++i) {
             if (SioPush(&d->Stream, bytes[i])) {
                 if (KeReadStateEvent(&d->StopEvent)) return;
@@ -516,14 +519,14 @@ static BOOLEAN WaitForBurst(SIO_DEVICE *d, ULONGLONG deadline)
 static VOID ReceiveWindow(SIO_DEVICE *d, ULONG period)
 {
     ULONG windowUs = period == SioFastMs ? RxWindowUs : IdleWindowUs;
-    ULONGLONG deadline = d->SentAt + windowUs * 10ULL;
+    ULONGLONG deadline = min(d->SentAt + windowUs * 10ULL, d->LastReply + MS_TO_100NS(ResponseMs));
     unsigned budget = sizeof(d->Stream.bytes);
     BOOLEAN complete = FALSE, damaged = FALSE, coarse = FALSE;
     unsigned fills = 0;
     InterlockedIncrement(&d->PassiveWindows);
     BOOLEAN owned = WaitForBurst(d, deadline);
     while (owned && budget && Now100ns() < deadline && !KeReadStateEvent(&d->StopEvent)) {
-        unsigned n;
+        unsigned before = budget, n;
         for (n = 0; n < RxSliceBytes && budget; ++n) {
             ULONG status = ReadReg(d, Lsr);
             damaged = (status & 0x1e) != 0;
@@ -532,6 +535,7 @@ static VOID ReceiveWindow(SIO_DEVICE *d, ULONG period)
             complete = (BOOLEAN)SioPush(&d->Stream, (UCHAR)ReadReg(d, Data));
             if (complete) break;
         }
+        if (budget != before) d->LastRxProgress = Now100ns();
         if (complete || damaged) break;
         if (n < RxSliceBytes && budget) {
             ULONGLONG now = Now100ns();
@@ -578,7 +582,7 @@ static VOID ResetLink(SIO_DEVICE *d)
     d->Command = SioInit;
     d->SentInput = d->Awaiting = FALSE;
     d->Stream.used = 0;
-    d->TxBlockedSince = d->NextSend = 0;
+    d->NextSend = 0;
     TraceState(d, SioInit);
 }
 
@@ -591,22 +595,23 @@ static VOID Transmit(SIO_DEVICE *d)
     if (!d->Stopping && !d->RxCount) DrainFifoLocked(d, status);
     else if (status & 0x1e) MarkRxLost(d);
     BOOLEAN pending = d->RxCount || d->RxLost;
-    BOOLEAN ready = (status & 0x20) != 0 && !(status & 0x1f) && !d->Stopping &&
-                    !pending && !d->Stream.used;
+    /* Poll has waited for the request deadline and for any partial reply to
+     * go quiet. Check both FIFO and ring before retiring that transaction. */
+    if (!pending && !d->Stopping) {
+        d->Awaiting = FALSE;
+        d->Stream.used = 0;
+    }
+    BOOLEAN ready = (status & 0x20) != 0 && !(status & 0x1f) && !d->Stopping && !pending;
     BOOLEAN window = ready && d->Command == SioInput && d->PassiveEnabled;
     d->FirstBurst = window;
     WdfInterruptReleaseLock(d->Interrupt);
     if (pending) return;  /* let Poll parse staged bytes before advancing any deadline */
     if (!ready) {
-        ULONGLONG now = Now100ns();
-        if (!d->TxBlockedSince) d->TxBlockedSince = now;
-        if (now - d->TxBlockedSince >= MS_TO_100NS(ResponseMs)) ResetLink(d);
-        d->NextSend = now + MS_TO_100NS(d->Command == SioInit ? 100 : SioFastMs);
+        d->NextSend = Now100ns() + MS_TO_100NS(d->Command == SioInit ? 100 : SioFastMs);
         return;
     }
     for (unsigned i = 0; i < sizeof(command); ++i) WriteReg(d, Data, command[i]);
     d->SentAt = Now100ns();
-    d->TxBlockedSince = 0;
     d->Awaiting = TRUE;
     if (d->Command == SioInput) {
         d->SentInput = TRUE;
@@ -615,12 +620,16 @@ static VOID Transmit(SIO_DEVICE *d)
         else InterlockedIncrement(&d->IdleRequests);
         d->NextSend = d->SentAt + MS_TO_100NS(period);
         if (window) ReceiveWindow(d, period);
-    }
+    } else d->NextSend = d->SentAt + MS_TO_100NS(100);
 }
 
-static ULONGLONG ReplyDeadline(SIO_DEVICE *d)
+static ULONGLONG RequestDue(SIO_DEVICE *d)
 {
-    return d->SentAt + MS_TO_100NS(d->Command == SioInit ? 100 : ResponseMs);
+    if (d->Awaiting || d->Stream.used) {
+        ULONGLONG quiet = d->LastRxProgress + MS_TO_100NS(RxStallMs);
+        if (quiet > d->NextSend) return quiet;
+    }
+    return d->NextSend;
 }
 
 static VOID Poll(PVOID context)
@@ -629,18 +638,26 @@ static VOID Poll(PVOID context)
     while (!KeReadStateEvent(&d->StopEvent)) {
         ParseRing(d);
         ULONGLONG now = Now100ns();
-        if (d->Awaiting && now >= ReplyDeadline(d)) {
-            ResetLink(d);
+        if (d->Command != SioInit && now >= d->LastReply + MS_TO_100NS(ResponseMs)) {
+            /* A final sub-trigger suffix can complete a valid reply at the
+             * watchdog boundary, even on a UART that never repeats timeout. */
+            WdfInterruptAcquireLock(d->Interrupt);
+            if (d->IrqOn && !d->Stopping) DrainFifoLocked(d, ReadReg(d, Lsr));
+            WdfInterruptReleaseLock(d->Interrupt);
+            ParseRing(d);
+            now = Now100ns();
+            if (now >= d->LastReply + MS_TO_100NS(ResponseMs)) ResetLink(d);
         } else if (d->Command != SioInput && d->Vhf &&
                    (d->MouseButtons || d->Pointer.sentArrows || d->Pointer.osk == SioOskRelease)) {
             Neutral(d);
         }
         DrainHid(d);
-        if (!d->Awaiting && now >= d->NextSend && !KeReadStateEvent(&d->StopEvent)) {
+        ULONGLONG due = RequestDue(d);
+        if (now >= due && !KeReadStateEvent(&d->StopEvent)) {
             Transmit(d);
             continue;
         }
-        ULONGLONG due = d->Awaiting ? ReplyDeadline(d) : d->NextSend;
+        if (d->Command != SioInit) due = min(due, d->LastReply + MS_TO_100NS(ResponseMs));
         if (WaitUntil(d, due, TRUE) == STATUS_WAIT_2) {
             /* Coalesce the first IRQ burst with the rest of a normal frame.
              * Never postpone an earlier command or link deadline. */
@@ -688,7 +705,7 @@ static NTSTATUS EnterD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     D->Cadence.neutral = FALSE;
     D->RxLost = D->Delivered = D->HomeDown = FALSE;
     D->Command = SioInit;
-    D->TxBlockedSince = D->SentAt = D->NextSend = D->NextVhf = D->LastMouseTime = 0;
+    D->LastReply = D->LastRxProgress = D->SentAt = D->NextSend = D->NextVhf = D->LastMouseTime = 0;
     D->SentInput = D->Awaiting = FALSE;
     InterlockedExchange(&D->PassiveEnabled, PassiveConfigured(Device));
     SioPointerResync(&D->Pointer);

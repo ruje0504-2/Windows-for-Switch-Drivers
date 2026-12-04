@@ -52,7 +52,7 @@ typedef struct {
     unsigned txUsed, length, offset, fifoDepth, fifoCount, head, rtsAt, mtu;
     unsigned pendingDpc, overruns, complete, liveTimer, failTimer, failThread;
     unsigned replyDelay, stopInWait, atWait, joined;
-    unsigned silentTail, noRxTimeout;
+    unsigned silentTail, noRxTimeout, badRequest, truncateTo, flipHeaderAt, latePeer, busyPeerRequests, holdDrag;
     unsigned readOnlyHome, failSubmit, inlineCredit, count, txBusy, maxReplies;
     int ignoreRts, corrupt, sendReplies, passive, power, ier, lcr, fcr, mcr, error;
     uint8_t tx[8], wire[216], fifo[32], reports[128][12];
@@ -167,13 +167,14 @@ static void packet(unsigned cmd,int active)
     m.wire[0]=0x92; m.wire[1]=(uint8_t)(cmd|SioAck); m.wire[2]=(uint8_t)(m.length-8);
     if (cmd==SioInput) {
         uint8_t *p=m.wire+8;
-        p[0]=(uint8_t)m.inputs; p[3]=active?4:0;
+        p[0]=(uint8_t)m.inputs; p[3]=active?(m.holdDrag?0x84:4):0;
         p[7]=p[10]=8; p[8]=p[11]=0x80; p[12]=0x1f;
         for (unsigned i=13;i<193;++i) p[i]=(uint8_t)(i*7+p[0]);
         m.wire[6]=SioCrc8(p,193);
     }
     m.wire[7]=SioCrc8(m.wire,7);
-    if (cmd==SioInput && m.corrupt) m.wire[7]^=0x80;
+    if (cmd==SioInput && (m.corrupt || (m.flipHeaderAt && m.inputs==m.flipHeaderAt))) m.wire[7]^=0x80;
+    if (cmd==SioInput && m.inputs==m.badRequest && m.truncateTo) m.length=m.truncateTo;
     if (cmd==SioInput && m.mtu && m.length>m.mtu) m.length=m.mtu;
     m.nextChar=m.now+(8*CharTicks)+m.replyDelay+CharTicks;
 }
@@ -184,6 +185,8 @@ static void on_command(void)
     if (cmd==SioInput) {
         assert(m.inputs<MaxTx);
         m.inputAt[m.inputs++]=m.now;
+        if (m.offset<m.length && m.latePeer) { ++m.busyPeerRequests; return; }
+        if (m.inputs==m.badRequest && !m.truncateTo) return;
         if (!m.sendReplies || (m.maxReplies && m.inputs>m.maxReplies)) return;
     } else if (cmd==SioInit) {
         assert(m.inits<MaxTx); m.initAt[m.inits++]=m.now;
@@ -303,6 +306,8 @@ static void finish(void)
 }
 static void simulate(unsigned durationMs)
 {
+    /* Tests that begin directly in input mode assume a preceding Version ACK. */
+    if (m.d.Command==SioInput && !m.d.LastReply) m.d.LastReply=m.now;
     m.stopAt=m.now+MS_TO_100NS(durationMs);
     assert(!Start(&m.d,0)); assert(!pthread_join(m.thread,NULL)); m.joined=1;
     /* The time-limited simulation has already joined this handle. */
@@ -393,33 +398,34 @@ static void adverse(void)
 
     setup(1); m.d.Command=SioInput; m.late=MS_TO_100NS(3); m.ignoreRts=1;
     simulate(380); assert(m.overruns && m.d.RxLosses==1 && !m.d.PassiveEnabled);
-    assert(m.inits==1 && m.versions==1 && m.complete && m.complete<m.inputs);
+    assert(!m.inits && !m.versions && m.complete && m.complete<m.inputs);
     stop_sim();
 
     setup(1); m.d.Command=SioInput; m.sendReplies=0;
     simulate(350);
-    assert(m.inputs==2 && m.inits==1 && m.versions==1 && !m.complete && !m.d.PassiveEnabled);
+    assert(m.inputs>=38 && m.inits==1 && m.versions==1 && !m.complete && !m.d.PassiveEnabled);
     assert(m.initAt[0]-m.inputAt[0]==MS_TO_100NS(ResponseMs) && m.d.WindowTimeouts==1 && !m.d.RxLosses);
     stop_sim();
 
-    /* A genuine held button is released when the next reply disappears. */
+    /* A held button is released after 300 ms without any valid reply. */
     setup(1); m.d.Command=SioInput; m.maxReplies=1; m.activityAt=1; m.releaseAt=UINT64_MAX;
     simulate(350); assert(m.complete==1 && m.inits==1 && !m.d.LastPad.Buttons && !m.d.Sensor.Flags);
     assert(m.d.LastPad.Hat==SioNeutralHat && !m.d.MouseButtons);
+    assert(m.initAt[0]==m.firstValidAt+MS_TO_100NS(ResponseMs));
     stop_sim();
 
     setup(1); m.d.Command=SioInput; m.mtu=29;
     simulate(360); assert(!m.complete && m.inits==1 && !m.d.RxLosses);
-    assert(m.inputs==2 && m.inputAt[1]-m.inputAt[0]>=MS_TO_100NS(ResponseMs));
+    assert(m.inputs>=38 && m.inputAt[1]-m.inputAt[0]==MS_TO_100NS(8));
     stop_sim();
 
     setup(1); m.d.Command=SioInput; m.corrupt=1;
     simulate(350); assert(!m.complete && m.inits==1 && !m.d.RxLosses);
     stop_sim();
 
-    setup(1); m.d.Command=SioInput; m.replyDelay=MS_TO_100NS(10);
+    setup(1); m.d.Command=SioInput; m.replyDelay=MS_TO_100NS(10); m.latePeer=1;
     simulate(100); assert(!m.d.PassiveEnabled && m.d.WindowTimeouts==1 && !m.d.RxLosses && m.complete);
-    assert(!m.inits && m.inputs-m.complete<=1);
+    assert(!m.inits && m.busyPeerRequests && m.inputs-m.complete-m.busyPeerRequests<=1);
     stop_sim();
 
     setup(1); m.d.Command=SioInput;
@@ -446,6 +452,40 @@ static void adverse(void)
     assert(!m.inputs && !m.inits && m.d.Command==SioInit && m.waits<50);
     stop_sim();
     puts("PASS RTS backpressure, delayed scheduling, peer ignoring RTS, timeout recovery, partial/invalid/late and unsolicited frames");
+}
+
+static void single_lost_input(void)
+{
+    const unsigned lengths[] = {0,1,29,194,WireBytes};
+    for (int passive=0;passive<=1;++passive) {
+        for (unsigned i=0;i<sizeof(lengths)/sizeof(*lengths);++i) {
+            setup(passive);
+            m.d.Command=SioInput;
+            m.activityAt=m.now+MS_TO_100NS(6); m.releaseAt=UINT64_MAX; m.holdDrag=1;
+            if (lengths[i]==WireBytes) m.flipHeaderAt=3;
+            else { m.badRequest=3; m.truncateTo=lengths[i]; }
+            simulate(48);
+            assert(m.inputs==6 && m.complete==5 && !m.inits && !m.versions);
+            assert(m.inputAt[3]-m.inputAt[2]==MS_TO_100NS(SioFastMs));
+            assert(m.d.LastPad.Buttons && m.d.MouseButtons && m.d.Sensor.Samples==5*15);
+            unsigned padHeld=0, mouseHeld=0;
+            for (unsigned r=0;r<m.count;++r) {
+                if (m.reports[r][0]==1) {
+                    assert(!padHeld || m.reports[r][1]); padHeld|=m.reports[r][1];
+                } else if (m.reports[r][0]==2) {
+                    assert(!mouseHeld || m.reports[r][1]); mouseHeld|=m.reports[r][1];
+                }
+            }
+            assert(padHeld && mouseHeld);
+            stop_sim();
+        }
+    }
+    setup(1); m.d.Command=SioInput; m.replyDelay=65000;
+    simulate(60); assert(m.complete>=5 && !m.inits && !m.versions && !m.busyPeerRequests);
+    assert(m.inputAt[1]>=m.firstValidAt && m.firstValidAt>m.inputAt[0]+MS_TO_100NS(8));
+    stop_sim();
+    puts("PASS P1-2 drop, bad header, stalled 1/29/194 B, and progressing over-deadline reply; held pad/drag survive one miss in both modes");
+
 }
 
 /* A UART may not replay an RX timeout that elapsed while IER was masked. */
@@ -538,5 +578,5 @@ int main(int argc,char **argv)
     assert(!strcmp(argv[1],"transport"));
     cadence(0); cadence(1);
     for (int p=0;p<=1;++p) for (int a=0;a<=1;++a) rates(p,a);
-    adverse(); silent_fifo_tail(); threaded_stop(); return 0;
+    adverse(); single_lost_input(); silent_fifo_tail(); threaded_stop(); return 0;
 }
