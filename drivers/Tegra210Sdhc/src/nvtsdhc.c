@@ -1095,6 +1095,7 @@ Return value:
         SdhcExtension->T214DumpWaitedUs = SdhcExtension->T214DumpLastProgressUs = 0;
         SdhcExtension->T214DumpWaitLimitUs = 0;
         SdhcExtension->T214DumpLost = T214LossNone;
+        SdhcExtension->T214DumpCommandTimeouts = 0;
         SdhcExtension->T214DumpWrites = 0;
         SdhcExtension->T214DumpLastCmd = T214_STAGE_NO_CMD;
         T214StageMark(SdhcExtension, T214StageSlot, 0);
@@ -1739,7 +1740,6 @@ Return value:
 #if NV_T214_CRASHDUMP
             if (SdhcExtension->CrashdumpMode && SdhcExtension->OutstandingRequests[0]) {
                 if (!*Errors) *Errors = SDHC_ES_BAD_DATA_SPACE_ACCESS;
-                T214DumpHardwareError(SdhcExtension, *Errors);
             }
 #endif
         }
@@ -1951,7 +1951,8 @@ Return value:
         if (Status == STATUS_PENDING)
             Status = T214WaitDumpHandoff(SdhcExtension, Request);
         if (!NT_SUCCESS(Status)) {
-            if ((Request->Command.Index == 24 || Request->Command.Index == 25) &&
+            T214DumpCommandResult(SdhcExtension, FALSE);
+            if (!SdhcExtension->T214DumpLost && (Request->Command.Index == 24 || Request->Command.Index == 25) &&
                 (Status == STATUS_IO_DEVICE_ERROR || Status == STATUS_IO_TIMEOUT))
                 T214DumpWriteFailed(SdhcExtension);
             SdhcExtension->T214DumpWaitLimitUs = 0;
@@ -2080,8 +2081,12 @@ Return value:
     }
 #if NV_T214_CRASHDUMP
     if (SdhcExtension->CrashdumpMode) {
-        T214DumpHardwareError(SdhcExtension, Errors);
-        if (SdhcExtension->T214DumpLost) Errors = T214DumpLossError(SdhcExtension);
+        if (SdhcExtension->T214DumpLost) {
+            Errors = T214DumpLossError(SdhcExtension);
+        } else if (Errors) {
+            T214DumpCommandResult(SdhcExtension, Request->Type == SdRequestTypeCommandNoTransfer &&
+                                  (Errors & SDHC_ES_CMD_TIMEOUT));
+        }
     }
     if (SdhcExtension->CrashdumpMode && !Errors && (Events & Request->RequiredEvents & SDHC_IS_CMD_COMPLETE) &&
         (Request->RequiredEvents & ~Events)) {
@@ -2093,7 +2098,7 @@ Return value:
     if (SdhcExtension->CrashdumpMode &&
         (Request->Command.Index == 24 || Request->Command.Index == 25)) {
         if (Errors) {
-            T214DumpWriteFailed(SdhcExtension);
+            if (!SdhcExtension->T214DumpLost) T214DumpWriteFailed(SdhcExtension);
         } else if (Request->Type == SdRequestTypeStartTransfer && !Request->Command.BlockCount &&
                    !Request->RequiredEvents && (Events & SDHC_IS_TRANSFER_COMPLETE)) {
             SdhcExtension->T214DumpWriteFailures = 0;
@@ -2210,6 +2215,7 @@ Return value:
         if (!MorePioBlocks) {
 #if NV_T214_CRASHDUMP
             if (SdhcExtension->CrashdumpMode) {
+                T214DumpCommandResult(SdhcExtension, FALSE);
                 SdhcExtension->T214DumpLastProgressUs = SdhcExtension->T214DumpWaitedUs;
                 SdhcExtension->T214DumpWaitLimitUs = 0;
                 SdhcExtension->T214DumpPioStarted = FALSE;
@@ -3912,15 +3918,12 @@ Return value:
         for (ULONG Waited = 0;
              (SdhcReadRegisterUlong(SdhcExtension, SDHC_PRESENT_STATE) & InhibitMask) != 0;
              Waited += 5) {
-            if (Waited >= NV_PIO_DUMP_POLL_US) {
-#if NV_T214_CRASHDUMP
-                return T214DumpResult(SdhcExtension, T214LossCommandTimeout, STATUS_IO_TIMEOUT);
-#else
-                return STATUS_DEVICE_BUSY;
-#endif
-            }
 #if NV_T214_CRASHDUMP
             if (T214CheckDumpWait(SdhcExtension)) return STATUS_IO_TIMEOUT;
+            if (Waited >= T214_DUMP_COMMAND_WAIT_US)
+                return T214DumpResult(SdhcExtension, T214LossCommandTimeout, STATUS_IO_TIMEOUT);
+#else
+            if (Waited >= NV_PIO_DUMP_POLL_US) return STATUS_DEVICE_BUSY;
 #endif
             T214Stall(SdhcExtension, 5);
         }
@@ -4709,9 +4712,7 @@ Return value:
             if (SdhcExtension->CrashdumpMode &&
                 (SdhcReadRegisterUshort(SdhcExtension, SDHC_INTERRUPT_STATUS) &
                  SDHC_IS_ERROR_INTERRUPT) != 0) {
-#if NV_T214_CRASHDUMP
-                T214DumpHardwareError(SdhcExtension, SdhcGetErrorStatus(SdhcExtension));
-#endif
+                /* IssueRequest accounts this synchronous write failure. */
                 return STATUS_IO_DEVICE_ERROR;
             }
             if ((SdhcReadRegisterUlong(SdhcExtension, SDHC_PRESENT_STATE) & ReadyBit) != 0) {

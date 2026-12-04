@@ -12,7 +12,7 @@ enum T214_DUMP_STAGE {
 enum T214_DUMP_LOSS {
     T214LossNone, T214LossCommandTimeout, T214LossDataTimeout,
     T214LossWriteAttempts, T214LossClock, T214LossPower, T214LossLdo2,
-    T214LossIdentity, T214LossReset
+    T214LossIdentity, T214LossReset, T214LossCommandRetries
 };
 
 #define T214_STAGE_MAGIC 0xdu

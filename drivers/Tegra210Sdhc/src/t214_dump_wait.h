@@ -8,6 +8,7 @@
 #define T214_DUMP_DATA_WAIT_US   10000000u
 #define T214_DUMP_POLL_US              50u
 #define T214_DUMP_WRITE_ATTEMPTS        3u
+#define T214_DUMP_COMMAND_ATTEMPTS      3u
 
 static VOID T214DumpStall(PSDHC_EXTENSION s, ULONG us)
 {
@@ -57,7 +58,7 @@ static USHORT T214DumpLossError(PSDHC_EXTENSION s)
 {
     switch (s->T214DumpLost) {
     case T214LossNone: return 0;
-    case T214LossCommandTimeout: return SDHC_ES_CMD_TIMEOUT;
+    case T214LossCommandTimeout: case T214LossCommandRetries: return SDHC_ES_CMD_TIMEOUT;
     case T214LossDataTimeout: return SDHC_ES_DATA_TIMEOUT;
     case T214LossPower: case T214LossLdo2: return SDHC_ES_BUS_POWER_ERROR;
     default: return SDHC_ES_BAD_DATA_SPACE_ACCESS;
@@ -89,10 +90,14 @@ static USHORT T214ChargeDumpPoll(PSDHC_EXTENSION s)
     return 0; /* Re-sample the hardware before declaring a boundary timeout. */
 }
 
-static VOID T214DumpHardwareError(PSDHC_EXTENSION s, ULONG errors)
+/* Account one completed command, never each observation in peek/ISR/DPC. */
+static VOID T214DumpCommandResult(PSDHC_EXTENSION s, ULONG nonDataTimeout)
 {
-    if (errors & SDHC_ES_CMD_TIMEOUT) T214LatchDumpLoss(s, T214LossCommandTimeout);
-    else if (errors & SDHC_ES_DATA_TIMEOUT) T214LatchDumpLoss(s, T214LossDataTimeout);
+    if (!nonDataTimeout) {
+        s->T214DumpCommandTimeouts = 0;
+    } else if (++s->T214DumpCommandTimeouts == T214_DUMP_COMMAND_ATTEMPTS) {
+        T214LatchDumpLoss(s, T214LossCommandRetries);
+    }
 }
 
 static VOID T214DumpWriteFailed(PSDHC_EXTENSION s)

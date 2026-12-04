@@ -44,10 +44,8 @@ static NTSTATUS T214WaitDumpHandoff(PSDHC_EXTENSION s, PSDPORT_REQUEST r)
     ULONG remaining = r->RequiredEvents;
     while (remaining) {
         ULONG events = SdhcGetInterruptStatus(s);
-        if (events & SDHC_IS_ERROR_INTERRUPT) {
-            T214DumpHardwareError(s, SdhcGetErrorStatus(s));
-            return s->T214DumpLost ? STATUS_IO_TIMEOUT : STATUS_PENDING;
-        }
+        /* SDPORT will acknowledge and complete the hardware error once. */
+        if (events & SDHC_IS_ERROR_INTERRUPT) return STATUS_PENDING;
         ULONG arrived = T214DumpProgressEvents(s, r, remaining, events);
         remaining &= ~arrived;
         if (!remaining) break;

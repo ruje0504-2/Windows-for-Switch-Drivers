@@ -530,8 +530,13 @@ through its ISR/DPC. A missing event can therefore fail the submission even
 when no further interrupt callback arrives. A first terminal reason survives
 resets for the lifetime of the dump slot. The DPC retires an already-owned
 request with an error, and subsequent submissions return STATUS_IO_DEVICE_ERROR.
-Hardware command and data timeouts latch immediately. Other failed writes
-latch on the third failure. A completed write resets that retry count.
+Hardware errors complete their request. Three failed CMD24/25 writes latch
+the slot. A confirmed complete write clears that count. Three consecutive
+non-data commands with hardware command timeouts also latch the slot. A
+successful command or a different completed outcome breaks that streak.
+Reset-all retires a leftover request before clock takeover. The reset itself
+does not consume a write attempt.
 
 LOST detail codes 1 through 8 mean command timeout, data timeout, exhausted
-writes, clock, power, LDO2, card identity and reset respectively.
+writes, clock, power, LDO2, card identity and reset respectively. Detail 9
+identifies exhaustion of non-data command retries.

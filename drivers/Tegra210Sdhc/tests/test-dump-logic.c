@@ -31,7 +31,7 @@ typedef struct {
     int CrashdumpMode;
     UCHAR T214DumpLastCmd, T214DumpLost;
     unsigned short T214DumpWrites;
-    UCHAR T214DumpWriteFailures;
+    UCHAR T214DumpWriteFailures, T214DumpCommandTimeouts;
     ULONG T214DumpWaitLimitUs;
     ULONGLONG T214DumpWaitedUs, T214DumpLastProgressUs, T214DumpDeadline;
 } SDHC_EXTENSION, *PSDHC_EXTENSION;
@@ -76,8 +76,10 @@ int main(void)
     clock100ns = s.T214DumpDeadline; /* interrupt time expires first */
     assert(T214CheckDumpWait(&s) == SDHC_ES_DATA_TIMEOUT);
     s.T214DumpLost = 0;
-    T214DumpHardwareError(&s, SDHC_ES_CMD_TIMEOUT);
-    assert(s.T214DumpLost == T214LossCommandTimeout);
+    for (unsigned i=1; i<=T214_DUMP_COMMAND_ATTEMPTS; ++i) {
+        T214DumpCommandResult(&s, 1);
+        assert(s.T214DumpLost == (i == T214_DUMP_COMMAND_ATTEMPTS ? T214LossCommandRetries : T214LossNone));
+    }
     s.T214DumpLost = 0;
     for (unsigned i = 0; i < T214_DUMP_WRITE_ATTEMPTS; ++i) T214DumpWriteFailed(&s);
     assert(s.T214DumpLost == T214LossWriteAttempts);

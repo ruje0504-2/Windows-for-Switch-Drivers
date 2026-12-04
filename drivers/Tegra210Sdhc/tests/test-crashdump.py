@@ -142,7 +142,7 @@ typedef struct {
  void *OutstandingRequests[1];
  ULONGLONG T214DumpDeadline,T214DumpWaitedUs,T214DumpLastProgressUs;
  ULONG T214DumpWaitLimitUs;
- UCHAR T214DumpLost;
+ UCHAR T214DumpLost,T214DumpCommandTimeouts;
  BOOLEAN T214DumpPioStarted;
  UCHAR T214DumpWriteFailures,T214DumpLastCmd;
  USHORT T214DumpWrites;
@@ -186,7 +186,7 @@ static unsigned inhibit_clear_after_us;
 static PUCHAR inhibit_regs;
 static bool sim_card_active,sim_card_app_cmd,sim_card_s18a,sim_card_18v;
 static ULONG sim_card_last_arg,sim_card_pio_len,sim_card_pio_pos;
-static USHORT sim_card_last_cmd,sim_card_last_tm,suppress_events;
+static USHORT sim_card_last_cmd,sim_card_last_tm,suppress_events,command_error;
 static UCHAR sim_card_pio_buf[64];
 static UCHAR mbr[512],ntfs[512],maps[5][16384];
 static unsigned map_calls,unmap_calls,map_fail,gate_acquires,gate_releases,free_calls,close_calls;
@@ -393,7 +393,8 @@ static void SdhcWriteRegisterUshort(PSDHC_EXTENSION s,ULONG off,USHORT v){
     put32(s->regs,0x10,0x900);
     if(v&0x20)st|=(sim_card_last_tm&0x10)?0x20:0x10;
    }
-   put32(s->regs,0x30,st&en&~suppress_events);
+   if(command_error) put32(s->regs,0x30,((ULONG)command_error<<16)|0x8000u);
+   else put32(s->regs,0x30,st&en&~suppress_events);
    return;
   }
   assert(v==0x113a);assert(raw32(s->regs,0x38)==0); /* no IRQ signals for private I/O */
@@ -741,6 +742,43 @@ int main(void){
   puts("PASS frozen interrupt time: missing CMD 2000000 us, missing data 10000000 us, no ISR; late DPC and busy retry complete once");
   suppress_events=0;sim_card_active=false;freeze_interrupt_time=false;
  }
+ /* Drive a real hardware error through IssueRequest, non-consuming handoff
+  * peek, ISR and DPC. A late DPC must not count the same failure again. */
+ {
+  SDPORT_REQUEST q={0};ULONG events,errors;BOOLEAN cc,sdio,tune;
+  slot(&s);sim_card_active=true;
+  q.Type=SdRequestTypeCommandNoTransfer;q.Command.Class=SdCommandClassStandard;
+  q.Command.ResponseType=SdResponseTypeR1;q.Command.TransferType=SdTransferTypeNone;
+  for(unsigned step=0;step<5;step++){
+   q.Command.Index=step==1?8:5;command_error=step==1?0:SDHC_ES_CMD_TIMEOUT;
+   assert(SdhcSlotIssueRequest(&s,&q)==STATUS_PENDING && !s.T214DumpLost);
+   assert(SdhcSlotInterrupt(&s,&events,&errors,&cc,&sdio,&tune) && errors==command_error);
+   unsigned n=completed_calls;
+   SdhcRequestDpc(&s,&q,events,errors);SdhcRequestDpc(&s,&q,events,errors);
+   assert(completed_calls==n+1 && last_completed_status==(command_error?STATUS_IO_TIMEOUT:STATUS_SUCCESS));
+   assert(s.T214DumpCommandTimeouts==(step==0?1:step-1));
+   assert(s.T214DumpLost==(step==4?T214LossCommandRetries:T214LossNone));
+  }
+  assert(SdhcSlotIssueRequest(&s,&q)==STATUS_IO_DEVICE_ERROR);
+  for(unsigned index=24;index<=25;index++){
+   slot(&s);s.TargetFacts=LiteWriteFacts;command_error=SDHC_ES_DATA_TIMEOUT;
+   q.Type=SdRequestTypeCommandWithTransfer;q.Command.Index=index;q.Command.Argument=WINARM_FIRST;
+   q.Command.TransferType=index==24?SdTransferTypeSingleBlock:SdTransferTypeMultiBlock;
+   q.Command.TransferDirection=SdTransferDirectionWrite;q.Command.TransferMethod=SdTransferMethodPio;
+   UCHAR block[512]={0};q.Command.DataBuffer=block;q.Command.BlockCount=1;q.Command.BlockSize=512;q.Command.Length=512;
+   for(unsigned n=1;n<=3;n++){
+    assert(SdhcSlotIssueRequest(&s,&q)==STATUS_PENDING && s.T214DumpWriteFailures==n-1);
+    assert(SdhcSlotInterrupt(&s,&events,&errors,&cc,&sdio,&tune) && errors==SDHC_ES_DATA_TIMEOUT);
+    assert(s.T214DumpWriteFailures==n-1 && !s.T214DumpLost);
+    SdhcRequestDpc(&s,&q,events,errors);SdhcRequestDpc(&s,&q,events,errors);
+    assert(last_completed_status==STATUS_IO_TIMEOUT && s.T214DumpWriteFailures==n);
+    assert(s.T214DumpLost==(n==3?T214LossWriteAttempts:T214LossNone));
+   }
+   assert(SdhcSlotIssueRequest(&s,&q)==STATUS_IO_DEVICE_ERROR);
+  }
+  command_error=0;sim_card_active=false;
+  puts("PASS CMD5 single timeout, intervening success, three consecutive CMD timeouts; CMD24/25 hardware data timeout counted once per write");
+ }
  /* Polling must retain all status enables while keeping IRQ delivery off. */
  {
   SDPORT_REQUEST r={0};
@@ -923,7 +961,7 @@ int main(void){
   write.Command.BlockCount=0;
   assert(SdhcStartPioTransfer(&s,&write)==STATUS_INVALID_PARAMETER && !written_bytes);
   write.Command.BlockCount=1;
-  assert(s.T214DumpLost==T214LossDataTimeout);
+  assert(!s.T214DumpLost);
   slot(&s);s.TargetFacts=LiteWriteFacts;
   put32(s.regs,SDHC_INTERRUPT_STATUS,SDHC_IS_CMD_COMPLETE|SDHC_IS_CARD_DETECT);
   ev=err=0xff;cc=sdio=tun=TRUE;
@@ -1091,7 +1129,7 @@ int main(void){
   memset(&q,0,sizeof(q));q.Type=SdRequestTypeCommandNoTransfer;q.Command.Index=42;
   q.Command.Class=SdCommandClassApp;q.Command.ResponseType=SdResponseTypeR1;
   q.Command.TransferType=SdTransferTypeNone;q.Command.Argument=0;
-  assert(SdhcSlotIssueRequest(&s,&q)==STATUS_IO_TIMEOUT&&elapsed_us==NV_PIO_DUMP_POLL_US&&s.T214DumpLost==T214LossCommandTimeout);
+  assert(SdhcSlotIssueRequest(&s,&q)==STATUS_IO_TIMEOUT&&elapsed_us==T214_DUMP_COMMAND_WAIT_US&&s.T214DumpLost==T214LossCommandTimeout);
   assert(!s.OutstandingRequests[0]&&!s.AppPrefixAccepted);
   put32(s.regs,0x24,0);
 

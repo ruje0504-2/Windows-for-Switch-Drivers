@@ -1417,7 +1417,7 @@ typedef struct _SDHC_EXTENSION {
 #if NV_T214_CRASHDUMP
     ULONGLONG T214DumpWaitedUs, T214DumpLastProgressUs;
     ULONG T214DumpWaitLimitUs;
-    UCHAR T214DumpLost, T214DumpLastCmd;
+    UCHAR T214DumpLost, T214DumpLastCmd, T214DumpCommandTimeouts;
     USHORT T214DumpWrites;
 #endif
 #if NV_T214_DDR200
