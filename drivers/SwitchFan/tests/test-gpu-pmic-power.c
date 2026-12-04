@@ -325,6 +325,12 @@ static VOID SwFanEmcCpuRateChanged(PSWFAN_DEVICE d, ULONG khz)
     assert(cpu_locked); /* callback only publishes a vote; no EMC/PMIC wait */
     d->Emc.CpuRateKhz=(LONG)khz;
 }
+static ULONG reasons, acknowledgments;
+static ULONG policySignals;
+static void SwFanGpuEvtSignal(PSWFAN_DEVICE d, ULONG reason)
+{ (void)d; assert(!pmic_locked); reasons |= reason; if (reason==TG_GPU_EVT_POLICY) ++policySignals; }
+static void SwFanGpuEvtHud(PSWFAN_DEVICE d, BOOLEAN query) { (void)d; (void)query; }
+#define SWFAN_GPU_ACK_NOTIFY(d) ((void)(d), ++acknowledgments)
 #include "../src/t214/clock.h"
 #include "../src/t214/dfll_windows.h"
 #include "../src/t214/gpu_pmic.h"
@@ -380,7 +386,7 @@ static NTSTATUS send_gpu_pmic(PSWFAN_DEVICE d, struct tg_gpu_pmic_request *op)
 {
     struct mock_request req = { op, sizeof(*op), op, sizeof(*op) };
     ULONG_PTR info = 0;
-    NTSTATUS st = SwFanGpuPmic(d, &req, &info);
+    NTSTATUS st = SwFanGpuDispatch(d, &req, &info);
     assert(!pmic_locked && !bl_locked);
     if (NT_SUCCESS(st)) assert(info == sizeof(*op));
     return st;
@@ -433,6 +439,7 @@ static void test_emc_gpu_vote(PSWFAN_DEVICE d)
     word = d->EmcGpuVote.request;
     op = (struct tg_gpu_pmic_request){0,TG_GPU_PMIC_REPORT_EMC_FAILURE,1,word};
     assert(send_gpu_pmic(d,&op) == STATUS_SUCCESS && d->EmcGpuVote.failed == word);
+    assert(acknowledgments == 2 && (reasons & TG_GPU_EVT_RAIL));
     op = (struct tg_gpu_pmic_request){0,TG_GPU_PMIC_QUERY_EMC_VOTE,0,0};
     assert(send_gpu_pmic(d,&op) == STATUS_SUCCESS && op.value == d->EmcGpuVote.acknowledged && op.value != word);
     op = (struct tg_gpu_pmic_request){0,TG_GPU_PMIC_REPORT_EMC_ACK,1,word};
@@ -546,6 +553,7 @@ int main(void)
     d.Emc.SampleTime = 0;
 
     /* 1. UserMode callers are blocked from TG_GPU_IOCTL_PMIC. */
+    assert(!SwFanGpuConsumerLive(&d, interrupt_time, 30000000));
     requestor_mode = UserMode;
     op = (struct tg_gpu_pmic_request){ 0, TG_GPU_PMIC_QUERY_ADDRESS, 0, 0 };
     assert(send_gpu_pmic(&d, &op) == STATUS_ACCESS_DENIED);
@@ -662,6 +670,12 @@ int main(void)
     assert(send_gpu_pmic(&d,&op)==STATUS_SUCCESS);
     SwFanGetPowerStatus(&d,&st);
     assert(st.GpuReportedKhz==844800 && st.GpuSampleAgeMs==0);
+    SwFanCpuLock(&d);
+    (void)SwFanPublishGpuPolicy(&d,0,460800,460800);
+    ULONG priorPolicy=policySignals, priorSeq=d.PolicySeq;
+    assert(!SwFanPublishGpuPolicy(&d,0,460800,460800));
+    assert(policySignals==priorPolicy && d.PolicySeq==priorSeq);
+    SwFanCpuUnlock(&d);
     test_emc_gpu_vote(&d);
 
     /* D0Entry / wake window (TempValid=FALSE): QUERY_TEMP and M1 enable sample

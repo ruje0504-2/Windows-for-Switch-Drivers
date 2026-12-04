@@ -4,6 +4,8 @@
 #include "../src/t214/emc_client_floor.h"
 int main(void)
 {
+    assert(sw_emc_gpu_ack_slice(0)==100000 && sw_emc_gpu_ack_slice(19999999)==1);
+    assert(!sw_emc_gpu_ack_slice(20000000) && !sw_emc_gpu_ack_slice(UINT64_MAX));
     struct sw_emc_control c={.ready=1,.rate_count=4,.rates={204000,1331200,1600000,2500000}};
     const uint32_t cpu[]={102000,204800,307200,403000,710400,921600,1581000};
     const uint32_t floor[]={68000,102000,204000,408000,665600,1600000,2500000};

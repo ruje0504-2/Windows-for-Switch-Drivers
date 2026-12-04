@@ -379,8 +379,7 @@ static VOID SwFanEmcSampleLoad(PSWFAN_DEVICE Dev, SWFAN_EMC_STATUS *Status)
                     Dev->TempValid && !Dev->Dfll.FaultLatched && SwFanGpuLiveCounter(Dev);
             SwFanCpuUnlock(Dev);
             SwFanPmicLock(Dev);
-            enabled=enabled && Dev->EmcGpuAbiTime &&
-                KeQueryInterruptTime()-Dev->EmcGpuAbiTime<=60000000ULL;
+            enabled=enabled && SwFanGpuConsumerLive(Dev, KeQueryInterruptTime(), 60000000ULL);
             SwFanPmicUnlock(Dev);
             if (enabled && !e->Control.fault && Status->TargetKhz) {
                 if (!e->Qos.prepared || Status->TargetKhz!=Status->ActualKhz || e->Control.last_error) {
@@ -445,9 +444,11 @@ static NTSTATUS SwFanEmcStopLoad(PSWFAN_DEVICE Dev)
     if (!step_err && actual && actual <= 1600000u) {
         NTSTATUS rail=STATUS_SUCCESS;
         SwFanPmicLock(Dev);
-        if (!tg_emc_gpu_request(&Dev->EmcGpuVote,0u,TRUE)) rail=STATUS_INVALID_DEVICE_STATE;
+        BOOLEAN requested = tg_emc_gpu_request(&Dev->EmcGpuVote,0u,TRUE);
+        if (!requested) rail=STATUS_INVALID_DEVICE_STATE;
         else if (Dev->EmcGpuVote.released) rail=SwFanGpuApplyReleased(Dev);
         SwFanPmicUnlock(Dev);
+        if (requested) SwFanGpuEvtSignal(Dev, TG_GPU_EVT_EMC_VOTE);
         /* Zero is the memory requirement at this confirmed clock, not a
          * fabricated GPU completion. A live GPU consumes the pending vote. */
         if (NT_SUCCESS(rail)) e->Control.gpu_floor_mv=0;
@@ -567,14 +568,14 @@ static int SwEmcGpuFloor(PSWFAN_DEVICE Dev, ULONG Uv, BOOLEAN MemoryDownComplete
     ULONGLONG start = KeQueryInterruptTime();
     ULONG word;
     SwFanPmicLock(Dev);
-    if ((!Dev->EmcGpuVote.released && (!Dev->EmcGpuAbiTime ||
-         start - Dev->EmcGpuAbiTime > 30000000ULL)) ||
+    if ((!Dev->EmcGpuVote.released && !SwFanGpuConsumerLive(Dev, start, 30000000ULL)) ||
         !tg_emc_gpu_request(&Dev->EmcGpuVote, Uv, MemoryDownComplete)) {
         SwFanPmicUnlock(Dev);
         return SwEmcNotReady;
     }
     word = Dev->EmcGpuVote.request;
     SwFanPmicUnlock(Dev);
+    SwFanGpuEvtSignal(Dev, TG_GPU_EVT_EMC_VOTE);
     for (;;) {
         BOOLEAN complete;
         NTSTATUS status = STATUS_SUCCESS;
@@ -590,11 +591,13 @@ static int SwEmcGpuFloor(PSWFAN_DEVICE Dev, ULONG Uv, BOOLEAN MemoryDownComplete
         if (complete) return SwEmcOk;
         /* Quiescent wait expiry without GPU failure is transient busy/not-ready;
          * emc_control still latches fault if SET_RATE was already submitted. */
-        if (KeQueryInterruptTime() - start >= 20000000ULL) return SwEmcNotReady;
+        ULONG slice = sw_emc_gpu_ack_slice(KeQueryInterruptTime() - start);
+        if (!slice) return SwEmcNotReady;
         /* Never hold CpuLock/PmicLock while the GPU worker calls this driver
          * to change the rail, recalibrate NAPLL and acknowledge the vote. */
-        delay.QuadPart = -100000;
-        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        delay.QuadPart = -(LONGLONG)slice;
+        if (KeWaitForSingleObject(&Dev->EmcGpuAckEvent, Executive, KernelMode, FALSE, &delay) == STATUS_TIMEOUT)
+            SwFanGpuEvtSignal(Dev, TG_GPU_EVT_EMC_VOTE);
     }
 }
 
@@ -689,10 +692,11 @@ static VOID SwFanEmcPoll(PSWFAN_DEVICE Dev, WDFDEVICE Device)
                 if (khz <= 1600000u) {
                     NTSTATUS rel=STATUS_SUCCESS;
                     SwFanPmicLock(Dev);
-                    (VOID)tg_emc_gpu_request(&Dev->EmcGpuVote,0u,TRUE);
+                    BOOLEAN requested = tg_emc_gpu_request(&Dev->EmcGpuVote,0u,TRUE);
                     if (Dev->EmcGpuVote.released) rel=SwFanGpuApplyReleased(Dev);
                     SwFanPmicUnlock(Dev);
-                    if (NT_SUCCESS(rel)) e->FloorsInitialized=TRUE;
+                    if (requested) SwFanGpuEvtSignal(Dev, TG_GPU_EVT_EMC_VOTE);
+                    if (requested && NT_SUCCESS(rel)) e->FloorsInitialized=TRUE;
                     else error=SwEmcIo;
                 } else if (e->Control.ready) {
                     uint32_t init_core=0,init_gpu=0;
@@ -722,9 +726,15 @@ static VOID SwFanEmcPoll(PSWFAN_DEVICE Dev, WDFDEVICE Device)
     SwFanEmcSampleLoad(Dev,&status);
     if (e->Mailbox.poisoned) status.Flags|=SWFAN_EMC_MAILBOX_FAULT;
     SwFanCpuLock(Dev);
+    const ULONG mask = SWFAN_EMC_RATE_VALID | SWFAN_EMC_MAILBOX_FAULT | SWFAN_EMC_TRANSITION_FAULT;
+    ULONG oldKhz = (e->Published.Flags & mask) == SWFAN_EMC_RATE_VALID ? e->Published.ActualKhz : 0;
+    ULONG newKhz = (status.Flags & mask) == SWFAN_EMC_RATE_VALID ? status.ActualKhz : 0;
     e->Published = status;
     e->SampleTime = sample;
     SwFanCpuUnlock(Dev);
+    /* There is no EMC_KHZ bit in v1. RESYNC makes even fixed GPU clients
+     * pull QUERY_EMC_KHZ; unchanged telemetry never reawakens them. */
+    if (oldKhz != newKhz) SwFanGpuEvtSignal(Dev,TG_GPU_EVT_EMC_VOTE | TG_GPU_EVT_RESYNC);
 }
 
 static VOID SwFanEvtEmcTimer(WDFTIMER Timer)

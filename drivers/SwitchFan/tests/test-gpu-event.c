@@ -1,0 +1,187 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Execute the production handlers with a cancellable manual queue. */
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "integration/switch-lite/windows/SwitchFan/src/t214/emc_gpu_vote.h"
+typedef uint32_t ULONG;
+typedef uint64_t ULONGLONG;
+typedef uintptr_t ULONG_PTR;
+typedef int32_t LONG, NTSTATUS;
+typedef bool BOOLEAN;
+typedef void VOID, *PVOID;
+typedef struct mock_request {
+    struct tg_gpu_platform_event p;
+    unsigned char extra[32];
+    int status, completions, mode;
+    size_t bytes;
+} *WDFREQUEST;
+typedef struct mock_queue {
+    WDFREQUEST requests[4];
+    void *device;
+    int fail_forward;
+    pthread_mutex_t framework;
+} *WDFQUEUE;
+typedef pthread_mutex_t *WDFSPINLOCK;
+typedef void EVT_WDF_IO_QUEUE_IO_CANCELED_ON_QUEUE(WDFQUEUE, WDFREQUEST);
+#define TRUE true
+#define FALSE false
+#define KernelMode 0
+#define NT_SUCCESS(s) ((s)>=0)
+#define NT_ASSERT assert
+#define RTL_NUMBER_OF(a) (sizeof(a)/sizeof(*(a)))
+enum {STATUS_CANCELLED=-8,STATUS_ACCESS_DENIED,STATUS_NOT_SUPPORTED,STATUS_INFO_LENGTH_MISMATCH,
+      STATUS_REVISION_MISMATCH,STATUS_INVALID_PARAMETER,STATUS_DEVICE_BUSY,STATUS_SUCCESS=0};
+#include "../src/gpu_event_types.h"
+typedef struct {
+    SWFAN_GPU_EVT GpuEvt;
+    bool IsLite, CpuConfigured, TempValid;
+    ULONG TempSeq, LastTemp;
+    ULONGLONG TempSampleTime;
+    volatile LONG GpuDvfsPolicy;
+    struct tg_emc_gpu_vote EmcGpuVote;
+} SWFAN_DEVICE, *PSWFAN_DEVICE;
+static _Thread_local int locked;
+static uint64_t now=123;
+static ULONGLONG KeQueryInterruptTime(void) { return now; }
+static void WdfSpinLockAcquire(WDFSPINLOCK lock) { assert(!locked); pthread_mutex_lock(lock); ++locked; }
+static void WdfSpinLockRelease(WDFSPINLOCK lock) { assert(locked); --locked; pthread_mutex_unlock(lock); }
+static LONG InterlockedCompareExchange(volatile LONG *p,LONG a,LONG b) { LONG v=*p; if(v==b)*p=a; return v; }
+#define InterlockedIncrement(p) (++*(p))
+#define InterlockedDecrement(p) (--*(p))
+#define ReadULongNoFence(p) (*(p))
+#define SwFanGetDevice(p) (p)
+#define WdfIoQueueGetDevice(q) ((q)->device)
+#define WdfRequestGetRequestorMode(r) ((r)->mode)
+static int WdfRequestRetrieveInputBuffer(WDFREQUEST r,size_t n,PVOID *out,void *len)
+{ (void)len; assert(n==48); *out=&r->p; return 0; }
+#define WdfRequestRetrieveOutputBuffer WdfRequestRetrieveInputBuffer
+static int WdfRequestForwardToIoQueue(WDFREQUEST r,WDFQUEUE q)
+{
+    assert(locked);
+    if(q->fail_forward) return STATUS_CANCELLED;
+    int status=STATUS_DEVICE_BUSY;
+    pthread_mutex_lock(&q->framework);
+    for(unsigned i=0;i<4;++i) if(!q->requests[i]) { q->requests[i]=r; status=0; break; }
+    pthread_mutex_unlock(&q->framework);
+    return status;
+}
+static int WdfIoQueueRetrieveNextRequest(WDFQUEUE q,WDFREQUEST *r)
+{
+    assert(locked);
+    int status=STATUS_DEVICE_BUSY;
+    pthread_mutex_lock(&q->framework);
+    for(unsigned i=0;i<4;++i) if(q->requests[i]) { *r=q->requests[i]; q->requests[i]=NULL; status=0; break; }
+    pthread_mutex_unlock(&q->framework);
+    return status;
+}
+static void WdfRequestCompleteWithInformation(WDFREQUEST r,int s,size_t n)
+{ assert(!locked && r->completions++==0); r->status=s; r->bytes=n; }
+#define WdfRequestComplete(r,s) WdfRequestCompleteWithInformation(r,s,0)
+#include "../src/gpu_event.h"
+
+static void sample(SWFAN_DEVICE *d,BOOLEAN valid,ULONG temp)
+{
+    ++d->TempSeq; d->TempValid=valid; d->LastTemp=temp; d->TempSampleTime=now;
+    SwFanGpuEvtTemperature(d);
+}
+static struct mock_request request(const SWFAN_DEVICE *d)
+{
+    return (struct mock_request){ .p={.size=48,.abi=TG_GPU_EVENT_ABI,.epoch=d->GpuEvt.Epoch,
+        .seq=d->GpuEvt.Seq,.temp_lo_c=INT32_MIN,.temp_hi_c=INT32_MAX} };
+}
+static void *signal_thread(void *p) { SwFanGpuEvtSignal(p,TG_GPU_EVT_POLICY); return NULL; }
+static void cancel_request(SWFAN_DEVICE *d,WDFREQUEST r)
+{
+    WDFQUEUE q=d->GpuEvt.Queue;
+    bool owner=false;
+    pthread_mutex_lock(&q->framework);
+    for(unsigned i=0;i<4;++i) if(q->requests[i]==r) { q->requests[i]=NULL; owner=true; break; }
+    pthread_mutex_unlock(&q->framework);
+    if(owner) SwFanGpuEvtCanceled(q,r);
+
+}
+int main(void)
+{
+    pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+    struct mock_queue q={.framework=PTHREAD_MUTEX_INITIALIZER};
+    SWFAN_DEVICE d={.IsLite=true,.CpuConfigured=true,.GpuEvt={.Queue=&q,.Lock=&lock,.Enabled=true}};
+    q.device=&d;
+    struct mock_request r=request(&d);
+    r.mode=1; SwFanGpuEvtWait(&d,&r,0,0);
+    assert(r.status==STATUS_ACCESS_DENIED && !d.GpuEvt.Parked && !d.GpuEvt.Seq && !d.GpuEvt.LastDeliverTime);
+    r=request(&d); d.IsLite=false; SwFanGpuEvtWait(&d,&r,48,48); assert(r.status==STATUS_NOT_SUPPORTED);
+    d.IsLite=true;
+    r=request(&d); d.GpuEvt.Enabled=false; SwFanGpuEvtWait(&d,&r,48,48); assert(r.status==STATUS_NOT_SUPPORTED);
+    r=request(&d); d.GpuEvt.Enabled=true; SwFanGpuEvtWait(&d,&r,47,48); assert(r.status==STATUS_INFO_LENGTH_MISMATCH);
+    r=request(&d); d.CpuConfigured=false; SwFanGpuEvtWait(&d,&r,48,48);
+    assert(r.status==STATUS_NOT_SUPPORTED && !d.GpuEvt.Parked);
+    d.CpuConfigured=true;
+    r=request(&d); ++r.p.size; SwFanGpuEvtWait(&d,&r,48,48); assert(r.status==STATUS_REVISION_MISMATCH);
+    r=request(&d); r.p.abi+=65536; SwFanGpuEvtWait(&d,&r,48,48); assert(r.status==STATUS_REVISION_MISMATCH);
+    r=request(&d); memset(r.extra,0xfb,sizeof(r.extra)); ++r.p.abi; /* compatible minor */
+    SwFanGpuEvtWait(&d,&r,64,80);
+    assert(d.GpuEvt.Parked==1 && !tg_emc_gpu_wait_live(d.GpuEvt.Accepting,1,0,now));
+    SwFanGpuEvtSignal(&d,TG_GPU_EVT_PROVIDER_UP);
+    for(unsigned i=0;i<sizeof(r.extra);++i) assert(r.extra[i]==0xfb);
+    assert(r.p.abi==TG_GPU_EVENT_ABI && r.p.epoch);
+    assert(r.bytes==48 && (r.p.reasons&TG_GPU_EVT_RESYNC) && (r.p.reasons&TG_GPU_EVT_PROVIDER_UP));
+    struct mock_request slots[5];
+    for(unsigned i=0;i<5;++i) { slots[i]=request(&d); if(i==0)slots[i].p.temp_hi_c=42;
+        SwFanGpuEvtWait(&d,&slots[i],48,48); }
+    assert(slots[4].status==STATUS_DEVICE_BUSY && d.GpuEvt.Parked==4);
+    cancel_request(&d,&slots[0]);
+    assert(d.GpuEvt.Parked==3 && slots[0].status==STATUS_CANCELLED);
+    sample(&d,true,41);
+    assert(slots[1].p.reasons==TG_GPU_EVT_THERMAL && !d.GpuEvt.Parked);
+    r=request(&d); r.p.temp_lo_c=42; SwFanGpuEvtWait(&d,&r,48,48);
+    assert(r.bytes==48 && r.p.temp_c==41 && (r.p.reasons&TG_GPU_EVT_THERMAL));
+    r=request(&d); q.fail_forward=1; SwFanGpuEvtWait(&d,&r,48,48); assert(!d.GpuEvt.Parked && r.status==STATUS_CANCELLED);
+    q.fail_forward=0;
+    r=request(&d); r.p.temp_hi_c=42; SwFanGpuEvtWait(&d,&r,48,48);
+    sample(&d,true,42); assert(!r.completions);
+    sample(&d,true,43); assert(r.p.reasons==TG_GPU_EVT_THERMAL && r.p.temp_c==43);
+    ULONG same=d.GpuEvt.Seq;
+    SwFanGpuEvtTemperature(&d); assert(d.GpuEvt.Seq==same);
+    now+=50000000; r=request(&d); r.p.temp_hi_c=42; SwFanGpuEvtWait(&d,&r,48,48);
+    assert(r.bytes==48 && r.p.temp_c==43 && (r.p.flags&TG_GPU_EVT_FLAG_TEMP_VALID));
+    ++now; r=request(&d); r.p.temp_hi_c=42; SwFanGpuEvtWait(&d,&r,48,48);
+    assert(!r.completions); SwFanGpuEvtSignal(&d,TG_GPU_EVT_RAIL);
+    assert(r.bytes==48 && r.p.temp_c==INT32_MIN && !(r.p.flags&TG_GPU_EVT_FLAG_TEMP_VALID));
+    d.EmcGpuVote.request=1234; SwFanGpuEvtSignal(&d,TG_GPU_EVT_EMC_VOTE); same=d.GpuEvt.Seq;
+    r=request(&d); SwFanGpuEvtWait(&d,&r,48,48);
+    SwFanGpuEvtSignal(&d,TG_GPU_EVT_EMC_VOTE); assert(d.GpuEvt.Seq==same && !r.completions);
+    SwFanGpuEvtSignal(&d,TG_GPU_EVT_EMC_VOTE | TG_GPU_EVT_RESYNC);
+    assert(r.bytes==48 && (r.p.reasons&TG_GPU_EVT_RESYNC));
+    r=request(&d); SwFanGpuEvtWait(&d,&r,48,48); SwFanGpuEvtHud(&d,true); assert(r.p.telemetry_ms==1000);
+    r=request(&d); SwFanGpuEvtWait(&d,&r,48,48); now+=50000000;
+    SwFanGpuEvtHud(&d,false); assert(!r.completions); ++now; SwFanGpuEvtHud(&d,false);
+    assert(r.bytes==48 && !r.p.telemetry_ms && r.p.reasons==TG_GPU_EVT_TELEMETRY);
+    d.GpuEvt.Seq=UINT32_MAX;
+    for(unsigned i=0;i<128;++i) {
+        pthread_t t;
+        r=request(&d);
+        assert(pthread_create(&t,NULL,signal_thread,&d)==0);
+        SwFanGpuEvtWait(&d,&r,48,48);
+        assert(pthread_join(t,NULL)==0 && r.completions==1 && r.bytes==48);
+        assert(r.p.seq && (r.p.reasons&TG_GPU_EVT_POLICY));
+    }
+    for(unsigned i=0;i<128;++i) {
+        pthread_t t;
+        r=request(&d); SwFanGpuEvtWait(&d,&r,48,48);
+        assert(!r.completions && d.GpuEvt.Parked==1);
+        assert(!pthread_create(&t,NULL,signal_thread,&d));
+        cancel_request(&d,&r);
+        assert(!pthread_join(t,NULL) && !d.GpuEvt.Parked && r.completions==1);
+        assert((r.bytes==48 && r.status==0) || (!r.bytes && r.status==STATUS_CANCELLED));
+    }
+    /* A canceled waiter can leave a pending POLICY for the next delivery. */
+    r=request(&d); SwFanGpuEvtWait(&d,&r,48,48); SwFanGpuEvtSignal(&d,TG_GPU_EVT_PROVIDER_DOWN);
+    assert((r.p.reasons&TG_GPU_EVT_PROVIDER_DOWN) && !r.p.flags && !d.GpuEvt.LastDeliverTime);
+    r=request(&d); SwFanGpuEvtWait(&d,&r,48,48); SwFanGpuEvtSignal(&d,TG_GPU_EVT_PROVIDER_DOWN);
+    assert(!r.completions && d.GpuEvt.Parked==1); SwFanGpuEvtSignal(&d,TG_GPU_EVT_PROVIDER_UP);
+    assert(r.bytes==48 && (r.p.reasons&TG_GPU_EVT_RESYNC) && !d.GpuEvt.Parked);
+    puts("PASS WAIT access, generation, forward/cancel races, bounded window delivery, HUD and power");
+}
