@@ -10,6 +10,7 @@
 #define SWIFI_MAIL_CAUSES   0x00000300u
 #define SWIFI_IRQ_MASK      (SWIFI_RING_CAUSES | SWIFI_MAIL_CAUSES)
 #define SWIFI_DPC_PER_RING  32u
+#define SWIFI_NO_CAUSE_WINDOW (50ULL * 10000) /* KeQueryInterruptTime units. */
 
 typedef struct SWIFI_INTERRUPT_CONTEXT {
     SWIFI_WIN_TRANSPORT *Transport;
@@ -18,14 +19,16 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SWIFI_INTERRUPT_CONTEXT, SwifiInterruptContex
 
 static EVT_WDF_INTERRUPT_ISR SwifiIsr;
 static EVT_WDF_DPC SwifiDpc;
+static EVT_WDF_WORKITEM SwifiKick;
 static EVT_WDF_INTERRUPT_ENABLE SwifiEnable;
 static EVT_WDF_INTERRUPT_DISABLE SwifiDisable;
 
 static ULONG SwifiIndexRead(const SWIFI_WIN_INDEX *Index)
 {
-    if (Index->Mmio) {
+    if (Index->MmioBus) {
         /* TCM reserves four bytes per index but brcmfmac updates only the
          * low 16 bits. Do not overwrite adjacent/reserved firmware bits. */
+        if (!SwifiRootLinkUp(Index->MmioBus)) return MAXULONG;
         return READ_REGISTER_USHORT((PUSHORT)Index->Address);
     }
     /* brcmfmac uses a u16 counter even in a four-byte DMA-index slot. */
@@ -38,21 +41,25 @@ static uint32_t SwifiReadPeer(PVOID Context)
     return SwifiIndexRead(&Ring->Peer);
 }
 
+static VOID SwifiBarrier(PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+#if defined(_ARM64_)
+    __dmb(_ARM64_BARRIER_OSH); /* Include the external PCIe DMA observer. */
+#else
+    KeMemoryBarrier();
+#endif
+}
+
 static VOID SwifiWriteHost(PVOID Context, uint16_t Value)
 {
     SWIFI_WIN_RING *Ring = Context;
     const SWIFI_WIN_INDEX *Index = &Ring->Host;
-    if (Index->Mmio)
+    if (Index->MmioBus)
         WRITE_REGISTER_USHORT((PUSHORT)Index->Address, Value);
     else
         *(volatile USHORT *)Index->Address = Value;
-    KeMemoryBarrier();
-}
-
-static VOID SwifiBarrier(PVOID Context)
-{
-    UNREFERENCED_PARAMETER(Context);
-    KeMemoryBarrier();
+    SwifiBarrier(Context);
 }
 
 NTSTATUS SwifiWinCreateDma(WDFDEVICE Device, SWIFI_DMA_OWNER **Dma)
@@ -110,6 +117,7 @@ NTSTATUS SwifiWinCreateTransport(WDFDEVICE Device, SWIFI_WIN_TRANSPORT *T,
 {
     WDF_INTERRUPT_CONFIG Config;
     WDF_DPC_CONFIG DpcConfig;
+    WDF_WORKITEM_CONFIG WorkConfig;
     WDF_OBJECT_ATTRIBUTES Attributes;
     PCM_PARTIAL_RESOURCE_DESCRIPTOR RawInterrupt = NULL, TranslatedInterrupt = NULL;
     ULONG Count = WdfCmResourceListGetCount(Translated);
@@ -142,6 +150,15 @@ NTSTATUS SwifiWinCreateTransport(WDFDEVICE Device, SWIFI_WIN_TRANSPORT *T,
     if (!NT_SUCCESS(Status))
         return Status;
     SwifiInterruptContext(T->Dpc)->Transport = T;
+    WDF_WORKITEM_CONFIG_INIT(&WorkConfig, SwifiKick);
+    WorkConfig.AutomaticSerialization = FALSE;
+    Status = WdfWorkItemCreate(&WorkConfig, &Attributes, &T->Kick);
+    if (!NT_SUCCESS(Status)) {
+        WdfObjectDelete(T->Dpc);
+        T->Dpc = NULL;
+        return Status;
+    }
+    SwifiInterruptContext(T->Kick)->Transport = T;
     WDF_INTERRUPT_CONFIG_INIT(&Config, SwifiIsr, NULL);
     Config.EvtInterruptEnable = SwifiEnable;
     Config.EvtInterruptDisable = SwifiDisable;
@@ -153,6 +170,8 @@ NTSTATUS SwifiWinCreateTransport(WDFDEVICE Device, SWIFI_WIN_TRANSPORT *T,
     if (NT_SUCCESS(Status)) {
         SwifiInterruptContext(T->Interrupt)->Transport = T;
     } else {
+        WdfObjectDelete(T->Kick);
+        T->Kick = NULL;
         WdfObjectDelete(T->Dpc);
         T->Dpc = NULL;
     }
@@ -189,49 +208,96 @@ swifi_result SwifiWinSubmitControl(PVOID Context, const uint8_t *Items, uint16_t
         (size_t)Count * SWIFI_CONTROL_ITEM_SIZE, Count);
 }
 
-static BOOLEAN ServiceInterrupt(SWIFI_WIN_TRANSPORT *T)
+typedef enum { IrqNone, IrqClaimed, IrqWork } SWIFI_IRQ_RESULT;
+
+static SWIFI_IRQ_RESULT HostFault(SWIFI_WIN_TRANSPORT *T)
+{
+    SwifiAfiInterruptMask(T->Bus, FALSE);
+    InterlockedExchange(&T->HostFault, 1);
+    InterlockedExchange(&T->Faulted, 1);
+    return IrqWork;
+}
+
+/* Called with the interrupt lock held. Capture the cause here, leaving the
+ * scheduling decision to the caller so a rearm race obeys the DPC budget. */
+static SWIFI_IRQ_RESULT ServiceInterrupt(SWIFI_WIN_TRANSPORT *T, BOOLEAN HardwareIsr)
 {
     ULONG Status, HostCode, Signature;
-    if (!T->Armed)
-        return FALSE;
     HostCode = SwifiAfiAcknowledge(T->Bus, &Signature);
     if (HostCode) {
         T->LastAfiCode = HostCode;
         T->LastAfiSignature = Signature;
     }
-    if (HostCode && HostCode != 6 && HostCode != 10) {
-        /* Do not access a potentially unreachable endpoint after an AFI
-         * abort/timeout. Quiesce the host source and recover passively. */
-        SwifiAfiInterruptMask(T->Bus, FALSE);
-        InterlockedExchange(&T->HostFault, 1);
-        InterlockedExchange(&T->Faulted, 1);
-        WdfDpcEnqueue(T->Dpc);
-        return TRUE;
-    }
+    if ((HostCode && HostCode != 6 && HostCode != 10) || !SwifiRootLinkUp(T->Bus))
+        return HostFault(T);
     Status = READ_REGISTER_ULONG((PULONG)(T->Registers + SWIFI_MAILBOX_STATUS));
-    if (!(Status & SWIFI_IRQ_MASK))
-        return HostCode != 0;
-    SwifiAfiInterruptMask(T->Bus, FALSE);
-    if (Status == MAXULONG) {
-        InterlockedExchange(&T->HostFault, 1); /* Endpoint MMIO is unreachable. */
-        InterlockedExchange(&T->Faulted, 1);
-    } else {
-        WRITE_REGISTER_ULONG((PULONG)(T->Registers + SWIFI_MAILBOX_MASK), 0);
-        Status &= SWIFI_IRQ_MASK;
-        WRITE_REGISTER_ULONG((PULONG)(T->Registers + SWIFI_MAILBOX_STATUS), Status);
-        InterlockedOr(&T->Pending, (LONG)Status);
+    if (Status == MAXULONG) return HostFault(T);
+    if (!(Status & SWIFI_IRQ_MASK)) {
+        if (HardwareIsr) {
+            ULONGLONG Now = KeQueryInterruptTime();
+            if (!T->NoCause || Now - T->NoCauseStart > SWIFI_NO_CAUSE_WINDOW) {
+                T->NoCauseStart = Now;
+                T->NoCause = 0;
+            }
+            ++T->NoCause;
+            if (T->NoCause > T->NoCauseMax) T->NoCauseMax = T->NoCause;
+            if (T->NoCause >= 256) return HostFault(T);
+        }
+        return HostCode ? IrqClaimed : IrqNone;
     }
-    WdfDpcEnqueue(T->Dpc);
-    return TRUE;
+    T->NoCause = 0;
+    SwifiAfiInterruptMask(T->Bus, FALSE);
+    WRITE_REGISTER_ULONG((PULONG)(T->Registers + SWIFI_MAILBOX_MASK), 0);
+    Status &= SWIFI_IRQ_MASK;
+    WRITE_REGISTER_ULONG((PULONG)(T->Registers + SWIFI_MAILBOX_STATUS), Status);
+    InterlockedOr(&T->Pending, (LONG)Status);
+    return IrqWork;
+}
+
+static SWIFI_IRQ_RESULT RearmInterrupt(SWIFI_WIN_TRANSPORT *T)
+{
+    if (!SwifiRootLinkUp(T->Bus)) return HostFault(T);
+    WRITE_REGISTER_ULONG((PULONG)(T->Registers + SWIFI_MAILBOX_MASK), SWIFI_IRQ_MASK);
+    SwifiAfiInterruptMask(T->Bus, TRUE);
+    return ServiceInterrupt(T, FALSE);
 }
 
 static BOOLEAN SwifiIsr(WDFINTERRUPT Interrupt, ULONG MessageId)
 {
     SWIFI_WIN_TRANSPORT *T = SwifiInterruptContext(Interrupt)->Transport;
     UNREFERENCED_PARAMETER(MessageId);
-    if (!ServiceInterrupt(T)) return FALSE;
+    if (!T->Armed || !T->Ready || T->Servicing) return FALSE;
+    SWIFI_IRQ_RESULT Result = ServiceInterrupt(T, TRUE);
+    if (Result == IrqNone) return FALSE;
+    if (Result == IrqWork) {
+        T->Servicing = TRUE;
+        WdfDpcEnqueue(T->Dpc);
+    }
     T->SawInterrupt = 1;
     return TRUE;
+}
+
+static VOID SwifiKick(WDFWORKITEM Work)
+{
+    SWIFI_WIN_TRANSPORT *T = SwifiInterruptContext(Work)->Transport;
+    if (T->Ready && T->Armed) WdfDpcEnqueue(T->Dpc);
+}
+
+static VOID ContinueDpc(SWIFI_WIN_TRANSPORT *T)
+{
+    KDPC_WATCHDOG_INFORMATION W;
+    ++T->Chain;
+    if (T->Chain > T->ChainMax) T->ChainMax = T->Chain;
+    /* Count is the remaining tick budget for this DPC / DPC sequence. */
+    if (T->Chain < 64 && NT_SUCCESS(KeQueryDpcWatchdogInformation(&W)) &&
+        (W.DpcTimeLimit == 0 || W.DpcTimeCount > W.DpcTimeLimit / 2) &&
+        (W.DpcWatchdogLimit == 0 || W.DpcWatchdogCount > W.DpcWatchdogLimit / 2)) {
+        WdfDpcEnqueue(T->Dpc);
+    } else {
+        T->Chain = 0;
+        ++T->Yields;
+        WdfWorkItemEnqueue(T->Kick);
+    }
 }
 
 static VOID SwifiDpc(WDFDPC Dpc)
@@ -241,7 +307,7 @@ static VOID SwifiDpc(WDFDPC Dpc)
     swifi_result Result = SWIFI_OK;
     ULONG Pending;
     UCHAR Index, Step;
-    BOOLEAN More = FALSE;
+    BOOLEAN More = FALSE, Continue = FALSE;
 
     KeAcquireSpinLockAtDpcLevel(T->DataLock);
     if (!T->Ready || !T->Armed) {
@@ -278,19 +344,19 @@ static VOID SwifiDpc(WDFDPC Dpc)
         InterlockedExchange(&T->Ready, 0);
         InterlockedExchange(&T->Armed, 0);
         SwifiAfiInterruptMask(T->Bus, FALSE);
-        if (!T->HostFault)
+        if (!T->HostFault && SwifiRootLinkUp(T->Bus))
             WRITE_REGISTER_ULONG((PULONG)(T->Registers + SWIFI_MAILBOX_MASK), 0);
     } else if (T->Armed && T->Ready && !T->Faulted) {
-        if (More || T->Pending) {
-            WdfDpcEnqueue(T->Dpc);
-        } else {
-            WRITE_REGISTER_ULONG((PULONG)(T->Registers + SWIFI_MAILBOX_MASK), SWIFI_IRQ_MASK);
-            SwifiAfiInterruptMask(T->Bus, TRUE);
-            /* Close the masked-arrival/rearm race while holding ISR lock. */
-            ServiceInterrupt(T);
+        Continue = More || T->Pending || RearmInterrupt(T) == IrqWork;
+        if (!Continue) {
+            T->Chain = 0;
+            T->Servicing = FALSE;
         }
     }
     WdfInterruptReleaseLock(Interrupt);
+    /* Servicing and the AFI mask exclude another producer until rearm.
+     * Work-item enqueue is legal here at DISPATCH, never at DIRQL. */
+    if (Continue) ContinueDpc(T);
     if (Result != SWIFI_OK)
         T->Callbacks.ScheduleRecovery(T->Context, Result);
 }
@@ -302,9 +368,10 @@ static NTSTATUS SwifiEnable(WDFINTERRUPT Interrupt, WDFDEVICE Device)
     if (!T->Ready || T->Faulted)
         return STATUS_DEVICE_NOT_READY;
     InterlockedExchange(&T->Armed, 1);
-    WRITE_REGISTER_ULONG((PULONG)(T->Registers + SWIFI_MAILBOX_MASK), SWIFI_IRQ_MASK);
-    SwifiAfiInterruptMask(T->Bus, TRUE);
-    ServiceInterrupt(T);
+    if (RearmInterrupt(T) == IrqWork) {
+        T->Servicing = TRUE;
+        WdfDpcEnqueue(T->Dpc);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -314,7 +381,7 @@ static NTSTATUS SwifiDisable(WDFINTERRUPT Interrupt, WDFDEVICE Device)
     UNREFERENCED_PARAMETER(Device);
     if (InterlockedExchange(&T->Armed, 0)) {
         SwifiAfiInterruptMask(T->Bus, FALSE);
-        if (!T->HostFault)
+        if (!T->HostFault && SwifiRootLinkUp(T->Bus))
             WRITE_REGISTER_ULONG((PULONG)(T->Registers + SWIFI_MAILBOX_MASK), 0);
     }
     return STATUS_SUCCESS;
@@ -330,7 +397,7 @@ VOID SwifiWinQuiesceInterrupts(SWIFI_WIN_TRANSPORT *T)
         WdfInterruptAcquireLock(T->Interrupt);
         if (InterlockedExchange(&T->Armed, 0)) {
             SwifiAfiInterruptMask(T->Bus, FALSE);
-            if (!T->HostFault)
+            if (!T->HostFault && SwifiRootLinkUp(T->Bus))
                 WRITE_REGISTER_ULONG((PULONG)(T->Registers + SWIFI_MAILBOX_MASK), 0);
         }
         WdfInterruptReleaseLock(T->Interrupt);
@@ -340,6 +407,10 @@ VOID SwifiWinQuiesceInterrupts(SWIFI_WIN_TRANSPORT *T)
      * hold the ISR lock while waiting for the lower-IRQL protocol lock. */
     KeAcquireSpinLock(T->DataLock, &OldIrql);
     KeReleaseSpinLock(T->DataLock, OldIrql);
+    WdfDpcCancel(T->Dpc, TRUE);
+    /* A finishing DPC may have queued Kick, and a running Kick may have
+     * observed Ready before stop. Join producers in both directions. */
+    WdfWorkItemFlush(T->Kick);
     WdfDpcCancel(T->Dpc, TRUE);
 }
 
@@ -355,5 +426,6 @@ VOID SwifiWinDeleteTransportAfterReset(SWIFI_WIN_TRANSPORT *T)
         WdfDpcCancel(T->Dpc, TRUE);
         WdfObjectDelete(T->Dpc);
     }
+    if (T->Kick) WdfObjectDelete(T->Kick);
     RtlZeroMemory(T, sizeof(*T));
 }

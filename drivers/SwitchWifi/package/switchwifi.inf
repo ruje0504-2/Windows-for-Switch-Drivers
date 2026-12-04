@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Net
 ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=11/29/2026,0.5.8.0
+DriverVer=12/04/2026,0.5.9.0
 CatalogFile=switchwifi.cat
 PnpLockdown=1
 
@@ -38,6 +38,10 @@ AddReg=StationParameters
 [StationParameters]
 ; Preserve an earlier report if Windows restages this package.
 HKR,,SwitchWifiReport,0x00000002,"v=5 pending"
+; Per-device A/B settings. An existing DWORD wins when restaging.
+HKR,,BeaconTimeout,0x00010003,8
+HKR,,PowerMode,0x00010003,0
+HKR,,KeepAliveMs,0x00010003,55000
 
 [Station.NT.Services]
 AddService=switchwifi,0x2,StationService

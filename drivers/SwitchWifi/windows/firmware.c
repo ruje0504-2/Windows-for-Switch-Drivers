@@ -13,12 +13,13 @@
 #define WLC_BAND_5G 1u
 #define WLC_BAND_2G 2u
 
-NTSTATUS SwifiFirmwareCommand(SWIFI_WIN_CONTROL *Control, UCHAR IfIndex,
-    ULONG Command, PVOID Buffer, USHORT Length, PUSHORT Returned, PSHORT FirmwareStatus)
+static NTSTATUS CommandIo(SWIFI_WIN_CONTROL *Control, UCHAR IfIndex,
+    ULONG Command, PVOID Buffer, USHORT Length, PUSHORT Returned, PSHORT FirmwareStatus,
+    BOOLEAN BestEffortRead)
 {
     SHORT Error = 0;
     NTSTATUS Status = SwifiControlExecute(Control, IfIndex, Command,
-        Buffer, Length, Buffer, Length, Returned, &Error);
+        Buffer, Length, Buffer, Length, Returned, &Error, BestEffortRead);
     if (FirmwareStatus) *FirmwareStatus = Error;
     if (Status == STATUS_UNSUCCESSFUL) {
         if (Error == BCME_UNSUPPORTED) return STATUS_NOT_SUPPORTED;
@@ -27,8 +28,15 @@ NTSTATUS SwifiFirmwareCommand(SWIFI_WIN_CONTROL *Control, UCHAR IfIndex,
     return Status;
 }
 
+NTSTATUS SwifiFirmwareCommand(SWIFI_WIN_CONTROL *Control, UCHAR IfIndex,
+    ULONG Command, PVOID Buffer, USHORT Length, PUSHORT Returned, PSHORT FirmwareStatus)
+{
+    return CommandIo(Control, IfIndex, Command, Buffer, Length, Returned, FirmwareStatus, FALSE);
+}
+
 static NTSTATUS Iovar(SWIFI_WIN_CONTROL *Control, UCHAR IfIndex, PCSTR Name,
-    const VOID *Input, PVOID Output, USHORT Length, PUSHORT Returned, PSHORT FirmwareStatus)
+    const VOID *Input, PVOID Output, USHORT Length, PUSHORT Returned, PSHORT FirmwareStatus,
+    BOOLEAN BestEffortRead)
 {
     SIZE_T NameLength = 0, Total;
     USHORT ReplyLength = 0, Copied;
@@ -45,8 +53,8 @@ static NTSTATUS Iovar(SWIFI_WIN_CONTROL *Control, UCHAR IfIndex, PCSTR Name,
     if (!Buffer) return STATUS_INSUFFICIENT_RESOURCES;
     RtlCopyMemory(Buffer, Name, NameLength + 1);
     if (Length) RtlCopyMemory(Buffer + NameLength + 1, Input, Length);
-    Status = SwifiFirmwareCommand(Control, IfIndex, Output ? WLC_GET_VAR : WLC_SET_VAR,
-        Buffer, (USHORT)Total, &ReplyLength, FirmwareStatus);
+    Status = CommandIo(Control, IfIndex, Output ? WLC_GET_VAR : WLC_SET_VAR,
+        Buffer, (USHORT)Total, &ReplyLength, FirmwareStatus, BestEffortRead);
     if (NT_SUCCESS(Status) && Output) {
         Copied = ReplyLength < Length ? ReplyLength : Length;
         if (Copied) RtlCopyMemory(Output, Buffer, Copied);
@@ -61,13 +69,22 @@ NTSTATUS SwifiFirmwareIovarGet(SWIFI_WIN_CONTROL *Control, UCHAR IfIndex,
     PCSTR Name, PVOID Data, USHORT Length, PUSHORT Returned, PSHORT FirmwareStatus)
 {
     if (!Data || !Length) return STATUS_INVALID_PARAMETER;
-    return Iovar(Control, IfIndex, Name, Data, Data, Length, Returned, FirmwareStatus);
+    return Iovar(Control, IfIndex, Name, Data, Data, Length, Returned, FirmwareStatus, FALSE);
 }
 
 NTSTATUS SwifiFirmwareIovarSet(SWIFI_WIN_CONTROL *Control, UCHAR IfIndex,
     PCSTR Name, const VOID *Data, USHORT Length, PSHORT FirmwareStatus)
 {
-    return Iovar(Control, IfIndex, Name, Data, NULL, Length, NULL, FirmwareStatus);
+    return Iovar(Control, IfIndex, Name, Data, NULL, Length, NULL, FirmwareStatus, FALSE);
+}
+
+NTSTATUS SwifiFirmwareLinkQuery(SWIFI_WIN_CONTROL *C, ULONG Command, PVOID Buffer,
+    USHORT Length, PUSHORT Returned, PSHORT Error)
+{
+    if (Command == WLC_GET_VAR)
+        return Iovar(C, 0, "sta_info", Buffer, Buffer, Length, Returned, Error, TRUE);
+    if (Command != 12 && Command != 23 && Command != 127) return STATUS_INVALID_PARAMETER;
+    return CommandIo(C, 0, Command, Buffer, Length, Returned, Error, TRUE);
 }
 
 NTSTATUS SwifiFirmwareGetU32(SWIFI_WIN_CONTROL *Control, UCHAR IfIndex,

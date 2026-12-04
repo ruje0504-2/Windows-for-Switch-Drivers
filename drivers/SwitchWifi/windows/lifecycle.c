@@ -11,6 +11,12 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SWIFI_INITIALIZE_CONTEXT, SwifiInitializeCont
 
 static EVT_WDF_WORKITEM InitializeWorker;
 
+static VOID SampleReport(WDFTIMER Timer)
+{
+    SWIFI_HARDWARE *H = SwifiInitializeContext(Timer)->Hardware;
+    SwifiReportIo(H->Report, &H->Transport, H->Chip.SharedFlags);
+}
+
 static swifi_result Dispatch(PVOID Context, const uint8_t *Item, size_t Length)
 {
     SWIFI_HARDWARE *H = Context;
@@ -60,7 +66,8 @@ NTSTATUS SwifiHardwareCreate(WDFDEVICE Device, SWIFI_HARDWARE *H,
     WDF_WORKITEM_CONFIG Config;
     NTSTATUS Status;
     if (!H || !Report || !Callbacks || !Callbacks->CreateAdapter || !Callbacks->DispatchData || !Callbacks->NotifyData ||
-        !Callbacks->CancelDataAfterReset || !Callbacks->ReleaseDataAfterReset || !Callbacks->ScheduleRecovery)
+        !Callbacks->StopDataRetries || !Callbacks->CancelDataAfterReset ||
+        !Callbacks->ReleaseDataAfterReset || !Callbacks->ScheduleRecovery)
         return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(H, sizeof(*H));
     KeInitializeSpinLock(&H->ProtocolLock);
@@ -75,6 +82,12 @@ NTSTATUS SwifiHardwareCreate(WDFDEVICE Device, SWIFI_HARDWARE *H,
     Status = WdfWorkItemCreate(&Config, &Attributes, &H->InitializeWork);
     if (!NT_SUCCESS(Status)) return Status;
     SwifiInitializeContext(H->InitializeWork)->Hardware = H;
+    WDF_TIMER_CONFIG Timer;
+    WDF_TIMER_CONFIG_INIT_PERIODIC(&Timer, SampleReport, 10000);
+    Timer.AutomaticSerialization = FALSE;
+    Status = WdfTimerCreate(&Timer, &Attributes, &H->ReportTimer);
+    if (!NT_SUCCESS(Status)) { SwifiHardwareDelete(H); return Status; }
+    SwifiInitializeContext(H->ReportTimer)->Hardware = H;
     Status = SwifiWdiCreate(Device, &H->Control, &H->FirmwareInfo, Callbacks->CreateAdapter,
         Callbacks->ScheduleRecovery, H->Context, &H->Wdi);
     if (!NT_SUCCESS(Status)) SwifiHardwareDelete(H);
@@ -174,9 +187,12 @@ NTSTATUS SwifiHardwareEnterD0(SWIFI_HARDWARE *H)
         if (!NT_SUCCESS(Status)) return Status;
     }
     T->Pending = T->Faulted = T->HostFault = 0;
+    T->Servicing = FALSE;
+    T->NoCauseStart = 0;
+    T->Chain = T->NoCause = T->ChainMax = T->Yields = T->NoCauseMax = T->RxFirmwareErrors = 0;
     T->LastAfiCode = T->LastAfiSignature = 0;
     T->SawInterrupt = T->SawRing = 0;
-    SwifiReportIo(H->Report, 0, 0);
+    SwifiReportIo(H->Report, T, H->Chip.SharedFlags);
     T->NextD2h = 0;
     InterlockedExchange(&T->Ready, 1);
     Status = SwifiSharedEnableDma(&H->Shared);
@@ -194,7 +210,8 @@ NTSTATUS SwifiHardwareOnline(SWIFI_HARDWARE *H)
         Status = SwifiFirmwareQueryInfo(&H->Control, &H->FirmwareInfo);
     if (NT_SUCCESS(Status))
         Status = SwifiPublishRadioCaps(H->Device, &H->RadioCaps, &H->FirmwareInfo);
-    SwifiReportIo(H->Report, H->Transport.SawInterrupt, H->Transport.SawRing);
+    SwifiReportIo(H->Report, &H->Transport, H->Chip.SharedFlags);
+    if (NT_SUCCESS(Status)) WdfTimerStart(H->ReportTimer, WDF_REL_TIMEOUT_IN_MS(10000));
     if (NT_SUCCESS(Status)) SwifiWdiStart(H->Wdi);
     else SwifiHardwareRequestStop(H);
     return Status;
@@ -211,18 +228,21 @@ NTSTATUS SwifiHardwareStop(SWIFI_HARDWARE *H)
 {
     NTSTATUS Status = STATUS_SUCCESS;
     KIRQL Irql;
+    if (H->ReportTimer) WdfTimerStop(H->ReportTimer, TRUE);
     SwifiHardwareRequestStop(H);
     SwifiWdiQuiesce(H->Wdi);
     RtlZeroMemory(&H->FirmwareInfo, sizeof(H->FirmwareInfo));
     if (H->InitializeWork) WdfWorkItemFlush(H->InitializeWork);
+    if (H->DataBound) H->Callbacks.StopDataRetries(H->Context);
     if (H->Transport.Interrupt) {
         SwifiWinQuiesceInterrupts(&H->Transport);
-        SwifiReportIo(H->Report, H->Transport.SawInterrupt, H->Transport.SawRing);
+        SwifiReportIo(H->Report, &H->Transport, H->Chip.SharedFlags);
     }
     if (H->ControlCreated)
         SwifiControlQuiesce(&H->Control);
     if (H->Chip.Bar0 && H->Chip.Stage != SwifiChipStopped) {
-        Status = SwifiChipStopAfterQuiesce(&H->Chip);
+        Status = !SwifiRootLinkUp(&H->Bus) ? STATUS_DEVICE_NOT_READY :
+            SwifiChipStopAfterQuiesce(&H->Chip);
         if (!NT_SUCCESS(Status)) {
             Status = SwifiHoldEndpointReset(&H->Bus);
             if (!NT_SUCCESS(Status))
@@ -283,5 +303,7 @@ VOID SwifiHardwareDelete(SWIFI_HARDWARE *H)
 {
     NT_ASSERT(!H->Prepared && !H->Bus.Host && !H->Dma);
     if (H->InitializeWork) WdfObjectDelete(H->InitializeWork);
+    if (H->ReportTimer) WdfObjectDelete(H->ReportTimer);
+    H->ReportTimer = NULL;
     H->InitializeWork = NULL;
 }

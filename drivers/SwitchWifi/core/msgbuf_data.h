@@ -35,7 +35,8 @@ typedef enum swifi_completion_reason {
     SWIFI_COMPLETED,
     SWIFI_FIRMWARE_ERROR,
     SWIFI_BAD_PACKET,
-    SWIFI_CANCELLED
+    SWIFI_CANCELLED,
+    SWIFI_SHORT_PACKET
 } swifi_completion_reason;
 
 typedef struct swifi_packet_completion {

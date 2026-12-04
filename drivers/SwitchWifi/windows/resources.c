@@ -145,14 +145,21 @@ ULONG SwifiAfiAcknowledge(SWIFI_PCIE_RESOURCES *Bus, ULONG *Signature)
                 WRITE_REGISTER_ULONG(Status, READ_REGISTER_ULONG(Status) | (1u << 16));
             }
         }
-        if (!(Message & (0x1f001f00u | 0x00100010u)))
-            WRITE_REGISTER_ULONG((PULONG)(Afi + 0x190), Message);
+        ULONG W1c = Message & ~(0x1f001f00u | 0x00100010u);
+        if (W1c)
+            WRITE_REGISTER_ULONG((PULONG)(Afi + 0x190), W1c);
         /* INTx bits reflect endpoint assertion; masking/acknowledging the
          * BCM mailbox deasserts them. Do not clear them as ordinary W1C bits. */
     }
     WRITE_REGISTER_ULONG((PULONG)(Afi + 0xb8), 0);
     (VOID)READ_REGISTER_ULONG((PULONG)(Afi + 0xb8));
     return Code;
+}
+
+BOOLEAN SwifiRootLinkUp(const SWIFI_PCIE_RESOURCES *Bus)
+{
+    ULONG Link = READ_REGISTER_ULONG((PULONG)(Bus->Host + SWIFI_ROOT_OFFSET + 0x90));
+    return Link != MAXULONG && (Link & (1u << 29)) != 0;
 }
 
 VOID SwifiAfiInterruptMask(SWIFI_PCIE_RESOURCES *Bus, BOOLEAN Enable)

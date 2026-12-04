@@ -2,6 +2,37 @@
 
 Windows ARM64 driver for the BCM4356A3 PCIe radio on Switch Lite (HDH-001).
 
+**0.5.9.0 offline candidate.** The parent commit `b214806b` contains an INF
+versioned 0.5.7.1. This candidate adds watchdog-aware DPC continuations,
+20 ms isolation of firmware-rejected RX buffers, AFI storm containment and
+root-port link checks. The transport retains DMA ownership through recovery.
+The device report samples changed counters every ten seconds while online.
+It records `dpc_chain_max`, `dpc_yields`, `isr_nocause_max`, `rx_fw_err` and
+the complete hexadecimal `SharedFlags` (bit 16 selects host DMA indices).
+
+Confirmed firmware disconnects now record `down=type/status/reason/count` and
+hexadecimal `down_flags`. Peer deauthentication and disassociation can carry
+their 16-bit IEEE reason in the optional WiFiCx frame-body TLV. A link-loss
+event retains its Broadcom reason in the report. `rx_short`, `link_refresh_err`,
+`down_read_err`, `mic_events` and `mic_leaves` count drops, missed reads and
+TKIP countermeasure activity. Associated scans return home for at least 45 ms
+between channel requests, with active dwell capped at 20 ms and passive dwell
+at 40 ms.
+
+Each new join reads three DWORDs from the WFI0 device hardware key. Set any
+one to `0xffffffff` to omit its firmware command during an A/B trial.
+
+| Registry DWORD | Default | Firmware setting |
+| --- | ---: | --- |
+| `BeaconTimeout` | 8 | `bcn_timeout`, 1–255 seconds |
+| `PowerMode` | 0 | `WLC_SET_PM`, 0 off, 1 maximum saving, 2 fast saving |
+| `KeepAliveMs` | 55000 | `mkeep_alive` v1 NULL frame, 0 disables slot 0 |
+
+`maint_unsupported` records optional commands explicitly rejected by the
+firmware, using bits 0, 1 and 2 in table order. Settings take effect on the
+next join. Device behavior and attribution of the observed watchdog resets
+and WLAN 8003 events await physical validation.
+
 **0.5.8.0 selected — DMA ownership after failed removal, November 29.**
 The existing chip-stop, endpoint-reset and ACPI-isolation sequence remains the
 release authority. If all three fail, HAL common buffers now belong to a

@@ -31,6 +31,7 @@ struct SWIFI_JOIN {
     WDFTIMER Timer;
     KEVENT Left;
     ULONGLONG Deadline, ConnectEnd, MicBlockedUntil;
+    SWIFI_LINK_EVENT PendingDown;
     WDI_PORT_ID Port, PeerPort, ResetPort;
     UCHAR ResetPeer[6];
     BOOLEAN ResetNotice;
@@ -172,11 +173,37 @@ static NTSTATUS AssocResult(SWIFI_JOIN *J, WDI_ASSOC_STATUS Result, ULONG Firmwa
     return Status;
 }
 
-static NTSTATUS Disassociated(SWIFI_JOIN *J, const UCHAR Peer[6], WDI_ASSOC_STATUS Reason)
+static WDI_ASSOC_STATUS DownStatus(const SWIFI_LINK_EVENT *E)
+{
+    switch (E->Type) {
+    case 5: case 6: return WDI_ASSOC_STATUS_PEER_DEAUTHENTICATED;
+    case 11: case 12: return WDI_ASSOC_STATUS_PEER_DISASSOCIATED;
+    case 16: if (!(E->Flags & 1)) return WDI_ASSOC_STATUS_DISASSOCIATE_UNABLE_TO_MAINTAIN;
+    }
+    return WDI_ASSOC_STATUS_SUCCESS;
+}
+
+static NTSTATUS Disassociated(SWIFI_JOIN *J, const UCHAR Peer[6], WDI_ASSOC_STATUS Reason,
+    const SWIFI_LINK_EVENT *Event)
 {
     WDI_INDICATION_DISASSOCIATION_PARAMETERS P = {0};
+    UCHAR Body[2];
     RtlCopyMemory(P.DisconnectIndicationParameters.MacAddress.Address, Peer, 6);
     P.DisconnectIndicationParameters.DisassociationWABIReason = Reason;
+    /* WiFiCx WLAN 2.0 puts the IEEE reason in the management frame body.
+     * E_LINK carries a Broadcom link reason in a different namespace. */
+    if (Event && Event->Reason && Event->Reason <= MAXUSHORT) {
+        SwifiScanPut16(Body, Event->Reason);
+        if (Reason == WDI_ASSOC_STATUS_PEER_DEAUTHENTICATED) {
+            P.Optional.DeauthFrame_IsPresent = TRUE;
+            P.DeauthFrame.pElements = Body;
+            P.DeauthFrame.ElementCount = sizeof(Body);
+        } else if (Reason == WDI_ASSOC_STATUS_PEER_DISASSOCIATED) {
+            P.Optional.DisassociationFrame_IsPresent = TRUE;
+            P.DisassociationFrame.pElements = Body;
+            P.DisassociationFrame.ElementCount = sizeof(Body);
+        }
+    }
     UINT8 *Generated = NULL;
     ULONG Length;
     NTSTATUS Status = (NTSTATUS)GenerateWdiIndicationDisassociationFromIhv(&P, sizeof(WDI_MESSAGE_HEADER),
@@ -228,19 +255,23 @@ static VOID ReadLink(WDFWORKITEM Work)
     USHORT Returned = 0;
     uint32_t Tx = 0, Rx = 0;
     RtlCopyMemory(Sta, J->Active->Peer, 6);
-    if (NT_SUCCESS(SwifiFirmwareIovarGet(J->Control, 0, "sta_info", Sta, sizeof(Sta), &Returned, NULL)))
+    NTSTATUS Query = SwifiFirmwareLinkQuery(J->Control, 262, Sta, sizeof(Sta), &Returned, NULL);
+    if (NT_SUCCESS(Query))
         (VOID)swifi_station_rates(Sta, Returned, J->Active->Peer, &Tx, &Rx);
+    else if (Query != STATUS_NOT_SUPPORTED && Query != STATUS_NOT_FOUND) goto Failed;
     if (!Tx) {
         ULONG Rate = 0;
-        if (NT_SUCCESS(SwifiFirmwareCommand(J->Control, 0, 12, &Rate, sizeof(Rate), &Returned, NULL)) &&
-            Returned >= sizeof(Rate) && Rate <= 2000) Tx = Rate * 500;
+        if (!NT_SUCCESS(SwifiFirmwareLinkQuery(J->Control, 12, &Rate, sizeof(Rate), &Returned, NULL)) ||
+            Returned < sizeof(Rate) || Rate > 2000) goto Failed;
+        Tx = Rate * 500;
     }
     if (!Dbm) {
         /* Switchroot issues WLC_GET_RSSI for the associated station with a
          * zero-filled brcmf_scb_val_le; the returned first word is signed. */
         LONG Scb[3] = {0};
-        if (NT_SUCCESS(SwifiFirmwareCommand(J->Control, 0, 127, Scb, sizeof(Scb), &Returned, NULL)) &&
-            Returned >= sizeof(LONG) && Scb[0] >= -127 && Scb[0] < 0) Dbm = Scb[0];
+        if (!NT_SUCCESS(SwifiFirmwareLinkQuery(J->Control, 127, Scb, sizeof(Scb), &Returned, NULL)) ||
+            Returned < sizeof(LONG) || Scb[0] < -127 || Scb[0] >= 0) goto Failed;
+        Dbm = Scb[0];
     }
     /* Keep the last measured rate in this association if a later query
      * omits a direction. Never substitute the TX rate for the RX rate. */
@@ -268,9 +299,12 @@ static VOID ReadLink(WDFWORKITEM Work)
                 J->IndicatedTx = J->TxKbps;
                 J->IndicatedRx = J->RxKbps;
                 J->IndicatedQuality = Quality;
-            }
+            } else goto Failed;
         }
     }
+    goto Done;
+Failed:
+    SwifiReportCount(&J->Owner->Report, SwifiLinkRefreshFailed);
 Done:
     WdfWaitLockRelease(J->Lock);
 }
@@ -546,12 +580,14 @@ static VOID NextCandidate(SWIFI_JOIN *J)
     Finish(J, &J->Connect, STATUS_NETWORK_UNREACHABLE);
 }
 
-static NTSTATUS LinkIsDown(SWIFI_JOIN *J, BOOLEAN *Confirmed)
+static NTSTATUS LinkIsDown(SWIFI_JOIN *J, BOOLEAN *Confirmed, BOOLEAN DeadlineExpired)
 {
     UCHAR Current[6] = {0};
     SHORT Firmware = 0;
     USHORT Returned = 0;
-    NTSTATUS Status = SwifiFirmwareCommand(J->Control, 0, 23, Current, sizeof(Current), &Returned, &Firmware);
+    NTSTATUS Status = DeadlineExpired ?
+        SwifiFirmwareCommand(J->Control, 0, 23, Current, sizeof(Current), &Returned, &Firmware) :
+        SwifiFirmwareLinkQuery(J->Control, 23, Current, sizeof(Current), &Returned, &Firmware);
     *Confirmed = FALSE;
     if (Firmware == -17) { *Confirmed = TRUE; return STATUS_SUCCESS; } /* BCME_NOTASSOCIATED */
     if (!NT_SUCCESS(Status)) return Status;
@@ -561,7 +597,7 @@ static NTSTATUS LinkIsDown(SWIFI_JOIN *J, BOOLEAN *Confirmed)
     return STATUS_SUCCESS;
 }
 
-static VOID Down(SWIFI_JOIN *J, WDI_ASSOC_STATUS Reason)
+static VOID Down(SWIFI_JOIN *J, WDI_ASSOC_STATUS Reason, const SWIFI_LINK_EVENT *Event)
 {
     NTSTATUS Status = STATUS_SUCCESS;
     SwifiFilterStop(J->Owner, FALSE);
@@ -572,7 +608,8 @@ static VOID Down(SWIFI_JOIN *J, WDI_ASSOC_STATUS Reason)
         if (!NT_SUCCESS(Status)) { Poison(J, Status); return; }
     }
     if (J->Announced && J->Port == J->PeerPort) {
-        Status = Disassociated(J, J->Active->Peer, Reason);
+        if (Event) SwifiReportDown(&J->Owner->Report, Event);
+        Status = Disassociated(J, J->Active->Peer, Reason, Event);
         MediaState(J, FALSE);
     }
     J->Associated = J->Announced = J->Leaving = FALSE;
@@ -590,18 +627,38 @@ static VOID Down(SWIFI_JOIN *J, WDI_ASSOC_STATUS Reason)
     if (!NT_SUCCESS(Status)) Poison(J, Status);
 }
 
-static VOID ConfirmLinkDown(SWIFI_JOIN *J, WDI_ASSOC_STATUS Reason, BOOLEAN DeadlineExpired)
+typedef enum { FromEvent, RetryEvent, LeaveDeadline } SWIFI_DOWN_CHECK;
+
+static VOID ConfirmLinkDown(SWIFI_JOIN *J, const SWIFI_LINK_EVENT *Event, SWIFI_DOWN_CHECK Check)
 {
     BOOLEAN Confirmed;
+    BOOLEAN DeadlineExpired = Check == LeaveDeadline;
+    WDI_ASSOC_STATUS Reason = J->Leaving || !Event ? WDI_ASSOC_STATUS_DISASSOCIATED_BY_HOST : DownStatus(Event);
     if (DeadlineExpired) SwifiReportLeave(&J->Owner->Report, SwifiLeaveReadback, STATUS_PENDING);
-    NTSTATUS Status = LinkIsDown(J, &Confirmed);
+    NTSTATUS Status = LinkIsDown(J, &Confirmed, DeadlineExpired);
     if (NT_SUCCESS(Status) && Confirmed) {
         SwifiReportLeave(&J->Owner->Report, SwifiLeaveConfirmed, STATUS_SUCCESS);
-        Down(J, Reason);
-    } else if (!NT_SUCCESS(Status) || DeadlineExpired) {
+        Down(J, Reason, Event);
+        J->PendingDown.Type = 0;
+    } else if (DeadlineExpired) {
         SwifiReportLeave(&J->Owner->Report, SwifiLeaveReadback,
             NT_SUCCESS(Status) ? STATUS_IO_TIMEOUT : Status);
         Poison(J, NT_SUCCESS(Status) ? STATUS_IO_TIMEOUT : Status);
+    } else if (!NT_SUCCESS(Status)) {
+        SwifiReportCount(&J->Owner->Report, SwifiDownReadFailed);
+        if (Check == FromEvent && Event) {
+            BOOLEAN Waiting = J->PendingDown.Type != 0;
+            J->PendingDown = *Event;
+            if (!J->Leaving && !Waiting) Arm(J, 250);
+        } else if (Check == RetryEvent && J->Control->Running) {
+            /* The second read still cannot contradict the saved event.
+             * Record the failed read and deliver the original link reason. */
+            SwifiReportLeave(&J->Owner->Report, SwifiLeaveReadback, Status);
+            Down(J, Reason, Event);
+        }
+    } else if (!J->Leaving && J->PendingDown.Type) {
+        J->PendingDown.Type = 0;
+        J->Deadline = 0;
     }
 }
 
@@ -623,6 +680,7 @@ static NTSTATUS BeginLeave(SWIFI_JOIN *J, USHORT Reason, NTSTATUS ConnectStatus,
     if (!J->RetryNext) DropPending(J);
     SwifiDataLink(J->Owner, NULL, FALSE, FALSE, FALSE);
     if (!J->Leaving) {
+        J->PendingDown.Type = 0;
         KeClearEvent(&J->Left);
         SwifiReportLeave(&J->Owner->Report, SwifiLeaveCommand, STATUS_PENDING);
         NTSTATUS Status = SwifiLeaveFirmware(J->Control, J->Active->Peer, Reason);
@@ -645,7 +703,12 @@ static VOID JoinTimeout(WDFTIMER Timer)
              * another link-down event. Missing that event is not itself an
              * endpoint failure. Use the same firmware readback as the event
              * path before releasing this attempt or requesting recovery. */
-            ConfirmLinkDown(J, WDI_ASSOC_STATUS_DISASSOCIATED_BY_HOST, TRUE);
+            ConfirmLinkDown(J, J->PendingDown.Type ? &J->PendingDown : NULL, LeaveDeadline);
+        } else if (J->PendingDown.Type) {
+            SWIFI_LINK_EVENT Event = J->PendingDown;
+            J->PendingDown.Type = 0;
+            J->Deadline = 0;
+            ConfirmLinkDown(J, &Event, RetryEvent);
         } else (VOID)BeginLeave(J, 3, STATUS_IO_TIMEOUT, TRUE);
     }
     WdfWaitLockRelease(J->Lock);
@@ -706,6 +769,7 @@ VOID SwifiJoinEndSession(SWIFI_JOIN *J)
 {
     WdfWaitLockAcquire(J->Lock, NULL);
     J->Online = FALSE;
+    J->PendingDown.Type = 0;
     SwifiFilterStop(J->Owner, FALSE);
     J->Deadline = 0;
     Finish(J, &J->Connect, STATUS_CANCELLED);
@@ -732,7 +796,7 @@ VOID SwifiJoinAfterReset(SWIFI_JOIN *J)
 {
     WdfWaitLockAcquire(J->Lock, NULL);
     if (J->ResetNotice && J->Port == J->ResetPort) {
-        (VOID)Disassociated(J, J->ResetPeer, WDI_ASSOC_STATUS_DISASSOCIATE_BY_DEVICE_RESET);
+        (VOID)Disassociated(J, J->ResetPeer, WDI_ASSOC_STATUS_DISASSOCIATE_BY_DEVICE_RESET, NULL);
         MediaState(J, FALSE);
     }
     J->ResetNotice = FALSE;
@@ -985,6 +1049,7 @@ static VOID GroupMicFailure(SWIFI_JOIN *J, const UCHAR *Event)
          * During GTK overlap we cannot fabricate the WDI-required index.
          * Leave and hold TKIP associations for the countermeasure interval. */
         J->MicBlockedUntil = KeQueryInterruptTime() + 600000000ULL;
+        SwifiReportCount(&J->Owner->Report, SwifiMicCountermeasure);
         (VOID)BeginLeave(J, 14, STATUS_ACCESS_DENIED, FALSE);
     }
 }
@@ -992,13 +1057,13 @@ static VOID GroupMicFailure(SWIFI_JOIN *J, const UCHAR *Event)
 BOOLEAN SwifiJoinEvent(SWIFI_JOIN *J, const swifi_event_completion *E)
 {
     const UCHAR *P = E->data;
-    if (E->firmware_status || E->ifidx || !P || E->length < 72 || P[12] != 0x88 || P[13] != 0x6c ||
-        P[19] || P[20] != 0x10 || P[21] != 0x18 || P[22] || P[23] != 1 || P[70] ||
-        SwifiScanBe32(P+44) > E->length - 72u) return FALSE;
-    ULONG Type = SwifiScanBe32(P+28), Status = SwifiScanBe32(P+32);
-    BOOLEAN DownEvent = Type == 5 || Type == 6 || Type == 11 || Type == 12 || (Type == 16 && !(P[27] & 1));
+    SWIFI_LINK_EVENT Event;
+    if (!SwifiDecodeLinkEvent(E, &Event)) return FALSE;
+    ULONG Type = Event.Type, Status = Event.Status;
+    BOOLEAN DownEvent = DownStatus(&Event) != WDI_ASSOC_STATUS_SUCCESS;
     if (Type != 0 && !DownEvent && Type != 17 && Type != 19) return FALSE;
     WdfWaitLockAcquire(J->Lock, NULL);
+    if (Type == 17) SwifiReportCount(&J->Owner->Report, SwifiMicEvent);
     if (!J->Online || !J->Active || J->Poisoned) goto Done;
     if (Type == 17) { GroupMicFailure(J, P); goto Done; }
     BOOLEAN Same = RtlEqualMemory(P+48, J->Active->Peer, 6);
@@ -1011,15 +1076,14 @@ BOOLEAN SwifiJoinEvent(SWIFI_JOIN *J, const swifi_event_completion *E)
     }
     if (J->Leaving) {
         if (DownEvent)
-            ConfirmLinkDown(J, WDI_ASSOC_STATUS_DISASSOCIATED_BY_HOST, FALSE);
+            ConfirmLinkDown(J, &Event, FromEvent);
         goto Done;
     }
     if (J->Associated) {
         if (DownEvent) {
             /* A late event from the preceding attempt can name this same AP.
              * Confirm current firmware state before dropping a new link. */
-            ConfirmLinkDown(J, Type == 5 || Type == 6 ?
-                WDI_ASSOC_STATUS_PEER_DEAUTHENTICATED : WDI_ASSOC_STATUS_PEER_DISASSOCIATED, FALSE);
+            ConfirmLinkDown(J, &Event, FromEvent);
         }
         goto Done;
     }

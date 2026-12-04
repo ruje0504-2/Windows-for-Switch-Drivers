@@ -28,7 +28,8 @@ typedef struct SWIFI_RX_BUFFER {
     BOOLEAN KeyInFlight;
     USHORT Offset, Length;
     BOOLEAN Protected, DerivedClear;
-    enum { SwifiRxFree, SwifiRxPosted, SwifiRxReady } State;
+    ULONGLONG RetryAt;
+    enum { SwifiRxFree, SwifiRxPosted, SwifiRxReady, SwifiRxQuarantined } State;
 } SWIFI_RX_BUFFER;
 
 typedef struct SWIFI_STATION_DATA {
@@ -41,7 +42,10 @@ typedef struct SWIFI_STATION_DATA {
     swifi_packet_slot TxIds[SwifiNumTx], RxIds[SwifiNumRx];
     SWIFI_TX_BUFFER Tx[SwifiNumTx];
     SWIFI_RX_BUFFER Rx[SwifiNumRx];
-    LIST_ENTRY FreeRx, ReadyRx;
+    LIST_ENTRY FreeRx, ReadyRx, RetryRx;
+    WDFTIMER RetryTimer;
+    BOOLEAN RetryArmed; /* ProtocolLock guards the timer and quarantine list. */
+    ULONG RxErrorRun;
     USHORT Sequence;
     UCHAR Address[6], Peer[6];
     BOOLEAN Enabled, Joining, Associated, Secure, Pairwise, Group, FlowFault;
@@ -99,6 +103,7 @@ NTSTATUS SwifiDataBind(SWIFI_DEVICE *Device);
 VOID SwifiDataNotify(PVOID Context);
 swifi_result SwifiDataDispatch(PVOID Context, const uint8_t *Item, size_t Length);
 VOID SwifiDataReset(PVOID Context);
+VOID SwifiDataStopRetries(PVOID Context);
 VOID SwifiDataRelease(PVOID Context);
 /* The association owner calls this only on confirmed firmware state changes.
  * A null peer disconnects. A key update for the same peer keeps its flows. */

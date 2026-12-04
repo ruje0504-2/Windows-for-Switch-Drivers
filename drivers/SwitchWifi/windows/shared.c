@@ -32,7 +32,7 @@ static SWIFI_WIN_INDEX GetIndex(SWIFI_SHARED *S, ULONG Kind, USHORT Ring)
     SWIFI_WIN_INDEX Index;
     ULONG Offset = S->IndexBase[Kind] + Ring * S->IndexWidth;
     Index.Width = S->IndexWidth;
-    Index.Mmio = !S->HostIndices;
+    Index.MmioBus = S->HostIndices ? NULL : S->Chip->Bus;
     Index.Address = S->HostIndices ? S->Indices.Memory + Offset : S->Chip->Bar2 + Offset;
     return Index;
 }
@@ -41,7 +41,7 @@ static VOID ZeroFlowIndex(SWIFI_WIN_INDEX Index)
 {
     /* A deleted/never-created flow has no firmware writer. Keep reserved TCM
      * high bits intact, matching the transport's low-16-bit index accesses. */
-    if (Index.Mmio)
+    if (Index.MmioBus)
         WRITE_REGISTER_USHORT((PUSHORT)Index.Address, 0);
     else
         *(volatile USHORT *)Index.Address = 0;
@@ -201,6 +201,8 @@ NTSTATUS SwifiSharedReadMailbox(SWIFI_SHARED *S, PULONG Flags)
     *Flags = 0;
     if (!S->Prepared || !S->DmaExposed || !S->Chip->RuntimePinned)
         return STATUS_DEVICE_NOT_READY;
+    if (!SwifiRootLinkUp(S->Chip->Bus))
+        return STATUS_DEVICE_DOES_NOT_EXIST;
     *Flags = SwifiChipReadTcm(S->Chip, S->D2hMailbox);
     if (*Flags == MAXULONG)
         return STATUS_DEVICE_DOES_NOT_EXIST;

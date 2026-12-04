@@ -170,7 +170,7 @@ static NTSTATUS WaitFor(SWIFI_WIN_CONTROL *C, PKEVENT Event, ULONGLONG Deadline)
 
 NTSTATUS SwifiControlExecute(SWIFI_WIN_CONTROL *C, UCHAR IfIndex, ULONG Command,
     const VOID *Input, USHORT InputLength, VOID *Output, USHORT OutputLength,
-    PUSHORT ReturnedLength, PSHORT FirmwareStatus)
+    PUSHORT ReturnedLength, PSHORT FirmwareStatus, BOOLEAN BestEffortRead)
 {
     KIRQL Irql;
     ULONGLONG Deadline;
@@ -209,7 +209,11 @@ NTSTATUS SwifiControlExecute(SWIFI_WIN_CONTROL *C, UCHAR IfIndex, ULONG Command,
             break;
         Status = WaitFor(C, &C->RingProgress, Deadline);
         if (Status == STATUS_WAIT_0) { Status = STATUS_CANCELLED; goto Unlock; }
-        if (Status == STATUS_TIMEOUT) { Fault = Status = STATUS_IO_TIMEOUT; goto Unlock; }
+        if (Status == STATUS_TIMEOUT) {
+            Status = STATUS_IO_TIMEOUT;
+            if (!BestEffortRead) Fault = Status;
+            goto Unlock;
+        }
         if (Status != STATUS_WAIT_0 + 1) goto Unlock;
     }
     if (Result != SWIFI_OK) {
@@ -221,6 +225,14 @@ NTSTATUS SwifiControlExecute(SWIFI_WIN_CONTROL *C, UCHAR IfIndex, ULONG Command,
     if (Status == STATUS_WAIT_0) { Status = STATUS_CANCELLED; goto Unlock; }
     if (Status == STATUS_TIMEOUT) {
         KeAcquireSpinLock(C->Transport->DataLock, &Irql);
+        /* A read-only observer may abandon its wait. Leave the tagged IOCTL
+         * pending: no second command can reuse either DMA buffer until its
+         * matching reply or endpoint reset. The core cookie is device-owned. */
+        if (BestEffortRead && C->Core.pending && C->Core.request_id == RequestId) {
+            KeReleaseSpinLock(C->Transport->DataLock, Irql);
+            Status = STATUS_IO_TIMEOUT;
+            goto Unlock;
+        }
         Result = swifi_control_timeout(&C->Core, RequestId);
         KeReleaseSpinLock(C->Transport->DataLock, Irql);
         if (Result == SWIFI_OK) { Fault = Status = STATUS_IO_TIMEOUT; goto Unlock; }

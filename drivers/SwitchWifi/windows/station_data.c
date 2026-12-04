@@ -18,7 +18,7 @@ enum {
 
 static VOID Observe(SWIFI_STATION_DATA *D, ULONG Bit)
 {
-    if (D->PacketPath & Bit) return;
+    if ((D->PacketPath & Bit) == Bit) return;
     D->PacketPath |= Bit;
     SWIFI_DEVICE *Owner = CONTAINING_RECORD(D, SWIFI_DEVICE, Data);
     SwifiReportPacketPath(&Owner->Report, Bit, D->Core.rx_count);
@@ -28,6 +28,83 @@ static VOID RecycleRx(SWIFI_STATION_DATA *D, SWIFI_RX_BUFFER *Slot)
 {
     Slot->State = SwifiRxFree;
     InsertTailList(&D->FreeRx, &Slot->Link);
+}
+
+enum { RxRetryMs = 20, RxErrorLimit = 256 };
+static EVT_WDF_TIMER RetryRx;
+
+/* All list operations, deadlines and the consecutive count use ProtocolLock.
+ * Each slot keeps its own minimum delay even when several errors coalesce. */
+static VOID QuarantineRx(SWIFI_STATION_DATA *D, SWIFI_RX_BUFFER *Slot)
+{
+    ++D->Hardware->Transport.RxFirmwareErrors;
+    if (!D->RetryTimer) {
+        /* Stop detached the timer before quiescing the transport DPC. */
+        RecycleRx(D, Slot);
+        return;
+    }
+    Slot->State = SwifiRxQuarantined;
+    Slot->RetryAt = KeQueryInterruptTime() + RxRetryMs * 10000;
+    InsertTailList(&D->RetryRx, &Slot->Link);
+    ++D->RxErrorRun;
+    if (!D->RetryArmed) {
+        D->RetryArmed = TRUE;
+        WdfTimerStart(D->RetryTimer, WDF_REL_TIMEOUT_IN_MS(RxRetryMs));
+    }
+}
+
+static VOID RetryRx(WDFTIMER Timer)
+{
+    SWIFI_DEVICE *Device = SwifiDeviceContext((WDFDEVICE)WdfTimerGetParentObject(Timer));
+    SWIFI_STATION_DATA *D = &Device->Data;
+    KIRQL Irql;
+    ULONG Released = 0;
+    KeAcquireSpinLock(&Device->Hw.ProtocolLock, &Irql);
+    D->RetryArmed = FALSE;
+    if (D->RetryTimer == Timer && D->RxErrorRun < RxErrorLimit && !IsListEmpty(&D->RetryRx)) {
+        ULONGLONG Now = KeQueryInterruptTime();
+        LONGLONG Due = WDF_REL_TIMEOUT_IN_MS(RxRetryMs);
+        while (D->Enabled && Device->Hw.Transport.Ready && !IsListEmpty(&D->RetryRx)) {
+            SWIFI_RX_BUFFER *Slot = CONTAINING_RECORD(D->RetryRx.Flink, SWIFI_RX_BUFFER, Link);
+            if (Slot->RetryAt > Now || Released == 32) {
+                Due = Slot->RetryAt > Now ? -(LONGLONG)(Slot->RetryAt - Now) : -1;
+                break;
+            }
+            RemoveEntryList(&Slot->Link);
+            RecycleRx(D, Slot);
+            ++Released;
+        }
+        if (!IsListEmpty(&D->RetryRx)) {
+            D->RetryArmed = TRUE;
+            WdfTimerStart(Timer, Due);
+        }
+    }
+    KeReleaseSpinLock(&Device->Hw.ProtocolLock, Irql);
+    if (Released) SwifiDataNotify(Device);
+}
+
+VOID SwifiDataStopRetries(PVOID Context)
+{
+    SWIFI_DEVICE *Device = Context;
+    SWIFI_STATION_DATA *D = &Device->Data;
+    KIRQL Irql;
+    KeAcquireSpinLock(&Device->Hw.ProtocolLock, &Irql);
+    WDFTIMER Timer = D->RetryTimer;
+    D->RetryTimer = NULL;
+    D->Enabled = FALSE;
+    KeReleaseSpinLock(&Device->Hw.ProtocolLock, Irql);
+    if (!Timer) return;
+
+    /* No producer can arm the detached timer. Wait without ProtocolLock. */
+    WdfTimerStop(Timer, TRUE);
+    KeAcquireSpinLock(&Device->Hw.ProtocolLock, &Irql);
+    while (!IsListEmpty(&D->RetryRx)) {
+        SWIFI_RX_BUFFER *Slot = CONTAINING_RECORD(RemoveHeadList(&D->RetryRx), SWIFI_RX_BUFFER, Link);
+        RecycleRx(D, Slot);
+    }
+    D->RetryArmed = FALSE;
+    KeReleaseSpinLock(&Device->Hw.ProtocolLock, Irql);
+    WdfObjectDelete(Timer);
 }
 
 static swifi_result Submit(void *Context, uint16_t Ring, const uint8_t *Item, size_t Length)
@@ -118,17 +195,17 @@ static VOID ReadMetadata(SWIFI_STATION_DATA *D, SWIFI_RX_BUFFER *Slot, USHORT Le
         if (!swifi_parse_rx_metadata(Bytes, Length, &Fields)) {
             if (!D->BadMetadataSeen) {
                 D->BadMetadataSeen = TRUE;
-                SwifiReportRx(Report, SwifiRxMetaInvalid);
+                SwifiReportCount(Report, SwifiRxMetaInvalid);
             }
         } else {
             if (!D->MetadataSeen) {
                 D->MetadataSeen = TRUE;
-                SwifiReportRx(Report, SwifiRxMetaSeen);
+                SwifiReportCount(Report, SwifiRxMetaSeen);
             }
             if (Fields.have_rssi && D->Associated && Slot->Epoch == D->Epoch) {
                 if (!D->RssiSeen) {
                     D->RssiSeen = TRUE;
-                    SwifiReportRx(Report, SwifiRxRssiSeen);
+                    SwifiReportCount(Report, SwifiRxRssiSeen);
                 }
                 D->SampleDbm = Fields.rssi_dbm;
                 D->SampleTime = KeQueryInterruptTime();
@@ -149,11 +226,20 @@ static VOID RxComplete(void *Context, const swifi_packet_completion *Completion)
 {
     SWIFI_STATION_DATA *D = Context;
     SWIFI_RX_BUFFER *Slot = Completion->cookie;
+    if (Completion->reason == SWIFI_FIRMWARE_ERROR) {
+        Observe(D, PathRxCompletion | PathDescriptorError);
+        ++D->RxDrops;
+        QuarantineRx(D, Slot);
+        return;
+    }
     RecycleRx(D, Slot);
     if (Completion->reason == SWIFI_CANCELLED) return;
+    D->RxErrorRun = 0;
     Observe(D, PathRxCompletion);
     if (Completion->reason != SWIFI_COMPLETED || Completion->ifidx) {
         Observe(D, PathDescriptorError);
+        if (Completion->reason == SWIFI_SHORT_PACKET)
+            SwifiReportCount(&CONTAINING_RECORD(D, SWIFI_DEVICE, Data)->Report, SwifiRxShort);
         ++D->RxDrops;
         return;
     }
@@ -174,7 +260,7 @@ static VOID RxComplete(void *Context, const swifi_packet_completion *Completion)
             !D->NativeProtectedSeen) {
             /* A protected data header from this AP. Its inner type is unknown. */
             D->NativeProtectedSeen = TRUE;
-            SwifiReportRx(Report, SwifiRxNativeProtected);
+            SwifiReportCount(Report, SwifiRxNativeProtected);
         }
         Length = (USHORT)swifi_clear_eapol(Frame, Length, D->Address, D->Peer);
         if (!Length) { Observe(D, PathNativeDrop); ++D->RxDrops; return; }
@@ -219,7 +305,7 @@ static VOID RxComplete(void *Context, const swifi_packet_completion *Completion)
              * but cannot label an ambiguous Ethernet EAPOL as clear. */
             BOOLEAN PreKey = swifi_prekey_ethernet(Slot->KeyEpoch, D->KeyEpoch,
                 Slot->KeyInFlight, D->Pairwise || D->Group || D->KeyTx.changing);
-            SwifiReportRx(Report, Native ? SwifiRxNativeClear :
+            SwifiReportCount(Report, Native ? SwifiRxNativeClear :
                 (PreKey ? SwifiRxEtherBeforeKey : SwifiRxEtherUncertain));
             if ((!Native && !PreKey) ||
                 !swifi_clear_eapol_allowed(Rule, D->Pairwise, D->ExcludeUnencrypted)) {
@@ -254,7 +340,8 @@ static VOID FlowChanged(void *Context, uint16_t Ring, swifi_flow_state State, in
 swifi_result SwifiDataDispatch(PVOID Context, const uint8_t *Item, size_t Length)
 {
     SWIFI_DEVICE *Device = Context;
-    return swifi_data_complete(&Device->Data.Core, Item, Length);
+    swifi_result Result = swifi_data_complete(&Device->Data.Core, Item, Length);
+    return Device->Data.RxErrorRun >= RxErrorLimit ? SWIFI_PROTOCOL_ERROR : Result;
 }
 
 NTSTATUS SwifiDataBind(SWIFI_DEVICE *Device)
@@ -266,7 +353,16 @@ NTSTATUS SwifiDataBind(SWIFI_DEVICE *Device)
     USHORT RxCount = min(H->Chip.MaxRxBuffers, SwifiNumRx);
     KIRQL Irql;
     if (H->DataBound || !H->Shared.Prepared) return STATUS_INVALID_DEVICE_STATE;
-    NTSTATUS Status = SwifiSharedCreateBuffer(H->Dma, SwifiNumTx * SWIFI_PACKET_SIZE, &D->TxMemory);
+    WDF_TIMER_CONFIG Config;
+    WDF_OBJECT_ATTRIBUTES A;
+    WDF_TIMER_CONFIG_INIT(&Config, RetryRx);
+    Config.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&A);
+    A.ParentObject = H->Device;
+    A.ExecutionLevel = WdfExecutionLevelPassive;
+    NTSTATUS Status = WdfTimerCreate(&Config, &A, &D->RetryTimer);
+    if (!NT_SUCCESS(Status)) return Status;
+    Status = SwifiSharedCreateBuffer(H->Dma, SwifiNumTx * SWIFI_PACKET_SIZE, &D->TxMemory);
     if (NT_SUCCESS(Status))
         Status = SwifiSharedCreateBuffer(H->Dma, RxCount * SWIFI_PACKET_SIZE, &D->RxMemory);
     if (NT_SUCCESS(Status))
@@ -282,6 +378,9 @@ NTSTATUS SwifiDataBind(SWIFI_DEVICE *Device)
     D->Hardware = H;
     InitializeListHead(&D->ReadyRx);
     InitializeListHead(&D->FreeRx);
+    InitializeListHead(&D->RetryRx);
+    D->RetryArmed = FALSE;
+    D->RxErrorRun = 0;
     D->PacketPath = 0;
     RtlZeroMemory(D->Tx, sizeof(D->Tx));
     RtlZeroMemory(D->Rx, sizeof(D->Rx));
@@ -306,6 +405,11 @@ NTSTATUS SwifiDataBind(SWIFI_DEVICE *Device)
 VOID SwifiDataRelease(PVOID Context)
 {
     SWIFI_STATION_DATA *D = &((SWIFI_DEVICE *)Context)->Data;
+    if (D->RetryTimer) {
+        WdfTimerStop(D->RetryTimer, TRUE);
+        WdfObjectDelete(D->RetryTimer);
+        D->RetryTimer = NULL;
+    }
     SwifiSharedDeleteBuffer(&D->RxMeta);
     SwifiSharedDeleteBuffer(&D->RxMemory);
     SwifiSharedDeleteBuffer(&D->TxMemory);

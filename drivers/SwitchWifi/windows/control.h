@@ -64,11 +64,14 @@ NTSTATUS SwifiControlStart(SWIFI_WIN_CONTROL *Control);
  * resident staging buffers are touched by the DPC. ReturnedLength is firmware
  * length before truncation; at most OutputLength bytes are copied. Firmware
  * errors return STATUS_UNSUCCESSFUL and retain the signed Broadcom status.
- * A WiFiCx SendCommand callback must queue passive work before calling this. */
+ * BestEffortRead allows a read-only link observer to stop waiting without
+ * changing ownership of a published command. CommandLock serializes any
+ * later submission behind that completion. A WiFiCx SendCommand callback
+ * must queue passive work before calling this. */
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS SwifiControlExecute(SWIFI_WIN_CONTROL *Control, UCHAR IfIndex, ULONG Command,
     const VOID *Input, USHORT InputLength, VOID *Output, USHORT OutputLength,
-    PUSHORT ReturnedLength, PSHORT FirmwareStatus);
+    PUSHORT ReturnedLength, PSHORT FirmwareStatus, BOOLEAN BestEffortRead);
 
 /* Transport hooks. Dispatch/Mailbox run under Transport.DataLock. Dispatch
  * returns UNHANDLED for packet/flow completions; pass those to the data core.
