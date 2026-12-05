@@ -39,6 +39,11 @@ for pair in ${SWITCH_DRIVER_LIST:-Tegra210Gpio:tegra210gpio Tegra210I2c:tegra210
         SwitchBattery) set -- "$extra/battc.lib" ;;
         SwitchLiteTouch|SwitchPowerButton|SwitchSensor)  set -- "$extra/vhfkm.lib" "$extra/libcntpr.lib" ;;
     esac
+    if [ -f "$driver_dir/src/$name.rc" ]; then
+        res="$(cd "$dest" && pwd)/$name.res"
+        (cd "$driver_dir/src" && "${LLVM_RC:-llvm-rc}" /no-preprocess /FO "$res" "$name.rc")
+        set -- "$res" "$@"
+    fi
     "$ld" /nologo /driver /subsystem:native,10.0 /machine:arm64 /entry:FxDriverEntry /nodefaultlib \
         /release /opt:ref /opt:icf /tsaware:no /section:.text,ERP /section:.rdata,RP /section:.data,RWP \
         /section:.pdata,RP /section:INIT,ERD /timestamp:0 "/out:$dest/$name.sys" "/map:$dest/$name.map" \

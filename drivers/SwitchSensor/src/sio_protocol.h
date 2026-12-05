@@ -6,7 +6,7 @@
 
 enum {
     SioInit = 0x01, SioVersion = 0x03, SioInput = 0x41, SioAck = 0x80,
-    SioHeaderBytes = 8, SioMaxPayload = 208, SioNeutralHat = 8
+    SioHeaderBytes = 8, SioMaxPayload = 208, SioFullInputPayload = 13 + 15 * 12, SioNeutralHat = 8
 };
 
 typedef struct {
@@ -116,16 +116,36 @@ static inline int16_t SioAxis(int raw)
     return (int16_t)(delta * 32767 / 1024);
 }
 
-enum { SioFastMs = 8, SioIdleMs = 40, SioRxFcr = 0x87 };
-static inline unsigned SioPollInterval(const SIO_PAD *pad, int home, int reader, uint64_t idle_ms)
+enum { SioFastMs = 8, SioIdleMs = 20, SioNeutralMs = 500, SioRxFcr = 0x87,
+       SioRestJitter = 2048, SioRestCenterLimit = 8192, SioPointerDeadZone = 3500, SioScrollDeadZone = 5000 };
+
+typedef struct {
+    uint64_t neutralSince;  /* interrupt time in 100 ns units */
+    int16_t restAxis[4];    /* cadence only, in decoded HID units */
+    int neutral;
+} SIO_CADENCE;
+
+static inline void SioObserve(SIO_CADENCE *cadence, const SIO_PAD *pad, int homeOrMouseActive, uint64_t now)
 {
-    if (reader || home || pad->buttons || pad->dpad || pad->hat != SioNeutralHat || idle_ms < 500)
-        return SioFastMs;
-    /* Allow a stable offset inside the existing pointer dead zone. Any
-     * raw HID change resets idle_ms in Frame, including a one-count move. */
-    for (unsigned i=0; i<4; ++i)
-        if (pad->axis[i] < -3500 || pad->axis[i] > 3500) return SioFastMs;
-    return SioIdleMs;
+    int neutral = !homeOrMouseActive && !pad->buttons && !pad->dpad && pad->hat == SioNeutralHat;
+    int reanchor = !neutral || !cadence->neutral;
+    for (unsigned i = 0; i < 4; ++i) {
+        int delta = (int)pad->axis[i] - cadence->restAxis[i];
+        if (delta < -SioRestJitter || delta > SioRestJitter) reanchor = 1;
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        if (reanchor) cadence->restAxis[i] = pad->axis[i];
+        int anchor = cadence->restAxis[i];
+        if (anchor < -SioRestCenterLimit || anchor > SioRestCenterLimit) neutral = 0;
+    }
+    if (reanchor) cadence->neutralSince = now;
+    cadence->neutral = neutral;
+}
+
+static inline unsigned SioPeriodMs(const SIO_CADENCE *cadence, uint64_t now)
+{
+    return cadence->neutral && now - cadence->neutralSince >= SioNeutralMs * 10000ULL
+        ? SioIdleMs : SioFastMs;
 }
 
 static inline int SioSigned16(const uint8_t *p)
@@ -173,7 +193,7 @@ static inline int SioInputReport(const uint8_t *p, unsigned length, SIO_PAD *pad
  * movement for fine aiming. A centered axis discards its fraction immediately. */
 static inline int8_t SioPointerAxis(int axis, unsigned ms, int32_t *fraction)
 {
-    const int deadZone = 3500;
+    const int deadZone = SioPointerDeadZone;
     const int maxSpeed = 800;  /* HID counts per second at full deflection */
     int magnitude = axis < 0 ? -axis : axis;
     if (magnitude <= deadZone) {
@@ -193,7 +213,7 @@ static inline int8_t SioPointerAxis(int axis, unsigned ms, int32_t *fraction)
 static inline int8_t SioScrollAxis(int axis, unsigned ms, int32_t *fraction)
 {
     static const int rate[] = {1000,1170,1960,3647,6433,10491,15971,23010,31732};
-    const int deadZone = 5000, range = 32767 - deadZone;
+    const int deadZone = SioScrollDeadZone, range = 32767 - deadZone;
     int magnitude = axis < 0 ? -axis : axis;
     if (magnitude <= deadZone) {
         *fraction = 0;

@@ -79,6 +79,13 @@ if ($liteDump) {
   $objs += $versionRes
 }
 
+$rc = Join-Path (Split-Path (Resolve-Path $Sources[0]).Path) "$Name.rc"
+if (!$liteDump -and (Test-Path $rc)) {
+  $res = Join-Path $OutDir "$Name.res"
+  & "$Llvm\llvm-rc.exe" '/no-preprocess' '/FO' $res $rc
+  if ($LASTEXITCODE -ne 0) { throw "resource compile failed for $rc" }
+  $objs += $res
+}
 $sys = Join-Path $OutDir "$Name.sys"
 $kmdfLibs = if ($Wdm) { @() } else { @("$KmdfLib\WdfDriverEntry.lib", "$KmdfLib\WdfLdr.lib") }
 $libPaths = $kmdfLibs + @("$KmLib\ntoskrnl.lib", "$KmLib\hal.lib",
