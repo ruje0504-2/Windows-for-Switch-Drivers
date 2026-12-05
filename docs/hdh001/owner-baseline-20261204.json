@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "owner_instruction": "不用了，全部确认验收，晋升基线",
+  "decision": "owner-confirmed-acceptance-and-permanent-promotion",
+  "scope": {
+    "SD": "nvtsdhc 0.5.1.12",
+    "SIO": "SwitchSio 0.2.8.1 b56dd9d",
+    "I2C": "Tegra210I2c 1.0.0.12 d472c6a",
+    "KMD": "0.1.0.161 5b390fa9",
+    "tgd3d": "4358074bd66360c9bb6327f02ebb471501d9fcb9"
+  },
+  "waived": [
+    "additional steady-idle/War3 IRQ and loss qualification",
+    "additional I2C qualification",
+    "standalone KMD161 graphics matrix",
+    "E2 dump capture and debugger parsing",
+    "D3D9Ex 5/5 and same-clock multi-sample FTE A/B"
+  ],
+  "limitations": [
+    "Owner selection is not a measured pass or proof of performance benefit",
+    "All historical open faults retained, including unexplained reboots and 4358074b watchdog",
+    "I2C12 boot159040 retains I2C5 addr0x3C timeout1 and I2C1 addr0x4C timeout1"
+  ],
+  "deployment": "permanent promotion pending device readback; current last-known activation was one-use KMD161 from boot159040",
+  "hardware_readback": {
+    "boot": 159040,
+    "source_sha256": "fe3f2d2096fe939c20e7b05304b651b7878cab216f6e00aa47bda31422bc6bf2",
+    "SIO": {
+      "version": "0.2.8.1",
+      "code": 0,
+      "sha256": "fd25bfedf313492e7613401ff47dbdc53b9f4d2fa4f6d2db6d23036c4deb4e76"
+    },
+    "I2C": {
+      "version": "1.0.0.12",
+      "code": [
+        0,
+        0,
+        0
+      ],
+      "sha256": "02371800aa33e22420b9c2250e0c260ee8e30da0217e2ca4768d506bbecf3714",
+      "I2C5_timeouts": 1,
+      "I2C5_address": "0x3C",
+      "I2C1_timeouts": 1,
+      "I2C1_address": "0x4C"
+    },
+    "SD": {
+      "version": "0.5.1.12",
+      "code": 0,
+      "sha256": "0b2103caacf9275cd36a2ee59da15152ba10cc3bdb5eed7a41c1bf749f733663"
+    }
+  }
+}

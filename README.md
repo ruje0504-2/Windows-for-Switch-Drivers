@@ -4,6 +4,8 @@ This repository contains the Windows 11 ARM64 board drivers for **Nintendo Switc
 
 ## Drivers on hardware
 
+The owner subsequently confirmed acceptance of SIO 0.2.8.1 and I²C 1.0.0.12 and requested permanent baseline promotion without the remaining test suites. Their latest readback is boot `159040`; known limits are retained below. [Exact owner decision and identities](docs/hdh001/owner-baseline-20261204.json)
+
 On December 4, 2026, Switch Lite boot `158238` passed with 11/11 monitored instances at Code 0. The owner retained the SD driver, fan driver and Pacecar builds listed below. The event window recorded zero bugchecks (including `0x116`, `0x133` and `0x7E`) and zero WLAN 8003 events. I²C5 timeouts, errors and NACKs were all zero. The earlier Stage 1 v2 packages were verified on boots `156489` and `156847`. [Wave2A identities](docs/hdh001/README.md#wave2a-on-boot-158238) · [Stage 1 v2 hardware results](docs/hdh001/README.md#stage-1-v2-platform-drivers)
 
 | Driver | Result on Switch Lite |
@@ -12,9 +14,9 @@ On December 4, 2026, Switch Lite boot `158238` passed with 11/11 monitored insta
 | `SwitchWifi` **0.5.9.0** | Reports the IEEE reason code in peer deauthentication and disassociation frame bodies and adjusts associated scanning. The 5 GHz 802.11ac link negotiated 585/585 Mb/s RX/TX at 98% signal. `maint_unsupported=0`, Code 0 and zero WLAN 8003 events across both report windows. SYS `ebd0edd510a8`. [Wi-Fi diagnostics](drivers/SwitchWifi/README.md) |
 | `switchbt` 1.0.0.19 | The owner confirmed Bluetooth working after the combined SD 0.5.0.3 update. The driver retains strict firmware checks, bounded reset recovery and UART-D host preparation. Repeated startup and sleep/wake remain separate tests. |
 | GPIO 1.0.0.4 | Installed package from the November board inventory. |
-| `Tegra210I2c` **1.0.0.11** | SpbCx requests run at PASSIVE_LEVEL with a worker and high-resolution waits. All three instances started with Code 0 on the Stage 1 v2 cold boot after zero device hot restarts. SYS `7e839838e442`. [Controller diagnostics](drivers/Tegra210I2c/README.md) |
+| `Tegra210I2c` **1.0.0.12** | Owner-confirmed baseline; all three instances Code 0 on boot `159040`, diagnostic version 12, SYS `02371800aa33`. PASSIVE wait limits are 25/50 ms. I²C5 still recorded one `0x3C` timeout and I²C1 one `0x4C` timeout; no elimination claim. [Controller diagnostics](drivers/Tegra210I2c/README.md) |
 | `SwitchLiteTouch` **1.0.2.0** | Restores FTM4 scanning after a controller reset and drains touch events in batches on the interrupt path. Code 0, probe and VHF start succeeded, zero reported errors. SYS `77a0d75ac3bf`. [Touch diagnostics](drivers/SwitchLiteTouch/README.md) |
-| `SwitchSio` **0.2.6.0** | Event-driven UART-C receive throttling. In 5 s ETW captures, SIO ISR rate fell from 3,261.0 to 1,574.6/s (−51.7%) and the Core 0 total (PDH) fell from 3,650.7 to 2,019.7/s (−44.7%). `RxLostBatches=0`, Code 0. SYS `b0f3a9738b22`. [Receive timing and controls](drivers/SwitchSensor/README.md) |
+| `SwitchSio` **0.2.8.1** | Owner-confirmed baseline; Code 0 on boot `159040`, SYS `fd25bfedf313`. Idle receive uses IRQ/PIO without high-resolution RX slices. Remaining steady-idle/War3 per-core IRQ and loss measurements were waived, so no new hardware performance claim. The earlier `0.2.8.0` War3 restart remains open. [Timing and evidence](drivers/SwitchSensor/README.md) |
 | `SwitchAudio` **1.0.0.12** | The ARM64 build uses kernel stack cookies (`/GS`) and the WDK cookie initializer. Code 0 with successful WaveRT, topology, connection and codec-read status. SYS `ca9b33520548`. [Audio build and diagnostics](drivers/SwitchAudio/README.md) |
 | `switchrtc` 1.0.0.3 | Installed package reverified after the SD update. Earlier RTC/time restoration passed; this version inventory is not a new long-term clock-retention test. |
 | `SwitchFan` **1.0.0.38** | Code 0, `oem29.inf`, SYS `12395373b694`. The event-driven EMC query returned 1600 MHz with `Flags=0x36F` and `SampleAgeMs=0` at steady clocks. The one-shot timer stays disarmed. [Fan diagnostics](drivers/SwitchFan/README.md) |
