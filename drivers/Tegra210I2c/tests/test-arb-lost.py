@@ -174,6 +174,7 @@ static struct {
     ULONG total_stall_us;
     ULONG sleeps, max_sleep_us, wake_late_us;
     ULONGLONG elapsed_ticks, fifo_ready_ticks, packet_done_ticks, register_clear_ticks;
+    ULONGLONG preempt_status_ticks;
     ULONG wake_quantum_us, allocated, deleted;
     BOOLEAN fail_alloc, preempt_after_sample;
     /* Deliver at most eight FIFO words per service interval, including SCL
@@ -266,13 +267,18 @@ static void fifo_word(void) {
 static ULONG RdReg(PTEGRA_I2C_DEVICE Dev, ULONG Off) {
     (void)Dev;
     if (Off == I2C_INT_STATUS) {
-        if (bus.elapsed_ticks < bus.packet_done_ticks) return bus.int_status & ~(INT_PACKET_DONE | INT_ALL_PACKETS);
-        return bus.int_status;
+        ULONG sampled = bus.int_status;
+        if (bus.elapsed_ticks < bus.packet_done_ticks) sampled &= ~(INT_PACKET_DONE | INT_ALL_PACKETS);
+        if (bus.preempt_status_ticks && bus.elapsed_ticks == bus.preempt_status_ticks) {
+            bus.preempt_status_ticks = 0;
+            bus.elapsed_ticks += 25000u * 10; /* Preempt after the MMIO read. */
+        }
+        return sampled;
     }
     if (Off == I2C_FIFO_CONTROL) {
         if (bus.preempt_after_sample) {
             bus.preempt_after_sample = FALSE;
-            bus.elapsed_ticks += 16000u * 10;
+            bus.elapsed_ticks += 31000u * 10;
             return FIFO_FLUSH_TX_RX; /* The sample preceded preemption. */
         }
         if (bus.elapsed_ticks < bus.register_clear_ticks) return FIFO_FLUSH_TX_RX;
@@ -351,7 +357,7 @@ static VOID WrReg(PTEGRA_I2C_DEVICE Dev, ULONG Off, ULONG Value) {
                 bus.pmic_regs[bus.pmic_ptr] = (UCHAR)((Value >> 8) & 0xFFu);
             }
             if (!bus.timeout_packet && (bus.int_status & INT_ERR_MASK) == 0) {
-                bus.int_status |= INT_PACKET_DONE | INT_ALL_PACKETS;
+                bus.int_status |= INT_PACKET_DONE;
             }
         }
     }
@@ -404,6 +410,7 @@ static void execute(PTEGRA_I2C_DEVICE dev, SPBTARGET tgt, SPBREQUEST req, ULONG 
 int main(void) {
     test_tick_fifo();
     test_late_samples();
+    test_i2c5_cold_wake();
     test_timer_lifetime();
     assert(TegraI2cInitialDelay(1,400000)==18 && TegraI2cInitialDelay(1,100000)==50);
     assert(TegraI2cInitialDelay(4096,100000)==50 && !TegraI2cInitialDelay(10,0));
@@ -501,8 +508,8 @@ int main(void) {
     execute(&dev, &tgt, &req, 1);
     assert(req.completed && req.status == STATUS_IO_TIMEOUT && bus.bus_clears == 0 && dev.Timeouts == 1);
 
-    assert(bus.total_stall_us == 200 && bus.max_sleep_us == 100 && bus.sleeps == 98);
-    assert(bus.elapsed_ticks == 10000u * 10);
+    assert(bus.total_stall_us == 200 && bus.max_sleep_us == 100 && bus.sleeps == 248);
+    assert(bus.elapsed_ticks == 25000u * 10);
 
     /* 6. Genuine bus hang timeout on I2C5 skips BusClear (DFLL shares PWR_I2C),
      *    while single-master I2C1 still executes BusClear on timeout. */
@@ -516,6 +523,7 @@ int main(void) {
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionFromDevice, {NULL, &val, 1}, 0};
     execute(&dev, &tgt, &req, 1);
     assert(req.completed && req.status == STATUS_IO_TIMEOUT && bus.bus_clears == 0 && dev.Timeouts == 1);
+    assert(bus.elapsed_ticks == 50200u * 10);
 
     memset(&dev, 0, sizeof(dev));
     dev.PhysLow = 0x7000C000u;
@@ -528,25 +536,24 @@ int main(void) {
     execute(&dev, &tgt, &req, 1);
     assert(req.completed && req.status == STATUS_IO_TIMEOUT && bus.bus_clears == 1 && dev.Timeouts == 1);
 
-    /* The 20,200 us packet deadline includes the initial stall. A simulated
-     * 15.6 ms scheduler delay permits two sleeps, not 200 more 100 us waits. */
+    /* The initial stall and four 15.6 ms late wakes span the 50,200 us deadline. */
     memset(&dev, 0, sizeof(dev));
     dev.PhysLow = I2C5_PHYS_BASE;
     reset_bus();
     bus.timeout_packet = TRUE;
     bus.wake_late_us = 15600;
     execute(&dev, &tgt, &req, 1);
-    assert(req.status == STATUS_IO_TIMEOUT && bus.sleeps == 2 && bus.total_stall_us == 200);
-    assert(bus.max_sleep_us == 100 && bus.bus_clears == 0 && bus.elapsed_ticks == 31600u * 10);
+    assert(req.status == STATUS_IO_TIMEOUT && bus.sleeps == 4 && bus.total_stall_us == 200);
+    assert(bus.max_sleep_us == 100 && bus.bus_clears == 0 && bus.elapsed_ticks == 63000u * 10);
 
-    /* The 4096-byte cap allows 839,200 us without progress. */
+    /* The 4096-byte cap allows 869,200 us without progress. */
     reset_bus();
     bus.timeout_packet = TRUE;
     UCHAR page[I2C_MAX_TRANSFER] = {0};
     req.xfers[0] = (struct MockTransfer){SpbTransferDirectionFromDevice, {NULL, page, sizeof(page)}, 0};
     execute(&dev, &tgt, &req, 1);
     assert(req.status == STATUS_IO_TIMEOUT && bus.total_stall_us == 200);
-    assert(bus.elapsed_ticks == 839200u * 10 && bus.max_sleep_us == 100 && bus.sleeps == 8390);
+    assert(bus.elapsed_ticks == 869200u * 10 && bus.max_sleep_us == 100 && bus.sleeps == 8690);
     reset_bus();
     TEGRA_I2C_POLL partial = TegraI2cStartPoll(237);
     while (TegraI2cPollDelay(&dev, &partial, TegraI2cNow(), 5)) {}
@@ -571,7 +578,12 @@ int main(void) {
     bus.fifo_ready_ticks = 12000u * 10;
     bus.packet_done_ticks = 34000u * 10;
     execute(&dev, &tgt, &req, 1);
-    assert(req.status == STATUS_IO_TIMEOUT && !req.info && bus.elapsed_ticks == 32200u * 10);
+    assert(req.status == STATUS_SUCCESS && req.info == 1 && bus.elapsed_ticks == 34000u * 10);
+    reset_bus();
+    bus.fifo_ready_ticks = 12000u * 10;
+    bus.packet_done_ticks = 64000u * 10;
+    execute(&dev, &tgt, &req, 1);
+    assert(req.status == STATUS_IO_TIMEOUT && !req.info && bus.elapsed_ticks == 62200u * 10);
     assert(bus.bus_clears == 0);
 
     /* A cancel arriving during the shared LDO2 gate wait releases the gate
