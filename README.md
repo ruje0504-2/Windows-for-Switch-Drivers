@@ -8,7 +8,7 @@ On December 4, 2026, Switch Lite boot `158238` passed with 11/11 monitored insta
 
 | Driver | Result on Switch Lite |
 | --- | --- |
-| `nvtsdhc` Lite **0.5.1.12** | SD boot and runtime baseline, `oem30.inf`, SYS `0b2103caacf9`. SDR104 at 199.68 MHz completed 71,796 ADMA requests / 3,229,223 blocks with zero ADMA errors. The v2 deployment verifier and 128 MiB unbuffered write, flush and readback passed. A real `0xE2` crash dump still requires independent verification. [Storage evidence](drivers/Tegra210Sdhc/README.md#switch-lite-runtime-baseline) |
+| `nvtsdhc` Lite **0.5.1.12** | SD boot and runtime baseline, `oem30.inf`, SYS `0b2103caacf9`. SDR104 at 199.68 MHz completed 71,796 ADMA requests / 3,229,223 blocks with zero ADMA errors. The v2 deployment verifier and 128 MiB unbuffered write, flush and readback passed. The owner accepted this runtime baseline and waived further dump testing for this closeout; crash-dump capture remains unverified. [Storage evidence](drivers/Tegra210Sdhc/README.md#switch-lite-runtime-baseline) |
 | `SwitchWifi` **0.5.9.0** | Reports the IEEE reason code in peer deauthentication and disassociation frame bodies and adjusts associated scanning. The 5 GHz 802.11ac link negotiated 585/585 Mb/s RX/TX at 98% signal. `maint_unsupported=0`, Code 0 and zero WLAN 8003 events across both report windows. SYS `ebd0edd510a8`. [Wi-Fi diagnostics](drivers/SwitchWifi/README.md) |
 | `switchbt` 1.0.0.19 | The owner confirmed Bluetooth working after the combined SD 0.5.0.3 update. The driver retains strict firmware checks, bounded reset recovery and UART-D host preparation. Repeated startup and sleep/wake remain separate tests. |
 | GPIO 1.0.0.4 | Installed package from the November board inventory. |

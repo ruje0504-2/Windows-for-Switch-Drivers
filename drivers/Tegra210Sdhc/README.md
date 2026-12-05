@@ -69,10 +69,15 @@ The INF and PE version are 0.5.1.12. The signed package keeps PMC stage scratch 
 | Deployment verifier | `verify-deployment.py --manifest` from `04522484` exited 0 on native ARM64 Python. Runtime, LastPrepare and LastRelease were all v2, with `BuildId=a07b0989ca97`, `DriverVer=0x0005010C`, status 0 and timestamps in this boot. LastPrepare had `Ready=1` and `Refs=1`. |
 | WINARM file integrity | Wrote 128 MiB of seeded random data with `NO_BUFFERING` and `WRITE_THROUGH`, called `FlushFileBuffers`, closed the file and reopened it for unbuffered reads. Every byte matched. Write, read and independent host reconstruction all produced SHA-256 `f12f8348ca12042b8bf12427fa2cceb6135fabf863a86d1e5aa2f45d39b54d39`. |
 
-**A real `0xE2` crash dump still requires independent verification.** Boot
-`158238` exercised deployment, dump preparation and normal I/O. Acceptance
-of crash capture requires a new dump from a controlled crash and a debugger
-check of its bugcheck code. [Board and package identities](../../docs/hdh001/README.md#wave2a-on-boot-158238)
+**Runtime baseline accepted by the owner; further dump testing waived for this closeout.**
+Boot `158238` exercised deployment, dump preparation and normal I/O. On boot
+`158960`, one corrected one-shot helper triggered a controlled manual crash
+with the GPU at Code 43. The owner supplied a photograph showing
+`MANUALLY_INITIATED_CRASH` at 0% and explicitly accepted SD 0.5.1.12 while
+deferring dump work. Successful dump capture and debugger parsing remain
+unverified; the photograph is not proof of a completed dump. This open
+limitation does not block the owner-selected runtime baseline or the remaining
+driver acceptance. [Owner acceptance record](tests/owner-acceptance-20261204.json). [Board and package identities](../../docs/hdh001/README.md#wave2a-on-boot-158238)
 
 ### Previous runtime baseline (0.5.1.11)
 
