@@ -4,7 +4,7 @@ This repository contains the Windows 11 ARM64 board drivers for **Nintendo Switc
 
 ## Drivers on hardware
 
-The owner subsequently confirmed acceptance of SIO 0.2.8.1 and I²C 1.0.0.12 and requested permanent baseline promotion without the remaining test suites. Their latest readback is boot `159040`; known limits are retained below. [Exact owner decision and identities](docs/hdh001/owner-baseline-20261204.json)
+The owner subsequently confirmed acceptance of SIO 0.2.8.1 and I²C 1.0.0.12 and requested permanent baseline promotion without the remaining test suites. Final owner-restart boot `159477` retained all 11 monitored instances at Code 0 and the permanent GPU grant. The I²C timeout observation on `159040` is retained below. [Exact owner decision and identities](docs/hdh001/owner-baseline-20261204.json)
 
 On December 4, 2026, Switch Lite boot `158238` passed with 11/11 monitored instances at Code 0. The owner retained the SD driver, fan driver and Pacecar builds listed below. The event window recorded zero bugchecks (including `0x116`, `0x133` and `0x7E`) and zero WLAN 8003 events. I²C5 timeouts, errors and NACKs were all zero. The earlier Stage 1 v2 packages were verified on boots `156489` and `156847`. [Wave2A identities](docs/hdh001/README.md#wave2a-on-boot-158238) · [Stage 1 v2 hardware results](docs/hdh001/README.md#stage-1-v2-platform-drivers)
 

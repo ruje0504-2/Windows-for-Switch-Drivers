@@ -21,7 +21,7 @@
     "All historical open faults retained, including unexplained reboots and 4358074b watchdog",
     "I2C12 boot159040 retains I2C5 addr0x3C timeout1 and I2C1 addr0x4C timeout1"
   ],
-  "deployment": "permanent promotion pending device readback; current last-known activation was one-use KMD161 from boot159040",
+  "deployment": "Owner-selected permanent GPU baseline and retained platform drivers verified after owner restart159477;85temporary tasks and3temp roots removed",
   "hardware_readback": {
     "boot": 159040,
     "source_sha256": "fe3f2d2096fe939c20e7b05304b651b7878cab216f6e00aa47bda31422bc6bf2",
@@ -48,5 +48,109 @@
       "code": 0,
       "sha256": "0b2103caacf9275cd36a2ee59da15152ba10cc3bdb5eed7a41c1bf749f733663"
     }
+  },
+  "final_readback": {
+    "boot": {
+      "id": 159477,
+      "utc": "2026-12-05T03:26:14.5738466Z"
+    },
+    "permanent_gpu": true,
+    "one_time_gpu": false,
+    "devices": [
+      {
+        "name": "tegra210i2c",
+        "codes": [
+          0,
+          0,
+          0
+        ],
+        "versions": [
+          "1.0.0.12",
+          "1.0.0.12",
+          "1.0.0.12"
+        ],
+        "loaded_sha256": "02371800aa33e22420b9c2250e0c260ee8e30da0217e2ca4768d506bbecf3714"
+      },
+      {
+        "name": "switchfan",
+        "codes": [
+          0
+        ],
+        "versions": [
+          "1.0.0.38"
+        ],
+        "loaded_sha256": "12395373b694b984d6fdd48a8e6768132e583ed7fb6cdc2f86005a402a772763"
+      },
+      {
+        "name": "switchsio",
+        "codes": [
+          0
+        ],
+        "versions": [
+          "0.2.8.1"
+        ],
+        "loaded_sha256": "fd25bfedf313492e7613401ff47dbdc53b9f4d2fa4f6d2db6d23036c4deb4e76"
+      },
+      {
+        "name": "switchtouch",
+        "codes": [
+          0
+        ],
+        "versions": [
+          "1.0.2.0"
+        ],
+        "loaded_sha256": "77a0d75ac3bf36ed98d86f44bd1266a0d0d6c7533fed62e70bb6531f26e47e39"
+      },
+      {
+        "name": "switchbattery",
+        "codes": [
+          0
+        ],
+        "versions": [
+          "1.0.0.16"
+        ],
+        "loaded_sha256": "6f1ce9e12c430f51d9f3c827a6035182cc45a5597f09739ca16e6389269b1399"
+      },
+      {
+        "name": "switchaudio",
+        "codes": [
+          0
+        ],
+        "versions": [
+          "1.0.0.12"
+        ],
+        "loaded_sha256": "ca9b3352054846c330cf4885b7c6b55e97f24acdc0fa7e00d017416e76e49868"
+      },
+      {
+        "name": "switchwifi",
+        "codes": [
+          0
+        ],
+        "versions": [
+          "0.5.9.0"
+        ],
+        "loaded_sha256": "ebd0edd510a84133083e1a1788a1f1db123753997090855ec1b901800ff9afa4"
+      },
+      {
+        "name": "tegragpurender",
+        "codes": [
+          0
+        ],
+        "versions": [
+          "0.1.0.161"
+        ],
+        "loaded_sha256": "db7d5743d28805f606ff2b8dba777b121c315a4b811bffa0f51604be424061f4"
+      },
+      {
+        "name": "nvtsdhc",
+        "codes": [
+          0
+        ],
+        "versions": [
+          "0.5.1.12"
+        ],
+        "loaded_sha256": "0b2103caacf9275cd36a2ee59da15152ba10cc3bdb5eed7a41c1bf749f733663"
+      }
+    ]
   }
 }
