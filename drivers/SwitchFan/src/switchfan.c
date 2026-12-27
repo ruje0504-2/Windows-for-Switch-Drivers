@@ -65,6 +65,7 @@ typedef struct _SWFAN_DEVICE {
     BOOLEAN CpuConfigured, CpuApplied, CpuThrottled, CpuOverclockEnabled;
     BOOLEAN BaseCpuOverclockEnabled, GpuBridgeSeen;
     ULONG PowerMode, PolicySeq;
+    BOOLEAN ModeMaxRequested, ModeMaxActive, ModeMaxHot; /* CpuLock */
     volatile LONG GpuDvfsPolicy;
     ULONG GpuReportedKhz, GpuReportedUv, GpuStatusWord;
 #ifdef SWITCH_LITE_GPU
@@ -239,6 +240,10 @@ static VOID SwFanKickThermal(PSWFAN_DEVICE d, BOOLEAN loadHint)
 
 #define SWFAN_HAVE_PMIC_LOCK 1
 #define SWFAN_HAVE_CPU_LOCK 1
+#ifdef SWITCH_LITE_GPU
+static VOID SwFanPauseModeMaxLocked(PSWFAN_DEVICE Dev);
+static VOID SwFanModeMaxSampleLocked(PSWFAN_DEVICE Dev);
+#endif
 #define SWFAN_HAVE_SENSOR_SAMPLE 1
 /* Lock order: SensorLock -> CpuLock -> BacklightLock (snapshot only) or PmicLock.
  * PmicLock alone serializes transfers, not a complete V/F transition. */
@@ -308,6 +313,7 @@ static NTSTATUS SwFanSampleTemp(PSWFAN_DEVICE Dev, PULONG OutTemp)
             Status = STATUS_DEVICE_NOT_READY;
         }
 #ifdef SWITCH_LITE_GPU
+        SwFanModeMaxSampleLocked(Dev);
         thermalNotify = SwFanGpuEvtTemperature(Dev);
 #endif
         SwFanCpuUnlock(Dev);
@@ -316,6 +322,7 @@ static NTSTATUS SwFanSampleTemp(PSWFAN_DEVICE Dev, PULONG OutTemp)
         Dev->TempValid = FALSE;
         ++Dev->TempSeq;
 #ifdef SWITCH_LITE_GPU
+        SwFanModeMaxSampleLocked(Dev);
         thermalNotify = SwFanGpuEvtTemperature(Dev);
 #endif
         SwFanCpuUnlock(Dev);
@@ -417,7 +424,7 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
     if (Dev->IsLite) {
         ULONG minKhz = TG_GPU_DVFS_POLICY_MIN_KHZ((ULONG)Dev->GpuDvfsPolicy);
         if (!minKhz) minKhz = Dev->PowerMode < SwNvpCount ? 76800u : 460800u;
-        busy |= Dev->GpuReportedKhz > minKhz ||
+        busy |= Dev->ModeMaxActive || Dev->GpuReportedKhz > minKhz ||
                 (Dev->Dfll.Control.active && Dev->Dfll.Control.requested_khz > Dev->BootCpuKhz) ||
                 (Dev->Dfll.LoadPermille >= 700 && Dev->Dfll.LoadTime &&
                  KeQueryInterruptTime() - Dev->Dfll.LoadTime <= 20000000ULL);
@@ -454,6 +461,7 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
 #endif
         }
 #ifdef SWITCH_LITE_GPU
+        SwFanModeMaxSampleLocked(Dev);
         thermalNotify = SwFanGpuEvtTemperature(Dev);
 #endif
         SwFanCpuUnlock(Dev);
@@ -479,6 +487,7 @@ VOID SwFanEvtTimer(WDFTIMER Timer)
         Dev->TempValid = FALSE;
         ++Dev->TempSeq;
 #ifdef SWITCH_LITE_GPU
+        SwFanModeMaxSampleLocked(Dev);
         thermalNotify = SwFanGpuEvtTemperature(Dev);
 #endif
         SwFanCpuUnlock(Dev);
@@ -571,6 +580,15 @@ NTSTATUS SwFanDisplayStateCallback(LPCGUID Setting, PVOID Value, ULONG Length, P
         (VOID)SwFanApplyBacklight(Dev);
         WdfWaitLockRelease(Dev->BacklightLock);
         if (prior != state) {
+#ifdef SWITCH_LITE_GPU
+            /* BacklightLock has been released. Never nest it outside CpuLock. */
+            if (!state && Dev->IsLite) {
+                SwFanCpuLock(Dev);
+                SwFanPauseModeMaxLocked(Dev);
+                SwFanCpuUnlock(Dev);
+                SwFanKickThermal(Dev,FALSE);
+            }
+#endif
             if (state == 1 || (!prior && state)) SwFanKickThermal(Dev,FALSE);
 #ifdef SWITCH_LITE_GPU
             SwFanQueueEmc(Dev);
@@ -667,6 +685,19 @@ VOID SwFanEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLengt
         if (NT_SUCCESS(Status)) {
             Status = In->Version == SWFAN_POWER_STATUS_VERSION ?
                 SwFanSetPowerMode(Dev, In->Mode) : STATUS_REVISION_MISMATCH;
+        }
+        WdfRequestCompleteWithInformation(Request, Status, 0);
+        return;
+    }
+    if (Code == IOCTL_SWFAN_SET_MODE_MAX) {
+        SWFAN_MODE_MAX_REQUEST *In;
+        Status = WdfRequestRetrieveInputBuffer(Request, sizeof(*In), (PVOID *)&In, NULL);
+        if (NT_SUCCESS(Status)) {
+            if (In->Version != SWFAN_POWER_STATUS_VERSION) Status = STATUS_REVISION_MISMATCH;
+            else if (InLength != sizeof(*In) || In->Enabled > 1u ||
+                     In->ExpectedMode >= SwNvpCount || In->Mode >= SwNvpCount)
+                Status = STATUS_INVALID_PARAMETER;
+            else Status = SwFanApplyMode(Dev, In->Mode, In->ExpectedMode, In->Enabled != 0);
         }
         WdfRequestCompleteWithInformation(Request, Status, 0);
         return;
@@ -954,6 +985,7 @@ NTSTATUS SwFanEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIS
     Dev->CpuOverclockEnabled = SwFanReadParam(L"CpuOverclockEnabled", 1) != 0;
     Dev->BaseCpuOverclockEnabled = Dev->CpuOverclockEnabled;
     Dev->PowerMode = 7; /* separate Windows recovery baseline; never auto-select OC */
+    Dev->ModeMaxRequested = Dev->ModeMaxActive = Dev->ModeMaxHot = FALSE;
     Dev->PolicySeq = 0;
     Dev->FanProfile = SwFanProfileHandheld;
     RtlZeroMemory(&Dev->FanFilter,sizeof(Dev->FanFilter));
@@ -1146,6 +1178,11 @@ NTSTATUS SwFanEvtSuspend(WDFDEVICE Device)
 #endif
     if (Dev->Timer != NULL) WdfTimerStop(Dev->Timer, TRUE);
 #ifdef SWITCH_LITE_GPU
+    if (Dev->IsLite) {
+        SwFanCpuLock(Dev);
+        SwFanPauseModeMaxLocked(Dev);
+        SwFanCpuUnlock(Dev);
+    }
     if (Dev->EmcTimer) WdfTimerStop(Dev->EmcTimer,TRUE);
     if (Dev->EmcDpc) (VOID)WdfDpcCancel(Dev->EmcDpc,TRUE);
     if (Dev->EmcWorkItem) WdfWorkItemFlush(Dev->EmcWorkItem);

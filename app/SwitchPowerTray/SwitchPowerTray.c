@@ -63,6 +63,7 @@
 
 enum MenuCommandId {
     IDM_POWER_BASE      = 1000, /* 1000..1007 */
+    IDM_MODE_MAX        = 1020,
     IDM_FAN_BASE        = 1050, /* Console, Handheld, Cool */
     IDM_LIMIT_OFF       = 1100,
     IDM_LIMIT_85        = 1101,
@@ -120,6 +121,9 @@ static TRAY_STATE g_app;
 static UINT g_taskbarCreated;
 static BOOL g_startupProfilePending;
 static BOOL g_startupFanPending;
+/* TrackPopupMenu pumps timer messages. Preserve the intent as displayed. */
+static UINT g_menuMode;
+static BOOL g_menuLocked;
 
 /* --------------------------------------------------------- Registry helpers */
 
@@ -620,6 +624,69 @@ static void UpdateTrayVisuals(void)
 
 /* ----------------------------------------------------------- User Actions */
 
+static BOOL ModeMaxRequested(const SWFAN_POWER_STATUS *p)
+{
+    return (p->Flags & SWFAN_POWER_FLAG_MODE_MAX_REQUESTED) != 0;
+}
+
+static const WCHAR *ModeMaxStatus(const SWFAN_POWER_STATUS *p)
+{
+    if (!(p->Flags & SWFAN_POWER_FLAG_MODE_MAX_SUPPORTED)) return L"不可用";
+    if (!ModeMaxRequested(p)) return L"自动调频";
+    if (!(p->Flags & SWFAN_POWER_FLAG_MODE_MAX_ACTIVE)) return L"已暂停";
+    if (p->Flags & SWFAN_POWER_FLAG_CPU_THROTTLED) return L"温控限频";
+    return L"已锁定";
+}
+
+static void AppendModeMax(HMENU menu)
+{
+    const SWFAN_POWER_STATUS *p = &g_app.Power;
+    UINT flags = MF_STRING;
+    WCHAR text[144];
+    const WCHAR *label = L"锁定当前档位最高频率";
+    g_menuMode = g_app.HavePower ? p->PowerMode : SwFanPowerModeDefaultFixed;
+    g_menuLocked = g_app.HavePower && ModeMaxRequested(p);
+    if (g_menuLocked) flags |= MF_CHECKED;
+    if (!g_app.HavePower || !p->IsLite || !(p->Flags & SWFAN_POWER_FLAG_MODE_MAX_SUPPORTED)) {
+        flags |= MF_GRAYED;
+        _snwprintf(text, ARRAYSIZE(text), L"%s\t需 SwitchFan 1.0.0.39", label);
+    } else if (g_menuMode >= SwFanPowerModeDefaultFixed) {
+        flags |= MF_GRAYED;
+        _snwprintf(text, ARRAYSIZE(text), L"%s\t请先选择档位", label);
+    } else {
+        /* Unlock is always available, including during thermal suspension. */
+        if (!g_menuLocked && (!p->CpuDfllActive || !p->TempValid ||
+            !(p->Flags & SWFAN_POWER_FLAG_LIVE_GPU_COUNTER) ||
+            (p->Flags & SWFAN_POWER_FLAG_SCREEN_OFF))) flags |= MF_GRAYED;
+        const WCHAR *suffix = g_menuLocked ? ModeMaxStatus(p) : L"";
+        _snwprintf(text, ARRAYSIZE(text), L"%s%s%s\tCPU %u.%u / GPU %u.%u MHz",
+                   label, g_menuLocked ? L" · " : L"", suffix,
+                   p->CpuPolicyMaxKhz / 1000, p->CpuPolicyMaxKhz / 100 % 10,
+                   p->GpuPolicyMaxKhz / 1000, p->GpuPolicyMaxKhz / 100 % 10);
+    }
+    text[ARRAYSIZE(text)-1] = 0;
+    AppendMenuW(menu, flags, IDM_MODE_MAX, text);
+}
+
+static BOOL RequestModeMax(HWND hwnd, UINT expected, UINT mode, BOOL enabled)
+{
+    SWFAN_MODE_MAX_REQUEST request = { SWFAN_POWER_STATUS_VERSION, expected, mode, enabled ? 1u : 0u };
+    DWORD error = 0;
+    BOOL ok = SendDeviceIoctl(L"\\\\.\\SwitchBacklight", IOCTL_SWFAN_SET_MODE_MAX,
+                              &request, sizeof(request), NULL, 0, &error);
+    RefreshDriverStatuses();
+    UpdateTrayVisuals();
+    if (ok && g_app.HavePower && g_app.Power.PowerMode == mode &&
+        (g_app.Power.Flags & SWFAN_POWER_FLAG_MODE_MAX_SUPPORTED) &&
+        ModeMaxRequested(&g_app.Power) == enabled) return TRUE;
+    WCHAR message[256], reason[160];
+    FormatWin32Error(ok ? ERROR_INVALID_DATA : error, reason, ARRAYSIZE(reason));
+    _snwprintf(message, ARRAYSIZE(message), L"驱动未确认档位或锁频状态。请重新打开菜单查看。\n%s", reason);
+    message[ARRAYSIZE(message)-1] = 0;
+    MessageBoxW(hwnd, message, APP_NAME, MB_OK | MB_ICONERROR);
+    return FALSE;
+}
+
 static void ApplyPowerModeAction(HWND hwnd, UINT requestedMode)
 {
     SWFAN_POWER_REQUEST modeIn = {SWFAN_POWER_STATUS_VERSION, requestedMode};
@@ -634,8 +701,11 @@ static void ApplyPowerModeAction(HWND hwnd, UINT requestedMode)
     }
 
 
-    if (!SendDeviceIoctl(L"\\\\.\\SwitchBacklight", IOCTL_SWFAN_SET_POWER_MODE,
-                         &modeIn, sizeof(modeIn), NULL, 0, &err)) {
+    if (ModeMaxRequested(&g_app.Power)) {
+        /* Change caps and keep the lock in one driver transaction. */
+        if (!RequestModeMax(hwnd, g_app.Power.PowerMode, requestedMode, TRUE)) return;
+    } else if (!SendDeviceIoctl(L"\\\\.\\SwitchBacklight", IOCTL_SWFAN_SET_POWER_MODE,
+                                &modeIn, sizeof(modeIn), NULL, 0, &err)) {
         WCHAR errText[192], msg[320];
         FormatWin32Error(err, errText, sizeof(errText) / sizeof(errText[0]));
         _snwprintf(msg, sizeof(msg) / sizeof(msg[0]),
@@ -729,6 +799,7 @@ static void ShowDetailsDialog(HWND hwnd)
         details, sizeof(details) / sizeof(details[0]),
         L"%s\n%s\n\n"
         L"Driver Readback Details:\n"
+        L"  CPU / GPU 最高频率锁定　%s（重启后恢复自动调频）\n"
         L"  PowerMode: %u | CPU Target/Actual: %u / %u kHz (%u mV) | Fan PWM: %u/236\n"
         L"  GPU Policy: mode=%u (%u..%u kHz) | KMD Reported: %u kHz / %u uV (status=0x%08X)\n"
         L"  CPU cap requested/effective: %u / %u kHz; GPU requested: %u kHz\n"
@@ -741,7 +812,7 @@ static void ShowDetailsDialog(HWND hwnd)
         L"     60%%/90%% (REG00 EN_HIZ=0) and only inhibits battery charging (REG01 CHG_CONFIG=0).\n"
         L"  3. 5s idle cursor hide replaces standard Windows OCR_* cursors and restores the user\n"
         L"     theme via SPI_SETCURSORS on movement/exit; apps drawing private cursors are unaffected.",
-        pwrLine, batLine,
+        pwrLine, batLine, g_app.HavePower ? ModeMaxStatus(&g_app.Power) : L"不可用",
         g_app.HavePower ? g_app.Power.PowerMode : 0u,
         g_app.HavePower ? g_app.Power.CpuTargetKhz : 0u,
         g_app.HavePower ? g_app.Power.CpuActualKhz : 0u,
@@ -797,6 +868,7 @@ static void ShowTrayMenu(HWND hwnd)
         AppendMenuW(powerMenu, flags, IDM_POWER_BASE + m, PowerModeMenuLabel(m));
     }
     AppendMenuW(root, MF_POPUP, (UINT_PTR)powerMenu, L"Power Mode");
+    AppendModeMax(root);
     static const wchar_t *fanNames[SwFanProfileCount]={L"Console",L"Handheld",L"Cool"};
     for (UINT m=0;m<SwFanProfileCount;++m) {
         UINT flags=MF_STRING;
@@ -863,7 +935,8 @@ static DWORD ResetAllToDefaults(HWND hwnd, BOOL quiet)
     fanError = SetFanMode(SwFanProfileHandheld);
     RefreshDriverStatuses();
     UpdateTrayVisuals();
-    if (ok1 && (!g_app.HavePower || g_app.Power.PowerMode != SwFanPowerModeHandheld)) {
+    if (ok1 && (!g_app.HavePower || g_app.Power.PowerMode != SwFanPowerModeHandheld ||
+                ModeMaxRequested(&g_app.Power))) {
         ok1 = FALSE;
         err1 = g_app.PowerError ? g_app.PowerError : ERROR_INVALID_DATA;
     }
@@ -974,6 +1047,11 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
         switch (id) {
+        case IDM_MODE_MAX:
+            if (g_menuMode < SwFanPowerModeDefaultFixed &&
+                RequestModeMax(hwnd, g_menuMode, g_menuMode, !g_menuLocked))
+                g_startupProfilePending = FALSE;
+            return 0;
         case IDM_LIMIT_OFF:
             ApplyChargeLimitAction(hwnd, SWBAT_CHARGE_LIMIT_OFF);
             return 0;

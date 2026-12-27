@@ -1,5 +1,23 @@
 # Switch Lite fan, CPU and memory control
 
+## SwitchFan 1.0.0.39 and SwitchPowerTray
+
+Open Switch Power and select **锁定当前档位最高频率** directly below **Power Mode**. The check mark is the request for this boot. The menu shows CPU and GPU ceilings in MHz. Select the item again to resume dynamic scaling. Changing profiles in the updated tray carries an active request into the new profile. Reset, legacy mode setters and a fresh boot clear the request. The selected power and fan profiles still use their existing login settings.
+
+| Profile | CPU ceiling (MHz) | GPU ceiling (MHz) |
+| --- | ---: | ---: |
+| Console, Perf_All | 1963.5 | 844.8 |
+| Handheld | 1581 | 537.6 |
+| OC_CPU | 2397 | 844.8 |
+| OC_GPU | 1963.5 | 1228.8 |
+| OC_All, Perf_OC_All | 2397 | 1228.8 |
+
+The DFLL governor keeps receiving real utilization. While pinned it requests the resolved CPU cap. The existing HighOPT bridge raises the GPU policy floor to its capped maximum. Silicon, rail and thermal limits still apply. EMC keeps its independent governor. A menu cap describes policy, and the existing live counters report achieved clocks.
+
+At 75 °C the driver releases both overrides before the display driver's thermal throttle uses its normal minimum. A new valid sample at 70 °C or lower allows resumption. A blanked display, a lost sensor or a suspended bridge pauses the policy. A latched DFLL failure selects the existing recovery profile and clears the request.
+
+The v2 status layout stays unchanged. New flag bits report support, request and active policy. The write-only buffered IOCTL accepts the expected mode, target mode and enable bit. All frequencies come from the driver's seven existing profiles. An older driver leaves the new menu item disabled.
+
 ## SwitchFan 1.0.0.38 on Switch Lite
 
 On December 4, 2026, Windows bound `oem29.inf` and the fan controller

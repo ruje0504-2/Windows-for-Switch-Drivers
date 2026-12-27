@@ -16,6 +16,13 @@
 #define IOCTL_SWFAN_GET_POWER_STATUS 0x00226048u
 #define IOCTL_SWFAN_SET_POWER_MODE   0x0022A04Cu
 
+/* Additive v2 capability. The caller must have observed the source mode.
+ * Only existing profiles are accepted. No user-supplied rates or voltages. */
+#define IOCTL_SWFAN_SET_MODE_MAX 0x0022A080u /* 0x820, write, buffered */
+typedef struct {
+    unsigned int Version, ExpectedMode, Mode, Enabled;
+} SWFAN_MODE_MAX_REQUEST;
+
 #define SWFAN_POWER_STATUS_VERSION 2u
 
 enum SwFanPowerMode {
@@ -41,6 +48,10 @@ typedef struct { unsigned int Version, BusyPermille; } SWFAN_CPU_LOAD;
 #define SWFAN_POWER_FLAG_SCREEN_OFF      0x08u
 #define SWFAN_POWER_FLAG_LIVE_GPU_COUNTER 0x10u
 #define SWFAN_POWER_FLAG_EVENT_GPU_SAMPLE 0x20u /* change-only counter, age zero while current */
+
+#define SWFAN_POWER_FLAG_MODE_MAX_SUPPORTED 0x40u
+#define SWFAN_POWER_FLAG_MODE_MAX_REQUESTED 0x80u
+#define SWFAN_POWER_FLAG_MODE_MAX_ACTIVE    0x100u /* policy in force, not a measured clock */
 
 typedef struct _SWFAN_POWER_STATUS {
     unsigned int Version;          /* SWFAN_POWER_STATUS_VERSION (2) */

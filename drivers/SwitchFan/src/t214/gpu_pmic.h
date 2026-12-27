@@ -92,6 +92,45 @@ static BOOLEAN SwFanPublishGpuPolicy(PSWFAN_DEVICE Dev, ULONG Mode, ULONG Minimu
     return TRUE;
 }
 
+/* All mode fields below are serialized by CpuLock. Only publish a new
+ * GPU sequence on a real bounds change. HighOPT still owns voltage and OPP. */
+static VOID SwFanPublishModeBoundsLocked(PSWFAN_DEVICE d)
+{
+    if (d->PowerMode >= SwNvpCount) return;
+    const struct sw_nvpmodel_profile *p = &sw_nvpmodel_profiles[d->PowerMode];
+    ULONG floorKhz = p->gpu_min_khz ? p->gpu_min_khz : 76800u;
+    ULONG ceilingKhz = p->gpu_max_khz > 1228800u ? 1228800u : p->gpu_max_khz;
+    SwFanPublishGpuPolicy(d, 1, d->ModeMaxActive ? ceilingKhz : floorKhz, ceilingKhz);
+}
+
+static VOID SwFanPauseModeMaxLocked(PSWFAN_DEVICE d)
+{
+    if (!d->ModeMaxActive) return;
+    d->ModeMaxActive = FALSE;
+    SwFanPublishModeBoundsLocked(d);
+}
+
+/* The GPU throttle target is its policy minimum. Return that floor to
+ * normal before the KMD enters its 80 C throttle band. Resume below the
+ * KMD's 72 C release threshold only from a normal DFLL update. */
+static VOID SwFanModeMaxSampleLocked(PSWFAN_DEVICE d)
+{
+    if (!d->TempValid || d->LastTemp >= 75u) d->ModeMaxHot = TRUE;
+    else if (d->LastTemp <= 70u) d->ModeMaxHot = FALSE;
+    if (d->ModeMaxHot) SwFanPauseModeMaxLocked(d);
+}
+
+static BOOLEAN SwFanModeMaxReadyLocked(PSWFAN_DEVICE d)
+{
+    if (!d->ModeMaxRequested || d->ModeMaxHot || d->LastTemp >= 75u ||
+        d->TimerStopping || d->Dfll.FaultLatched || !SwFanGpuTempFreshLocked(d) ||
+        !SwFanGpuLiveCounter(d)) return FALSE;
+    if (d->BacklightLock) WdfWaitLockAcquire(d->BacklightLock, NULL);
+    BOOLEAN awake = !d->BacklightReady || d->DisplayState != 0;
+    if (d->BacklightLock) WdfWaitLockRelease(d->BacklightLock);
+    return awake;
+}
+
 /* Do not retry an unsuccessful DFLL transition from the periodic timer.
  * Only an explicit baseline selection clears this failure latch. */
 static NTSTATUS SwFanDvfsFailureLocked(PSWFAN_DEVICE Dev, NTSTATUS Cause)
@@ -101,6 +140,7 @@ static NTSTATUS SwFanDvfsFailureLocked(PSWFAN_DEVICE Dev, NTSTATUS Cause)
     Dev->Dfll.FaultLatched = TRUE;
     Dev->Dfll.LastStatus = NT_SUCCESS(Recovery) ? Cause : Recovery;
     Dev->CpuThrottled = TRUE;
+    Dev->ModeMaxRequested = Dev->ModeMaxActive = FALSE;
     Dev->PowerMode = SwFanPowerModeDefaultFixed;
     if (!SwFanPublishGpuPolicy(Dev, 0, 460800u, 460800u) && firstFault)
         SwFanGpuEvtPost(Dev,TG_GPU_EVT_POLICY);
@@ -123,56 +163,89 @@ static NTSTATUS SwFanDvfsUpdateLocked(PSWFAN_DEVICE Dev, ULONG Temp, BOOLEAN Val
     if (Dev->Dfll.FaultLatched) return Dev->Dfll.LastStatus;
     if (!Valid || Temp >= 96u)
         return SwFanDvfsFailureLocked(Dev, STATUS_DEVICE_NOT_READY);
+    BOOLEAN wasActive = Dev->ModeMaxActive;
+    Dev->ModeMaxActive = SwFanModeMaxReadyLocked(Dev);
     Status = SwFanDfllApplyProfileLocked(Dev, Dev->PowerMode);
+    if (NT_SUCCESS(Status) && Dev->ModeMaxActive != wasActive)
+        SwFanPublishModeBoundsLocked(Dev);
     return NT_SUCCESS(Status) ? Status : SwFanDvfsFailureLocked(Dev, Status);
 }
 
-static NTSTATUS SwFanSetPowerMode(PSWFAN_DEVICE Dev, ULONG Mode)
+static NTSTATUS SwFanApplyMode(PSWFAN_DEVICE Dev, ULONG Mode, ULONG Expected, BOOLEAN LockMax)
 {
     BOOLEAN ScreenOff = FALSE;
-    ULONG GpuMode = 0, GpuMinKhz = 460800u, GpuMaxKhz = 460800u;
+    BOOLEAN priorRequest, priorActive;
     NTSTATUS Status = STATUS_SUCCESS;
     if (Mode >= SwFanPowerModeCount) return STATUS_INVALID_PARAMETER;
     if (!Dev->IsLite) return STATUS_NOT_SUPPORTED;
-    if (Mode != SwFanPowerModeDefaultFixed && !SwFanGpuLiveCounter(Dev)) return STATUS_NOT_SUPPORTED;
+    if (LockMax && Mode >= SwNvpCount) return STATUS_INVALID_PARAMETER;
     SwFanCpuLock(Dev);
-    if (Dev->Stopping || !Dev->CpuConfigured || !Dev->Pmic || !Dev->Car) {
+    if (Expected != SwFanPowerModeCount && Dev->PowerMode != Expected) {
+        SwFanCpuUnlock(Dev); return STATUS_DEVICE_NOT_READY;
+    }
+    /* Even a lost GPU bridge or an asleep display must allow cancellation. */
+    BOOLEAN cancel = !LockMax && Dev->ModeMaxRequested && Mode == Dev->PowerMode;
+    if (Mode != SwFanPowerModeDefaultFixed && !cancel && !SwFanGpuLiveCounter(Dev)) {
+        SwFanCpuUnlock(Dev); return STATUS_NOT_SUPPORTED;
+    }
+    if (Dev->Stopping || Dev->TimerStopping || !Dev->CpuConfigured || !Dev->Pmic || !Dev->Car) {
         SwFanCpuUnlock(Dev); return STATUS_DEVICE_NOT_READY;
     }
     if (Dev->BacklightLock) WdfWaitLockAcquire(Dev->BacklightLock, NULL);
     ScreenOff = Dev->BacklightReady && Dev->DisplayState == 0;
     if (Dev->BacklightLock) WdfWaitLockRelease(Dev->BacklightLock);
+    if (cancel && (ScreenOff || !SwFanGpuTempFreshLocked(Dev))) {
+        Dev->ModeMaxRequested = FALSE;
+        SwFanPauseModeMaxLocked(Dev);
+        SwFanCpuUnlock(Dev);
+        return STATUS_SUCCESS;
+    }
+    if (ScreenOff && Mode < SwNvpCount) { SwFanCpuUnlock(Dev); return STATUS_DEVICE_NOT_READY; }
+    priorRequest = Dev->ModeMaxRequested;
+    priorActive = Dev->ModeMaxActive;
+    Dev->ModeMaxRequested = LockMax;
+    Dev->ModeMaxActive = SwFanModeMaxReadyLocked(Dev);
     if (Mode == SwFanPowerModeDefaultFixed) {
         Status = SwFanDfllStopLocked(Dev);
-        if (!NT_SUCCESS(Status)) { SwFanCpuUnlock(Dev); return Status; }
+        if (!NT_SUCCESS(Status)) {
+            /* The stop already attempted recovery. Do not retry on this path. */
+            Dev->ModeMaxRequested = FALSE;
+            Dev->ModeMaxActive = priorActive;
+            SwFanPauseModeMaxLocked(Dev);
+            SwFanCpuUnlock(Dev); return Status;
+        }
         Dev->Dfll.FaultLatched = FALSE;
         Dev->CpuThrottled = !Dev->TempValid || Dev->LastTemp >= 80u;
         Status = SwCpuApplyLocked(Dev, Dev->BaseCpuOverclockEnabled &&
                                   !ScreenOff && Dev->TempValid && !Dev->CpuThrottled);
     } else {
-        const struct sw_nvpmodel_profile *profile = &sw_nvpmodel_profiles[Mode];
-        if (ScreenOff) Status = STATUS_DEVICE_NOT_READY;
-        else Status = SwFanDfllApplyProfileLocked(Dev, Mode);
-        GpuMode = 1;
-        GpuMinKhz = profile->gpu_min_khz ? profile->gpu_min_khz : 76800u;
-        GpuMaxKhz = profile->gpu_max_khz > 1228800u ? 1228800u : profile->gpu_max_khz;
+        Status = SwFanDfllApplyProfileLocked(Dev, Mode);
     }
     if (!NT_SUCCESS(Status)) {
+        Dev->ModeMaxRequested = priorRequest;
+        Dev->ModeMaxActive = priorActive;
         if (Dev->Dfll.Control.prepared || Dev->Dfll.ClocksOwned ||
             Status == STATUS_DEVICE_HARDWARE_ERROR) Status = SwFanDvfsFailureLocked(Dev, Status);
         SwFanCpuUnlock(Dev); return Status;
     }
     Dev->CpuOverclockEnabled = Dev->BaseCpuOverclockEnabled;
-    SwFanPublishGpuPolicy(Dev, GpuMode, GpuMinKhz, GpuMaxKhz);
-    if (Dev->PowerMode != Mode) {
+    if (Dev->PowerMode != Mode || Dev->ModeMaxActive != priorActive)
         SwFanKickThermal(Dev,FALSE);
+    if (Dev->PowerMode != Mode)
         InterlockedExchange(&Dev->Emc.InitKick,1);
-    }
     Dev->PowerMode = Mode;
+    if (Mode < SwNvpCount) SwFanPublishModeBoundsLocked(Dev);
+    else SwFanPublishGpuPolicy(Dev, 0, 460800u, 460800u);
     SwFanQueueEmc(Dev);
     SwFanCpuUnlock(Dev);
     SwFanTrace(L"PowerMode", Mode);
     return STATUS_SUCCESS;
+}
+
+/* Legacy setters and reset always request normal dynamic operation. */
+static NTSTATUS SwFanSetPowerMode(PSWFAN_DEVICE Dev, ULONG Mode)
+{
+    return SwFanApplyMode(Dev, Mode, SwFanPowerModeCount, FALSE);
 }
 
 static VOID SwFanGetPowerStatus(PSWFAN_DEVICE Dev, SWFAN_POWER_STATUS *Out)
@@ -224,7 +297,10 @@ static VOID SwFanGetPowerStatus(PSWFAN_DEVICE Dev, SWFAN_POWER_STATUS *Out)
     if (Dev->GpuBridgeSeen) Out->Flags |= SWFAN_POWER_FLAG_GPU_BRIDGE_SEEN;
     if (SwFanGpuLiveCounter(Dev)) Out->Flags |= SWFAN_POWER_FLAG_LIVE_GPU_COUNTER;
     if (ScreenOff)          Out->Flags |= SWFAN_POWER_FLAG_SCREEN_OFF;
-    Out->CpuPolicyMinKhz = Dev->Dfll.CpuMinKhz;
+    if (Dev->IsLite) Out->Flags |= SWFAN_POWER_FLAG_MODE_MAX_SUPPORTED;
+    if (Dev->ModeMaxRequested) Out->Flags |= SWFAN_POWER_FLAG_MODE_MAX_REQUESTED;
+    if (Dev->ModeMaxActive) Out->Flags |= SWFAN_POWER_FLAG_MODE_MAX_ACTIVE;
+    Out->CpuPolicyMinKhz = Dev->ModeMaxActive ? Dev->Dfll.CpuMaxKhz : Dev->Dfll.CpuMinKhz;
     Out->CpuPolicyMaxKhz = Dev->Dfll.CpuMaxKhz;
     Out->CpuRequestedMaxKhz = Dev->Dfll.CpuRequestedMaxKhz;
     Out->GpuRequestedMaxKhz = Dev->PowerMode < SwNvpCount ?

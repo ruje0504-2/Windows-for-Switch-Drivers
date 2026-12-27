@@ -96,6 +96,7 @@ typedef struct {
     BOOLEAN BaseCpuOverclockEnabled, GpuBridgeSeen, TempValid;
     ULONG DisplayState, Duty, LastTemp, TempSeq;
     ULONG PowerMode, PolicySeq;
+    BOOLEAN ModeMaxRequested, ModeMaxActive, ModeMaxHot; /* CpuLock */
     volatile LONG GpuDvfsPolicy;
     ULONG GpuReportedKhz, GpuReportedUv, GpuStatusWord;
     SWFAN_DFLL Dfll;
@@ -661,6 +662,43 @@ int main(void)
         assert(st.CpuActualKhz == (sw_nvpmodel_profiles[mode].cpu_overclock ? 2397000u : mode==1 ? 1581000u : 1963500u));
         assert(st.GpuPolicyMaxKhz == (mode==1 ? 537600u : mode==3 || mode==4 || mode==6 ? 1228800u : 844800u));
         assert(st.GpuPolicyMinKhz == (mode>=5 ? 460800u : 76800u));
+        assert(st.Flags & SWFAN_POWER_FLAG_MODE_MAX_SUPPORTED);
+        assert(!(st.Flags & SWFAN_POWER_FLAG_MODE_MAX_REQUESTED));
+
+        /* Only a current, explicit profile can be pinned. No fake load. */
+        d.TempSampleTime = interrupt_time;
+        assert(SwFanApplyMode(&d,mode,(mode+1)%SwNvpCount,TRUE)==STATUS_DEVICE_NOT_READY);
+        assert(SwFanApplyMode(&d,mode,mode,TRUE)==STATUS_SUCCESS);
+        SwFanGetPowerStatus(&d,&st);
+        assert((st.Flags & SWFAN_POWER_FLAG_MODE_MAX_REQUESTED) &&
+               (st.Flags & SWFAN_POWER_FLAG_MODE_MAX_ACTIVE));
+        assert(st.CpuPolicyMinKhz==st.CpuPolicyMaxKhz);
+        assert(st.GpuPolicyMinKhz==st.GpuPolicyMaxKhz);
+        ULONG load=d.Dfll.LoadPermille;
+        ULONGLONG time=d.Dfll.LoadTime;
+        SwFanCpuLock(&d);
+        d.Dfll.LoadTime=interrupt_time;
+        d.Dfll.LoadPermille=0;
+        assert(SwFanDfllChooseRate(&d)==st.CpuPolicyMaxKhz);
+        d.LastTemp=75;
+        SwFanModeMaxSampleLocked(&d);
+        assert(!d.ModeMaxActive && d.ModeMaxRequested);
+        assert(TG_GPU_DVFS_POLICY_MIN_KHZ(d.GpuDvfsPolicy)==(mode>=5 ? 460800u : 76800u));
+        d.LastTemp=71;
+        SwFanModeMaxSampleLocked(&d);
+        assert(!SwFanModeMaxReadyLocked(&d));
+        d.LastTemp=70;
+        SwFanModeMaxSampleLocked(&d);
+        assert(SwFanModeMaxReadyLocked(&d));
+        d.DisplayState=0;
+        assert(!SwFanModeMaxReadyLocked(&d));
+        d.DisplayState=1;
+        d.LastTemp=41;
+        d.Dfll.LoadTime=time;
+        d.Dfll.LoadPermille=load;
+        SwFanCpuUnlock(&d);
+        assert(SwFanApplyMode(&d,mode,mode,FALSE)==STATUS_SUCCESS);
+        assert(!d.ModeMaxActive && !d.ModeMaxRequested);
     }
     assert(SwFanSetPowerMode(&d,7) == STATUS_SUCCESS);
     assert(!d.Dfll.Control.active && SwCpuKhz(&d)==1497600u && pmic_regs[0x26]==174);

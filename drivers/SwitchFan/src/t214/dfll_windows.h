@@ -229,7 +229,9 @@ static ULONG SwFanDfllChooseRate(PSWFAN_DEVICE d)
     if (!f->LoadTime || now - f->LoadTime > 30000000ULL) load = 1000;
     if (load > 1000u) load = 1000u;
     requested = f->CpuMinKhz + (ULONG)(((ULONGLONG)(f->CpuMaxKhz - f->CpuMinKhz) * load) / 1000u);
-    if (load >= 800u) return f->CpuMaxKhz;
+    /* Keep real utilization and original profile bounds for immediate unlock.
+     * SwDfllSetRate still applies thermal and silicon limits to this request. */
+    if (d->ModeMaxActive || load >= 800u) return f->CpuMaxKhz;
     if (requested <= SW_DFLL_MIN_KHZ) return SW_DFLL_MIN_KHZ;
     for (ULONG i = 0; i < SW_DFLL_OPP_COUNT; ++i)
         if (f->Control.table.opp[i].khz >= requested)
