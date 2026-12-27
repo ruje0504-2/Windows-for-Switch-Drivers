@@ -2,6 +2,14 @@
 
 This repository contains the Windows 11 ARM64 board drivers for **Nintendo Switch Lite (HDH-001, Tegra T214)**. They use the ACPI devices exposed by WinX. The `switchfan` driver also supplies the clocks used by the companion Mesa NVDEC driver. The tested system runs Windows 11 23H2 (22631.2861). [WinX firmware](https://github.com/ruje0504-2/winx) · [Mesa graphics and video](https://github.com/ruje0504-2/mesa-switch-woa)
 
+## SwitchPowerTray and SwitchFan 1.0.0.39
+
+[Download the ARM64 pair](release/hdh001/SwitchPowerTray-SwitchFan-1.0.0.39-arm64.zip) · [使用说明与校验值](release/hdh001/README.md) · [Power profiles](drivers/SwitchFan/README.md)
+
+In Switch Power, select **锁定当前档位最高频率** below **Power Mode** to request the current profile's CPU and GPU ceilings. Changing profiles updates both limits. The option defaults to off after each reboot. Screen-off and temperature protection take priority.
+
+On the December 27 restart, Windows reported Code 0 for SwitchFan 1.0.0.39. The updated tray started at login and the driver advertised the new control. The lock remained off. The download uses a separately signed rebuild from the same source with repository-relative build paths. The public package and sustained lock behavior have not been tested on hardware.
+
 ## Drivers on hardware
 
 The owner subsequently confirmed acceptance of SIO 0.2.8.1 and I²C 1.0.0.12 and requested permanent baseline promotion without the remaining test suites. Final owner-restart boot `159477` retained all 11 monitored instances at Code 0 and the permanent GPU grant. The I²C timeout observation on `159040` is retained below. [Exact owner decision and identities](docs/hdh001/owner-baseline-20261204.json)
