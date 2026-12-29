@@ -34,7 +34,7 @@ static UCHAR InputDescriptor[] = {
     0x75,0x08, 0x95,0x03, 0x81,0x06,             /* signed relative X, Y and wheel */
     0x05,0x0C, 0x0A,0x38,0x02, 0x95,0x01, 0x81,0x06, 0xC0,0xC0,  /* AC Pan */
 
-    /* Keyboard report 3 carries the D-pad arrows and the OSK shortcut. */
+    /* Keyboard report 3 carries desktop keys and shortcuts. */
     0x05,0x01, 0x09,0x06, 0xA1,0x01, 0x85,0x03,
     0x05,0x07, 0x19,0xE0, 0x29,0xE7, 0x15,0x00, 0x25,0x01,
     0x75,0x01, 0x95,0x08, 0x81,0x02,             /* modifier bitmap */
@@ -845,7 +845,7 @@ static VOID Poll(PVOID context)
             now = Now100ns();
             if (now >= LinkDeadline(d)) ResetLink(d);
         } else if (d->Command != SioInput && d->Vhf &&
-                   (d->MouseButtons || d->Pointer.sentArrows || d->Pointer.osk == SioOskRelease)) {
+                   (d->MouseButtons || d->Pointer.sentKeys || d->Pointer.shortcut == SioShortcutRelease)) {
             Neutral(d);
         }
         DrainHid(d);
@@ -1006,8 +1006,8 @@ static NTSTATUS Stop(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     D->Cadence.neutral = D->HomeDown = FALSE;
     D->LastMouseTime = 0;
     D->MouseButtons = 0;
-    D->Pointer.sentArrows = 0;
-    D->Pointer.osk = SioOskIdle;
+    D->Pointer.sentKeys = 0;
+    D->Pointer.shortcut = SioShortcutIdle;
     SioPointerResync(&D->Pointer);
     DrainHid(D);
     WdfSpinLockAcquire(D->SnapshotLock);

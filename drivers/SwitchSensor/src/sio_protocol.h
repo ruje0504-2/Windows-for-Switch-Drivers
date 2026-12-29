@@ -22,7 +22,8 @@ typedef struct {
 } SIO_PAD;
 
 /* Gamepad button indices after decoding Switchroot's SIO input layout. */
-enum { SioPadZl = 1u << 6, SioPadZr = 1u << 7, SioPadPlus = 1u << 9,
+enum { SioPadB = 1u << 0, SioPadA = 1u << 1, SioPadY = 1u << 2, SioPadX = 1u << 3,
+       SioPadZl = 1u << 6, SioPadZr = 1u << 7, SioPadPlus = 1u << 9,
        SioPadRightStick = 1u << 11, SioPadCapture = 1u << 13 };
 enum { SioDown = 1, SioUp = 2, SioRight = 4, SioLeft = 8 };
 
@@ -31,15 +32,16 @@ typedef struct {
     int8_t dx, dy, wheel, pan;
 } SIO_MOUSE_REPORT;
 
-enum { SioOskIdle, SioOskPress, SioOskRelease };
+enum { SioShortcutIdle, SioOskPress, SioTaskPress, SioShortcutRelease };
 typedef struct {
     uint8_t id, modifiers, reserved, keys[6];
 } SIO_KEYBOARD_REPORT;
 
 typedef struct {
     int32_t fraction[2], scrollFraction[2];
-    uint8_t disabled, captureDown, plusDown, synced, blockedButtons, osk;
-    uint8_t blockedArrows, arrows, sentArrows;
+    uint16_t previousButtons;
+    uint8_t disabled, synced, blockedButtons, shortcut;
+    uint8_t blockedKeys, keys, sentKeys;
 } SIO_POINTER_STATE;
 
 /* Keep the chosen mode across suspend and UART reconnection. The first real
@@ -47,10 +49,10 @@ typedef struct {
 static inline void SioPointerResync(SIO_POINTER_STATE *state)
 {
     state->synced = 0;
-    if (state->osk == SioOskPress) state->osk = SioOskIdle;
+    if (state->shortcut != SioShortcutRelease) state->shortcut = SioShortcutIdle;
     state->fraction[0] = state->fraction[1] = 0;
     state->scrollFraction[0] = state->scrollFraction[1] = 0;
-    state->arrows = 0; /* Keep sentArrows until VHF accepts the release. */
+    state->keys = 0; /* Keep sentKeys until VHF accepts the release. */
 }
 
 typedef struct {
@@ -236,33 +238,37 @@ static inline SIO_MOUSE_REPORT SioPointerReport(SIO_POINTER_STATE *state, const 
     uint8_t buttons = (uint8_t)(((pad->buttons & SioPadZr) ? 1 : 0) |
                                 ((pad->buttons & SioPadZl) ? 2 : 0) |
                                 ((pad->buttons & SioPadRightStick) ? 4 : 0));
-    uint8_t capture = (pad->buttons & SioPadCapture) != 0;
-    uint8_t plus = (pad->buttons & SioPadPlus) != 0;
+    uint16_t pressed = (uint16_t)(pad->buttons & ~state->previousButtons);
+    state->previousButtons = pad->buttons;
+    /* The low nibble holds Down/Up/Right/Left. Keep the original HID pad
+     * buttons intact even when they also act as desktop keys. */
+    uint8_t keys = (uint8_t)(pad->dpad | ((pad->buttons & SioPadA) ? 0x10 : 0) |
+                              ((pad->buttons & SioPadB) ? 0x20 : 0) |
+                              ((pad->buttons & SioPadX) ? 0x40 : 0));
 
     if (!state->synced) {
         state->synced = 1;
         state->blockedButtons = buttons;
-        state->blockedArrows = pad->dpad;
+        state->blockedKeys = keys;
         elapsedMs = 0;
-    } else if (capture && !state->captureDown) {
+    } else if (pressed & SioPadCapture) {
         state->disabled = !state->disabled;
-        if (state->osk == SioOskPress) state->osk = SioOskIdle;
+        if (state->shortcut != SioShortcutRelease) state->shortcut = SioShortcutIdle;
         state->fraction[0] = state->fraction[1] = 0;
         state->scrollFraction[0] = state->scrollFraction[1] = 0;
         state->blockedButtons = buttons;
-        state->blockedArrows = pad->dpad;
+        state->blockedKeys = keys;
         elapsedMs = 0;
-    } else if (!state->disabled && plus && !state->plusDown && state->osk == SioOskIdle) {
-        state->osk = SioOskPress;
+    } else if (!state->disabled && state->shortcut == SioShortcutIdle) {
+        if (pressed & SioPadPlus) state->shortcut = SioOskPress;
+        else if (pressed & SioPadY) state->shortcut = SioTaskPress;
     }
-    state->plusDown = plus;
-    state->captureDown = capture;
     state->blockedButtons &= buttons;
-    /* Release arrows before Ctrl+Win+O so a held direction cannot turn the
-     * shortcut into desktop switching. Fresh presses work after the chord. */
-    if (state->osk != SioOskIdle) state->blockedArrows = pad->dpad;
-    state->blockedArrows &= pad->dpad;
-    state->arrows = state->disabled ? 0 : (uint8_t)(pad->dpad & ~state->blockedArrows);
+    /* Release regular keys before sending a chord. A held key must not
+     * join Alt+Tab or Ctrl+Win+O, or reappear after a mode change. */
+    if (state->shortcut != SioShortcutIdle) state->blockedKeys = keys;
+    state->blockedKeys &= keys;
+    state->keys = state->disabled ? 0 : (uint8_t)(keys & ~state->blockedKeys);
     if (state->disabled) return report;
 
     /* A trigger held when mouse mode returns must be released before a click.
@@ -276,40 +282,45 @@ static inline SIO_MOUSE_REPORT SioPointerReport(SIO_POINTER_STATE *state, const 
     return report;
 }
 
-/* Send a tap, even when Plus is held. A failed submission leaves the same
- * transition pending so that Ctrl and Windows are always released in order. */
-static inline SIO_KEYBOARD_REPORT SioOskReport(uint8_t phase)
+/* Plus and Y each send a single tap. Keep a pending key-up until accepted,
+ * including across Capture, suspend and link resynchronization. */
+static inline SIO_KEYBOARD_REPORT SioShortcutReport(uint8_t phase)
 {
     SIO_KEYBOARD_REPORT report = {3, 0, 0, {0}};
     if (phase == SioOskPress) {
         report.modifiers = 0x09; /* Left Ctrl + Left GUI */
         report.keys[0] = 0x12;   /* HID Keyboard O */
+    } else if (phase == SioTaskPress) {
+        report.modifiers = 0x04; /* Left Alt */
+        report.keys[0] = 0x2b;   /* Tab */
     }
     return report;
 }
 
-/* Only advance sentArrows or the OSK phase after a successful submission. */
+/* Only advance sentKeys or the shortcut phase after a successful submission. */
 static inline int SioNextKeyboardReport(const SIO_POINTER_STATE *state, SIO_KEYBOARD_REPORT *report)
 {
-    if (state->arrows != state->sentArrows) {
-        static const uint8_t usages[] = {0x51, 0x52, 0x4f, 0x50}; /* Down, Up, Right, Left */
-        *report = SioOskReport(SioOskIdle);
+    if (state->keys != state->sentKeys) {
+        /* Down, Up, Right, Left, Enter, Backspace, Escape. */
+        static const uint8_t usages[] = {0x51, 0x52, 0x4f, 0x50, 0x28, 0x2a, 0x29};
+        *report = SioShortcutReport(SioShortcutIdle);
         unsigned count = 0;
-        for (unsigned bit = 0; bit < 4; ++bit)
-            if (state->arrows & (1u << bit)) report->keys[count++] = usages[bit];
+        /* Even a report with all four D-pad switches must fit six slots. */
+        for (unsigned bit = 0; bit < sizeof(usages) && count < sizeof(report->keys); ++bit)
+            if (state->keys & (1u << bit)) report->keys[count++] = usages[bit];
         return 1;
     }
-    if (state->osk == SioOskIdle) return 0;
-    *report = SioOskReport(state->osk);
+    if (state->shortcut == SioShortcutIdle) return 0;
+    *report = SioShortcutReport(state->shortcut);
     return 1;
 }
 
 static inline void SioKeyboardReportAccepted(SIO_POINTER_STATE *state)
 {
-    if (state->arrows != state->sentArrows)
-        state->sentArrows = state->arrows;
+    if (state->keys != state->sentKeys)
+        state->sentKeys = state->keys;
     else
-        state->osk = state->osk == SioOskPress ? SioOskRelease : SioOskIdle;
+        state->shortcut = state->shortcut == SioShortcutRelease ? SioShortcutIdle : SioShortcutRelease;
 }
 
 #endif

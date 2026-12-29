@@ -2,12 +2,16 @@
 
 `switchsio` reads the built-in HDH-001 controls over UART-C. Windows VHF exposes a HID gamepad, mouse and keyboard. The controls below follow Switchroot L4T Ubuntu. [Ubuntu mapping](https://wiki.switchroot.org/wiki/linux/linux-features#joycon-mousekeyboard-mapping) · [Switchroot mapping notes](https://wiki.switchroot.org/wiki/linux/linux-changelog)
 
+**0.2.9.0** adds A, B, X and Y to desktop mode. The HID gamepad layout is unchanged.
+
 The owner selected **0.2.8.1** as the runtime baseline after boot `159040` loaded the signed driver with Code 0. SYS SHA-256: `fd25bfedf313492e7613401ff47dbdc53b9f4d2fa4f6d2db6d23036c4deb4e76`. The owner waived the remaining steady-idle and War3 IRQ/lost-batch measurements. This selection does not establish an interrupt-rate improvement or close the unexplained War3 restart on boot `158598`.
 
 Stage 1 v2 boot `156489` loaded **0.2.6.0** from `oem20.inf` with Code 0. In the matched five-second A/B windows, ETW recorded a drop in SIO ISRs from 3,261.0 to 1,574.6/s (−51.7%). PDH total Core 0 interrupts fell from 3,650.7 to 2,019.7/s (−44.7%). All 7,873 SIO ISRs in the B window were claimed. Every diagnostic read reported `RxLostBatches=0`. Core 1–3 interrupt rates rose, and four-core idle-thread residency fell from 82.87% to 77.65% in those windows. [Hardware identity](../../docs/hdh001/README.md#stage-1-v2-platform-drivers)
 
 | Desktop input | Windows action |
 | --- | --- |
+| A / B / X | Enter / Backspace / Escape. Hold to repeat at the Windows keyboard rate. |
+| Y | Switch tasks with one Alt+Tab tap per press. |
 | Left stick | Move the pointer. |
 | Right stick | Scroll up/down or left/right. Small deflections scroll slowly, a full tilt scrolls faster and centering stops scrolling. Horizontal scrolling depends on the application. |
 | Press right stick (R3) | Hold or release the middle mouse button. |
@@ -20,7 +24,7 @@ The gamepad reports both sticks, the D-pad hat and the buttons in either mode. I
 
 The right stick sends relative HID Wheel and AC Pan detents. Its dead zone is 5000 of 32767 per axis. Fractional detents accumulate while tilted and clear on centering or a direction change. Scroll speed follows the X.Org joystick driver's default relative-scroll curve, sampled in fixed point. [X.Org scroll calculation](https://gitlab.freedesktop.org/xorg/driver/xf86-input-joystick/-/blob/master/src/jstk_axis.c) · [Switchroot Lite stick orientation](https://github.com/CTCaer/switch-l4t-kernel-4.9/blob/2d0059fd3167a8df756de2aa0489d4aa70a9fc15/drivers/input/joystick/joycon-serdev.c#L1444-L1503)
 
-Capture releases held desktop keys and mouse buttons. Press them again after restoring desktop mode or reconnecting the controller. Each new Plus press sends one Ctrl + Windows + O tap. Held arrows are released before the shortcut so its modifiers cannot turn them into Windows desktop-switching commands. The mode survives suspend and UART reconnection. A fresh driver starts in desktop mode. [Windows accessibility shortcuts](https://support.microsoft.com/en-us/accessibility/windows/windows-keyboard-shortcuts-for-accessibility)
+The square Capture button at the bottom left turns desktop mapping off and on. Capture releases held desktop keys and mouse buttons. Press them again after restoring desktop mode or reconnecting the controller. Each new Plus press sends one Ctrl + Windows + O tap. Plus takes priority if pressed together with Y. A shortcut releases ordinary keys first and suppresses them until a fresh press. The mode survives suspend and UART reconnection. A fresh driver starts in desktop mode. [Windows accessibility shortcuts](https://support.microsoft.com/en-us/accessibility/windows/windows-keyboard-shortcuts-for-accessibility)
 
 Use the ARM64 package with the existing Lite SIO firmware (`SWITCH_LITE_SIO=1`, `ACPI\SWOA0902`). To update the controller alone, use `Install-LiteSystem.cmd online input` in an elevated command prompt or `Install-LiteSystem.cmd offline W:\ input` from Windows PE. [Shared installer and signing](../TegraXusb/README.md#package-and-install)
 

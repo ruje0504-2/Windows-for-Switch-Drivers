@@ -11,6 +11,105 @@ static unsigned Feed(SIO_STREAM *stream, const uint8_t *bytes, unsigned size)
     return frames;
 }
 
+static void ExpectKey(SIO_POINTER_STATE *s, uint8_t modifiers, uint8_t first, uint8_t second)
+{
+    SIO_KEYBOARD_REPORT r, retry;
+    assert(SioNextKeyboardReport(s, &r));
+    assert(r.id == 3 && r.modifiers == modifiers && !r.reserved);
+    assert(r.keys[0] == first && r.keys[1] == second);
+    for (unsigned i = 2; i < sizeof(r.keys); ++i) assert(!r.keys[i]);
+    assert(SioNextKeyboardReport(s, &retry) && !memcmp(&r, &retry, sizeof(r)));
+    SioKeyboardReportAccepted(s);
+}
+
+static void TestDesktopButtons(void)
+{
+    SIO_POINTER_STATE state = {0};
+    SIO_KEYBOARD_REPORT keys;
+    SIO_PAD pad = {0};
+    SIO_MOTION motion;
+    /* Physical right byte in the SIO packet, independent of HID numbering. */
+    static const uint8_t rawBits[] = {8, 4, 2, 1};
+    static const uint16_t decoded[] = {SioPadA, SioPadB, SioPadX, SioPadY};
+    static const uint8_t usages[] = {0x28, 0x2a, 0x29, 0x2b};
+    uint8_t raw[12] = {0};
+    (void)SioPointerReport(&state, &pad, 8);
+    for (unsigned i = 0; i < 4; ++i) {
+        raw[3] = rawBits[i];
+        assert(SioInputReport(raw, sizeof(raw), &pad, &motion));
+        assert(pad.buttons == decoded[i]);
+        (void)SioPointerReport(&state, &pad, 8);
+        assert(pad.buttons == decoded[i]);
+        ExpectKey(&state, i == 3 ? 4 : 0, usages[i], 0);
+        if (i == 3) ExpectKey(&state, 0, 0, 0);
+        for (unsigned n = 0; n < 20; ++n) {
+            (void)SioPointerReport(&state, &pad, 8);
+            assert(!SioNextKeyboardReport(&state, &keys));
+        }
+        pad.buttons = 0;
+        (void)SioPointerReport(&state, &pad, 8);
+        if (i != 3) ExpectKey(&state, 0, 0, 0);
+        assert(!SioNextKeyboardReport(&state, &keys));
+    }
+
+    pad.buttons = SioPadA;
+    pad.dpad = SioLeft;
+    (void)SioPointerReport(&state, &pad, 8);
+    ExpectKey(&state, 0, 0x50, 0x28);
+    pad.buttons |= SioPadY;
+    (void)SioPointerReport(&state, &pad, 8);
+    ExpectKey(&state, 0, 0, 0);
+    ExpectKey(&state, 4, 0x2b, 0);
+    /* Delayed release of Alt must survive Capture and a reconnect. */
+    pad.buttons |= SioPadCapture;
+    (void)SioPointerReport(&state, &pad, 8);
+    assert(state.disabled);
+    SioPointerResync(&state);
+    ExpectKey(&state, 0, 0, 0);
+    (void)SioPointerReport(&state, &pad, 8);
+    assert(state.disabled && !SioNextKeyboardReport(&state, &keys));
+    for (unsigned face = 0; face < 16; ++face) {
+        pad.buttons = (uint16_t)(face | SioPadPlus | SioPadZr);
+        SIO_MOUSE_REPORT m = SioPointerReport(&state, &pad, 8);
+        assert(state.disabled && !m.buttons && !m.dx && !m.dy && !m.wheel && !m.pan);
+        assert(!SioNextKeyboardReport(&state, &keys));
+        assert(pad.buttons == (face | SioPadPlus | SioPadZr));
+    }
+    pad.buttons |= SioPadCapture;
+    (void)SioPointerReport(&state, &pad, 8);
+    (void)SioPointerReport(&state, &pad, 8);
+    assert(!state.disabled && !SioNextKeyboardReport(&state, &keys));
+    pad.dpad = 0; pad.buttons = 0;
+    (void)SioPointerReport(&state, &pad, 8);
+    pad.buttons = SioPadB;
+    (void)SioPointerReport(&state, &pad, 8);
+    ExpectKey(&state, 0, 0x2a, 0);
+    pad.buttons |= SioPadCapture;
+    (void)SioPointerReport(&state, &pad, 8);
+    ExpectKey(&state, 0, 0, 0);
+    assert(state.disabled && !SioNextKeyboardReport(&state, &keys));
+
+    state = (SIO_POINTER_STATE){0};
+    pad.buttons = SioPadX | SioPadY; /* already held on connection */
+    (void)SioPointerReport(&state, &pad, 8);
+    assert(!SioNextKeyboardReport(&state, &keys));
+    pad.buttons = 0;
+    (void)SioPointerReport(&state, &pad, 8);
+    pad.buttons = SioPadPlus | SioPadY;
+    (void)SioPointerReport(&state, &pad, 8);
+    ExpectKey(&state, 9, 0x12, 0);
+    ExpectKey(&state, 0, 0, 0);
+    assert(!SioNextKeyboardReport(&state, &keys));
+    pad.buttons = SioPadA | SioPadB | SioPadX;
+    pad.dpad = 15;
+    (void)SioPointerReport(&state, &pad, 8);
+    assert(SioNextKeyboardReport(&state, &keys) && !keys.modifiers && keys.keys[5] == 0x2a);
+    SioKeyboardReportAccepted(&state);
+    SioPointerResync(&state);
+    ExpectKey(&state, 0, 0, 0);
+    puts("PASS SIO A=Enter B=Backspace X=Esc Y=Alt+Tab, Capture, reconnect, retries and Plus");
+}
+
 static void TestDesktopNavigation(void)
 {
     SIO_POINTER_STATE state = {0};
@@ -227,7 +326,7 @@ int main(void)
     assert(SioInputReport(data,sizeof(data),&pad,&motion) && !motion.count);
     memset(data,0,sizeof(data)); data[5] = 0x0f;
     assert(SioInputReport(data,12,&pad,&motion) && pad.hat == SioNeutralHat);
-    /* Raw SIO bits from Switchroot Ubuntu: ZR=7, ZL=23. Other inputs remain gamepad-only. */
+    /* Raw SIO bits from Switchroot Ubuntu: ZR=7, ZL=23. */
     memset(data,0,sizeof(data));
     data[7] = data[10] = 8;
     data[8] = data[11] = 0x80;
@@ -278,31 +377,32 @@ int main(void)
     data[4] = 2;
     assert(SioInputReport(data,12,&pad,&motion) && pad.buttons == SioPadPlus);
     (void)SioPointerReport(&pointer,&pad,8);
-    assert(pointer.osk == SioOskPress);
-    SIO_KEYBOARD_REPORT chord = SioOskReport(pointer.osk);
+    assert(pointer.shortcut == SioOskPress);
+    SIO_KEYBOARD_REPORT chord = SioShortcutReport(pointer.shortcut);
     assert(chord.id == 3 && chord.modifiers == 9 && chord.keys[0] == 0x12);
-    pointer.osk = SioOskRelease; /* a press accepted by VHF */
+    pointer.shortcut = SioShortcutRelease; /* a press accepted by VHF */
     SioPointerResync(&pointer);
-    chord = SioOskReport(pointer.osk);
-    assert(pointer.osk == SioOskRelease && chord.modifiers == 0 && chord.keys[0] == 0);
-    pointer.osk = SioOskIdle;
+    chord = SioShortcutReport(pointer.shortcut);
+    assert(pointer.shortcut == SioShortcutRelease && chord.modifiers == 0 && chord.keys[0] == 0);
+    pointer.shortcut = SioShortcutIdle;
     (void)SioPointerReport(&pointer,&pad,8); /* held across reconnection */
     (void)SioPointerReport(&pointer,&pad,8);
-    assert(pointer.osk == SioOskIdle);
+    assert(pointer.shortcut == SioShortcutIdle);
     pad.buttons = SioPadCapture;
     (void)SioPointerReport(&pointer,&pad,8);
     assert(pointer.disabled);
     pad.buttons = SioPadPlus;
     (void)SioPointerReport(&pointer,&pad,8);
-    assert(pointer.osk == SioOskIdle && pad.buttons == SioPadPlus);
+    assert(pointer.shortcut == SioShortcutIdle && pad.buttons == SioPadPlus);
     pad.buttons |= SioPadCapture; /* enable with Plus held */
     (void)SioPointerReport(&pointer,&pad,8);
-    assert(!pointer.disabled && pointer.osk == SioOskIdle);
+    assert(!pointer.disabled && pointer.shortcut == SioShortcutIdle);
     pad.buttons = 0; (void)SioPointerReport(&pointer,&pad,8);
     pad.buttons = SioPadPlus; (void)SioPointerReport(&pointer,&pad,8);
-    assert(pointer.osk == SioOskPress);
+    assert(pointer.shortcut == SioOskPress);
     SioPointerResync(&pointer); /* cancel a press not yet accepted */
-    assert(pointer.osk == SioOskIdle);
+    assert(pointer.shortcut == SioShortcutIdle);
+    TestDesktopButtons();
     TestDesktopNavigation();
     puts("SIO gamepad, motion, pointer, wheel, D-pad arrows, Capture and Plus shortcut passed.");
     return 0;
