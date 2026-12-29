@@ -64,6 +64,7 @@
 enum MenuCommandId {
     IDM_POWER_BASE      = 1000, /* 1000..1007 */
     IDM_MODE_MAX        = 1020,
+    IDM_POWER_RECOVER   = 1021,
     IDM_FAN_BASE        = 1050, /* Console, Handheld, Cool */
     IDM_LIMIT_OFF       = 1100,
     IDM_LIMIT_85        = 1101,
@@ -624,10 +625,7 @@ static void UpdateTrayVisuals(void)
 
 /* ----------------------------------------------------------- User Actions */
 
-static BOOL ModeMaxRequested(const SWFAN_POWER_STATUS *p)
-{
-    return (p->Flags & SWFAN_POWER_FLAG_MODE_MAX_REQUESTED) != 0;
-}
+#include "power_restore.h"
 
 static const WCHAR *ModeMaxStatus(const SWFAN_POWER_STATUS *p)
 {
@@ -668,69 +666,41 @@ static void AppendModeMax(HMENU menu)
     AppendMenuW(menu, flags, IDM_MODE_MAX, text);
 }
 
-static BOOL RequestModeMax(HWND hwnd, UINT expected, UINT mode, BOOL enabled)
+static void PowerActionResult(HWND hwnd, DWORD error)
 {
-    SWFAN_MODE_MAX_REQUEST request = { SWFAN_POWER_STATUS_VERSION, expected, mode, enabled ? 1u : 0u };
-    DWORD error = 0;
-    BOOL ok = SendDeviceIoctl(L"\\\\.\\SwitchBacklight", IOCTL_SWFAN_SET_MODE_MAX,
-                              &request, sizeof(request), NULL, 0, &error);
-    RefreshDriverStatuses();
     UpdateTrayVisuals();
-    if (ok && g_app.HavePower && g_app.Power.PowerMode == mode &&
-        (g_app.Power.Flags & SWFAN_POWER_FLAG_MODE_MAX_SUPPORTED) &&
-        ModeMaxRequested(&g_app.Power) == enabled) return TRUE;
-    WCHAR message[256], reason[160];
-    FormatWin32Error(ok ? ERROR_INVALID_DATA : error, reason, ARRAYSIZE(reason));
-    _snwprintf(message, ARRAYSIZE(message), L"驱动未确认档位或锁频状态。请重新打开菜单查看。\n%s", reason);
+    if (!error) return;
+    WCHAR message[384], reason[160];
+    FormatWin32Error(error, reason, ARRAYSIZE(reason));
+    if (g_app.HavePower && g_app.Power.CpuLastError) {
+        _snwprintf(message, ARRAYSIZE(message),
+                   L"调频保护已触发 (0x%08X)。请在 Power Mode 菜单选择“恢复调频并回到 Handheld”。",
+                   g_app.Power.CpuLastError);
+    } else {
+        _snwprintf(message, ARRAYSIZE(message), L"未能完成电源设置，请重新打开菜单核对。\n%s", reason);
+    }
     message[ARRAYSIZE(message)-1] = 0;
-    MessageBoxW(hwnd, message, APP_NAME, MB_OK | MB_ICONERROR);
-    return FALSE;
+    MessageBoxW(hwnd, message, APP_NAME, MB_OK | MB_ICONWARNING);
 }
 
-static void ApplyPowerModeAction(HWND hwnd, UINT requestedMode)
+static void ApplyPowerModeAction(HWND hwnd, UINT mode, BOOL toggle)
 {
-    SWFAN_POWER_REQUEST modeIn = {SWFAN_POWER_STATUS_VERSION, requestedMode};
-    DWORD err = 0;
-
-    if (!g_app.HavePower || !g_app.Power.IsLite) {
-        MessageBoxW(hwnd,
-                    L"SwitchFan DFLL v2 Switch Lite power control is not available on this system.\n\n"
-                    L"Install the updated switchfan.sys and matching DFLL firmware package first.",
-                    APP_NAME, MB_OK | MB_ICONERROR);
-        return;
-    }
-
-
-    if (ModeMaxRequested(&g_app.Power)) {
-        /* Change caps and keep the lock in one driver transaction. */
-        if (!RequestModeMax(hwnd, g_app.Power.PowerMode, requestedMode, TRUE)) return;
-    } else if (!SendDeviceIoctl(L"\\\\.\\SwitchBacklight", IOCTL_SWFAN_SET_POWER_MODE,
-                                &modeIn, sizeof(modeIn), NULL, 0, &err)) {
-        WCHAR errText[192], msg[320];
-        FormatWin32Error(err, errText, sizeof(errText) / sizeof(errText[0]));
-        _snwprintf(msg, sizeof(msg) / sizeof(msg[0]),
-                   L"Failed to set Power Mode %u:\n%s", requestedMode, errText);
-        msg[(sizeof(msg) / sizeof(msg[0])) - 1] = L'\0';
-        MessageBoxW(hwnd, msg, APP_NAME, MB_OK | MB_ICONERROR);
-        RefreshDriverStatuses();
-        UpdateTrayVisuals();
-        return;
-    }
-
+    /* A manual action supersedes even a pending delayed login retry. */
+    g_startupProfilePending = FALSE;
     RefreshDriverStatuses();
-    UpdateTrayVisuals();
-    if (!g_app.HavePower || g_app.Power.PowerMode != requestedMode) {
-        MessageBoxW(hwnd,
-                    L"Driver did not confirm the requested Power Mode on hardware readback.",
-                    APP_NAME, MB_OK | MB_ICONERROR);
+    if (!g_app.HavePower || !g_app.Power.IsLite) {
+        PowerActionResult(hwnd, g_app.PowerError ? g_app.PowerError : ERROR_NOT_READY);
         return;
     }
-    /* Save confirmed user intent, not a failed request or a temporary kernel
-     * protection mode. Startup restores this independently of the fan mode. */
-    if (WriteRegDword(REG_SETTINGS_KEY, REG_POWER_MODE_VALUE, requestedMode) != ERROR_SUCCESS) {
-        MessageBoxW(hwnd, L"Power mode applied, but its startup setting could not be saved.",
-                    APP_NAME, MB_OK | MB_ICONWARNING);
+    if (toggle && (g_app.Power.PowerMode != g_menuMode ||
+                   ModeMaxRequested(&g_app.Power) != g_menuLocked)) {
+        PowerActionResult(hwnd, ERROR_RETRY);
+        return;
     }
+    BOOL locked = toggle ? !g_menuLocked : ModeMaxRequested(&g_app.Power);
+    DWORD err = SelectPower(mode, locked);
+    if (!err) err = SavePowerPreference(mode, locked);
+    PowerActionResult(hwnd, err);
 }
 
 static DWORD SetFanMode(UINT mode)
@@ -859,14 +829,21 @@ static void ShowTrayMenu(HWND hwnd)
     /* Power Mode submenu */
     for (UINT m = 0; m < SwFanPowerModeDefaultFixed; ++m) {
         UINT flags = MF_STRING;
-        if (!g_app.HavePower || !g_app.Power.IsLite ||
-            !(g_app.Power.Flags & SWFAN_POWER_FLAG_LIVE_GPU_COUNTER) || !g_app.Power.CpuDfllAvailable) {
+        if (!PowerReady() || g_app.Power.CpuLastError) {
             flags |= MF_DISABLED | MF_GRAYED;
         } else if (g_app.Power.PowerMode == m) {
             flags |= MF_CHECKED;
         }
         AppendMenuW(powerMenu, flags, IDM_POWER_BASE + m, PowerModeMenuLabel(m));
     }
+    AppendMenuW(powerMenu, MF_SEPARATOR, 0, NULL);
+    if (g_app.HavePower && g_app.Power.CpuLastError) {
+        WCHAR fault[96];
+        _snwprintf(fault, ARRAYSIZE(fault), L"调频保护 (0x%08X)", g_app.Power.CpuLastError);
+        AppendMenuW(powerMenu, MF_STRING | MF_GRAYED, 0, fault);
+    }
+    AppendMenuW(powerMenu, MF_STRING | (PowerReady() && g_app.Power.TempC <= 70u ? 0 : MF_GRAYED),
+                IDM_POWER_RECOVER, L"恢复调频并回到 Handheld");
     AppendMenuW(root, MF_POPUP, (UINT_PTR)powerMenu, L"Power Mode");
     AppendModeMax(root);
     static const wchar_t *fanNames[SwFanProfileCount]={L"Console",L"Handheld",L"Cool"};
@@ -935,13 +912,9 @@ static DWORD ResetAllToDefaults(HWND hwnd, BOOL quiet)
     fanError = SetFanMode(SwFanProfileHandheld);
     RefreshDriverStatuses();
     UpdateTrayVisuals();
-    if (ok1 && (!g_app.HavePower || g_app.Power.PowerMode != SwFanPowerModeHandheld ||
-                ModeMaxRequested(&g_app.Power))) {
-        ok1 = FALSE;
-        err1 = g_app.PowerError ? g_app.PowerError : ERROR_INVALID_DATA;
-    }
     if (ok1) {
-        err1 = (DWORD)WriteRegDword(REG_SETTINGS_KEY, REG_POWER_MODE_VALUE, SwFanPowerModeHandheld);
+        err1 = ConfirmPower(SwFanPowerModeHandheld, FALSE, FALSE);
+        if (!err1) err1 = SavePowerPreference(SwFanPowerModeHandheld, FALSE);
         if (err1 != ERROR_SUCCESS) ok1 = FALSE;
     }
     if (ok2 && (!g_app.HaveBattery || g_app.Battery.LimitCenter != chargeLimit)) {
@@ -976,19 +949,7 @@ static void ApplyStartupProfile(HWND hwnd)
         g_startupFanPending=FALSE;
         if (g_app.Fan.Mode!=fan) ApplyFanModeAction(hwnd,fan);
     }
-    /* The GPU provider becomes live after the login display-driver activation.
-     * Reuse the existing status timer until ready, then issue at most one mode
-     * request. A manual mode choice cancels this pending restore. Handheld is
-     * the first-use/reset default, rather than overriding every saved choice. */
-    if (!g_startupProfilePending || !g_app.HavePower || !g_app.Power.IsLite ||
-        !g_app.Power.CpuDfllAvailable || !g_app.Power.TempValid || g_app.Power.CpuLastError ||
-        (g_app.Power.Flags & SWFAN_POWER_FLAG_SCREEN_OFF) ||
-        !(g_app.Power.Flags & SWFAN_POWER_FLAG_LIVE_GPU_COUNTER)) return;
-    UINT mode = ReadRegDword(REG_SETTINGS_KEY, REG_POWER_MODE_VALUE, SwFanPowerModeHandheld);
-    if (mode >= SwFanPowerModeDefaultFixed) mode = SwFanPowerModeHandheld;
-    g_startupProfilePending = FALSE;
-    if (g_app.Power.PowerMode != mode)
-        ApplyPowerModeAction(hwnd, mode);
+    RestorePowerOnLogin(GetTickCount64());
 }
 
 static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -1042,15 +1003,16 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
         if (id >= IDM_POWER_BASE && id < IDM_POWER_BASE + SwFanPowerModeDefaultFixed) {
-            g_startupProfilePending = FALSE;
-            ApplyPowerModeAction(hwnd, id - IDM_POWER_BASE);
+            ApplyPowerModeAction(hwnd, id - IDM_POWER_BASE, FALSE);
             return 0;
         }
         switch (id) {
         case IDM_MODE_MAX:
-            if (g_menuMode < SwFanPowerModeDefaultFixed &&
-                RequestModeMax(hwnd, g_menuMode, g_menuMode, !g_menuLocked))
-                g_startupProfilePending = FALSE;
+            if (g_menuMode < SwFanPowerModeDefaultFixed)
+                ApplyPowerModeAction(hwnd, g_menuMode, TRUE);
+            return 0;
+        case IDM_POWER_RECOVER:
+            PowerActionResult(hwnd, RecoverHandheld());
             return 0;
         case IDM_LIMIT_OFF:
             ApplyChargeLimitAction(hwnd, SWBAT_CHARGE_LIMIT_OFF);

@@ -91,6 +91,8 @@ int wmain(void)
 
     /* Login can precede KMD activation. Do not consume the one-shot default
      * until the provider is ready, nor overwrite a manually chosen mode later. */
+    assert(WriteRegDword(REG_SETTINGS_KEY,REG_POWER_MODE_VALUE,SwFanPowerModeHandheld)==ERROR_SUCCESS);
+    assert(WriteRegDword(REG_SETTINGS_KEY,REG_LOCKED_MODE_VALUE,SwFanPowerModeDefaultFixed)==ERROR_SUCCESS);
     g_startupProfilePending = TRUE;
     g_app.HavePower = FALSE;
     ApplyStartupProfile(NULL);
@@ -101,6 +103,9 @@ int wmain(void)
     ApplyStartupProfile(NULL);
     assert(g_startupProfilePending);
     g_app.Power.Flags = SWFAN_POWER_FLAG_LIVE_GPU_COUNTER;
+    g_app.Power.Version=SWFAN_POWER_STATUS_VERSION;
+    g_app.Power.GpuReportedKhz=460800;
+    g_app.Power.CpuConfigured=g_app.Power.CpuDfllActive=1;
     g_app.Power.TempValid=1;
     g_app.Power.PowerMode = SwFanPowerModeHandheld;
     ApplyStartupProfile(NULL);

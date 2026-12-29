@@ -519,3 +519,43 @@ Switch Power now embeds the original Switchroot blue/red Joy-Con icon;
 [artwork provenance](../../app/SwitchPowerTray/assets/README.md). Menu state and
 tooltips retain mode/charge information. Native replacement completed14:29UTC
 without reboot; the icon change passed ARM64/x64 build and existing tray controls.
+
+## Login restore and SwitchFan recovery on Lite
+
+SwitchPowerTray uses the existing SwitchFan 1.0.0.39 ABI. The scheduled
+login task starts the tray with `--startup-profile`. The tray waits for
+fresh temperature and GPU samples, an awake display and a configured CPU.
+A transient failure allows up to five attempts, separated by at least
+3, 6, 12 and 24 seconds. Manual selection cancels pending login work.
+A CPU fault stops automatic restoration.
+
+After a confirmed menu change the tray stores `LastPowerMode` and
+`LockedPowerMode` under `HKCU\Software\SwitchWOA\SwitchPowerTray`. A lock
+applies only when both values hold the same valid profile ID (0 through 6).
+A lock value of 7 means unlocked. The tray clears the lock before changing
+the saved profile, so a partially written change cannot transfer a lock
+between profiles. Requested locks remain requested during thermal suspension.
+The driver's thermal, screen and GPU liveness checks still determine when
+the lock takes effect.
+
+After a cold start from fixed mode 7 the tray first applies the saved
+profile and reads it back. Only then can it use the expected-mode lock
+request. A failed lock request can be retried without setting the profile
+a second time. A change by another controller during backoff cancels
+a pending write to a different profile.
+
+With a latched CPU error, use **Power Mode → 恢复调频并回到 Handheld**.
+The action requires an awake display, fresh sensors, a live GPU and a
+temperature at or below 70 °C. It issues one explicit driver recovery
+when needed, verifies the fixed baseline and then selects Handheld with
+automatic clocking. A successful recovery saves Handheld unlocked.
+It leaves fan, charge and cursor preferences untouched. The tray never
+requests custom voltage or attempts to defeat a thermal limit.
+
+Run the host controls from `app/SwitchPowerTray` with a C11 compiler.
+
+```sh
+clang -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined \
+    tests/power_restore.c -o /tmp/switch-power-restore
+/tmp/switch-power-restore
+```
