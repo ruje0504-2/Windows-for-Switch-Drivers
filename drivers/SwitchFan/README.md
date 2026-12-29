@@ -2,7 +2,14 @@
 
 ## SwitchFan 1.0.0.39 and SwitchPowerTray
 
-Open Switch Power and select **锁定当前档位最高频率** directly below **Power Mode**. The check mark is the request for this boot. The menu shows CPU and GPU ceilings in MHz. Select the item again to resume dynamic scaling. Changing profiles in the updated tray carries an active request into the new profile. Reset, legacy mode setters and a fresh boot clear the request. The selected power and fan profiles still use their existing login settings.
+In Switch Power, select **锁定当前档位最高频率** under **Power Mode** to request the profile limits. Select it again for dynamic scaling. The driver clears the lock on reset.
+
+| Tray | Login behavior |
+| --- | --- |
+| Earlier tray | Restores the profile with the lock off. |
+| [Current source](../../docs/hdh001/dvfs-tray.md#login-restore-and-switchfan-recovery-on-lite) | Reapplies a saved lock after checking the profile and sensor state. |
+
+### Profile limits
 
 | Profile | CPU ceiling (MHz) | GPU ceiling (MHz) |
 | --- | ---: | ---: |
